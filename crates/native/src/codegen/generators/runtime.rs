@@ -557,6 +557,41 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
             }
         }
 
+        let mut union_properties = self.ast.vec();
+
+        for (type_name, type_info) in self.schema.types() {
+            if let TypeInfo::Union(union_def) = type_info {
+                let members_array_elements = self.ast.vec_from_iter(
+                    union_def
+                        .members
+                        .iter()
+                        .map(|member| ArrayExpressionElement::from(self.expr_string(member.as_str()))),
+                );
+                let members_array = Expression::ArrayExpression(
+                    self.ast.alloc(self.ast.array_expression(SPAN, members_array_elements)),
+                );
+
+                let union_meta_props = self.ast.vec1(self.prop_object("members", members_array));
+                let union_meta_obj =
+                    Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, union_meta_props)));
+
+                let type_name_literal = self.ast.string_literal(SPAN, self.ast.str(type_name), None::<Str>);
+                let property_key = PropertyKey::StringLiteral(self.ast.alloc(type_name_literal));
+
+                let property = self.ast.object_property(
+                    SPAN,
+                    PropertyKind::Init,
+                    property_key,
+                    union_meta_obj,
+                    false,
+                    false,
+                    false,
+                );
+
+                union_properties.push(ObjectPropertyKind::ObjectProperty(self.ast.alloc(property)));
+            }
+        }
+
         let entities_obj =
             Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, entity_properties)));
         let mut schema_props = self.ast.vec1(self.prop_object("entities", entities_obj));
@@ -565,6 +600,12 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
             let input_types_obj =
                 Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, input_type_properties)));
             schema_props.push(self.prop_object("inputs", input_types_obj));
+        }
+
+        if !union_properties.is_empty() {
+            let unions_obj =
+                Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, union_properties)));
+            schema_props.push(self.prop_object("unions", unions_obj));
         }
 
         let schema_obj = Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, schema_props)));

@@ -1,5 +1,11 @@
 # @mearie/cli
 
+## 0.1.9
+
+### Patch Changes
+
+- @mearie/codegen@0.2.1
+
 ## 0.1.8
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @mearie/react
 
+## 0.5.2
+
+### Patch Changes
+
+- @mearie/core@0.8.2
+
 ## 0.5.1
 
 ### Patch Changes

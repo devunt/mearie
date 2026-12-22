@@ -1,5 +1,12 @@
 # @mearie/core
 
+## 0.8.2
+
+### Patch Changes
+
+- Updated dependencies [98267f1]
+  - @mearie/shared@0.6.0
+
 ## 0.8.1
 
 ### Patch Changes

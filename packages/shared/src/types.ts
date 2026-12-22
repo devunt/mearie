@@ -17,6 +17,7 @@ export type SchemaMetaProps = {
 export type SchemaMeta<T extends SchemaMetaProps = SchemaMetaProps> = {
   entities: Record<string, EntityMeta>;
   inputs: Record<string, InputMeta>;
+  unions?: Record<string, UnionMeta>;
   scalars: T['scalars'];
   readonly ' $entityTypes'?: T['entities'];
   readonly ' $queryFields'?: T['queryFields'];
@@ -34,6 +35,10 @@ export type InputFieldMeta = {
   name: string;
   type: string;
   array?: boolean;
+};
+
+export type UnionMeta = {
+  members: readonly string[];
 };
 
 export type ArtifactKind = 'query' | 'mutation' | 'subscription' | 'fragment';

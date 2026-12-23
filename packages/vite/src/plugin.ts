@@ -14,6 +14,7 @@ const RESOLVED_VIRTUAL_MODULE_ID = '\0' + VIRTUAL_MODULE_ID;
  * @returns Vite plugin.
  */
 export const mearie = (options: MearieOptions = {}): Plugin => {
+  let viteRoot: string;
   let projectRoot: string;
   let mearieConfig: ResolvedMearieConfig;
 
@@ -25,6 +26,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
 
     const { config, cwd } = await loadConfig({
       filename: options.config,
+      root: viteRoot,
     });
 
     projectRoot = cwd;
@@ -78,6 +80,8 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     enforce: 'pre',
 
     async configResolved(config) {
+      viteRoot = config.root;
+
       try {
         await ensureInitialized();
         await context?.generate();

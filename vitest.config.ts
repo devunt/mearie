@@ -4,6 +4,7 @@ export default defineConfig({
   test: {
     projects: [
       'packages/core',
+      'packages/config',
       'packages/codegen',
       'packages/react',
       'packages/vue',

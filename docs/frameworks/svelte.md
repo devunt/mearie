@@ -67,7 +67,7 @@ Create a GraphQL client with your API endpoint. Import `createClient` and exchan
 ```typescript
 // src/lib/graphql-client.ts
 import { createClient, httpExchange, cacheExchange, dedupExchange } from '@mearie/svelte';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,

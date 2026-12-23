@@ -23,7 +23,7 @@ First, create a client and set up the plugin in your app:
 // src/main.ts
 import { createApp } from 'vue';
 import { createClient, httpExchange, cacheExchange, dedupExchange, ClientPlugin } from '@mearie/vue';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 import App from './App.vue';
 
 const client = createClient({

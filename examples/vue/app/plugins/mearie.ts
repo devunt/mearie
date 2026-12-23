@@ -8,7 +8,7 @@ import {
   ClientPlugin,
 } from '@mearie/vue';
 import { createClient as createSSEClient } from 'graphql-sse';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 const mearieClient = createClient({
   schema,

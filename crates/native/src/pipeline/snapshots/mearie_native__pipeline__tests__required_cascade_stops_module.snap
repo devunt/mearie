@@ -9,6 +9,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            query GetTheme {\n                user {\n                    id\n                    settings {\n                        id\n                        theme {\n                            id\n                            primaryColor @required(action: CASCADE)\n                        }\n                    }\n                }\n            }\n        "): GetTheme;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

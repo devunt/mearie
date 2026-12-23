@@ -7,6 +7,6 @@ export const writeFiles = async (cwd: string, sources: Source[]): Promise<void> 
 
   await mkdir(mearieDir, { recursive: true });
 
-  // Write generated files (graphql.js, graphql.d.ts, types.d.ts)
+  // Write generated files (graphql.js, schema.js, graphql.d.ts, types.d.ts)
   await Promise.all(sources.map((source) => writeFile(path.join(mearieDir, source.filePath), source.code, 'utf8')));
 };

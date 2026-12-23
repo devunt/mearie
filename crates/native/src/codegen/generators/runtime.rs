@@ -35,6 +35,17 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
             self.gen_graphql_runtime(),
         ]);
 
+        Ok(self.source("graphql.js", statements))
+    }
+
+    /// The schema on its own, which changes only with the schema and not with the documents.
+    pub fn generate_schema(&self) -> Result<SourceBuf> {
+        let statements = self.ast.vec1(self.gen_schema()?);
+
+        Ok(self.source("schema.js", statements))
+    }
+
+    fn source(&self, file_path: &str, statements: StmtVec<'b>) -> SourceBuf {
         let program = self.ast.program(
             SPAN,
             SourceType::default(),
@@ -47,12 +58,12 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
 
         let code = Codegen::new().build(&program).code;
 
-        Ok(SourceBuf {
+        SourceBuf {
             code,
-            file_path: "graphql.js".to_string(),
+            file_path: file_path.to_string(),
             importable_file_path: None,
             start_line: 1,
-        })
+        }
     }
 
     fn gen_artifacts(&self) -> Result<StmtVec<'b>> {

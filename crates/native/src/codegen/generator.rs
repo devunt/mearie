@@ -12,10 +12,11 @@ use crate::pipeline::PipelineConfig;
 /// Code generation builder for GraphQL operations.
 ///
 /// `Builder` orchestrates TypeScript code generation from GraphQL schema and executable documents.
-/// It generates three output files:
+/// It generates four output files:
 /// - `types.d.ts` - Type definitions for operations, fragments, and input objects
 /// - `graphql.d.ts` - Module augmentation with enum types and public fragment types
 /// - `graphql.js` - Runtime document nodes and the `graphql()` function
+/// - `schema.js` - The runtime schema on its own
 ///
 /// # Architecture
 ///
@@ -62,10 +63,11 @@ impl<'a, 'b> Generator<'a, 'b> {
     ///
     /// # Returns
     ///
-    /// Returns three source files in order:
+    /// Returns four source files in order:
     /// 1. `types.d.ts` - Type definitions
     /// 2. `graphql.d.ts` - Module augmentation
     /// 3. `graphql.js` - Runtime code
+    /// 4. `schema.js` - Runtime schema
     ///
     /// # Errors
     ///
@@ -88,17 +90,20 @@ impl<'a, 'b> Generator<'a, 'b> {
     /// let builder = Generator::new(&ctx, &schema, &document);
     /// let sources = builder.generate().unwrap();
     ///
-    /// assert_eq!(sources.len(), 3);
+    /// assert_eq!(sources.len(), 4);
     /// assert_eq!(sources[0].file_path, "types.d.ts");
     /// assert_eq!(sources[1].file_path, "graphql.d.ts");
     /// assert_eq!(sources[2].file_path, "graphql.js");
+    /// assert_eq!(sources[3].file_path, "schema.js");
     /// ```
     pub fn generate(&self) -> Result<Vec<SourceBuf>> {
         let types = TypesGenerator::new(self.ctx, self.schema, self.document).generate()?;
         let module = ModuleGenerator::new(self.ctx, self.schema, self.document).generate()?;
-        let runtime = RuntimeGenerator::new(self.ctx, self.schema, self.document).generate()?;
+        let runtime_generator = RuntimeGenerator::new(self.ctx, self.schema, self.document);
+        let runtime = runtime_generator.generate()?;
+        let schema = runtime_generator.generate_schema()?;
 
-        Ok(vec![types, module, runtime])
+        Ok(vec![types, module, runtime, schema])
     }
 }
 
@@ -147,6 +152,33 @@ mod tests {
         let code = &files[0].code;
         assert_contains!(code, "GetUser$vars");
         assert_contains!(code, "GetUser$data");
+    }
+
+    #[test]
+    fn test_schema_module_does_not_change_with_documents() {
+        let schema = r#"
+            type Query {
+                user: User
+            }
+            type User {
+                id: ID!
+                name: String!
+            }
+        "#;
+
+        let schema_code_with = |operations: &str| {
+            let (ctx, schema_index, document_index) = setup_codegen!(schema, operations);
+            let files = Generator::new(&ctx, &schema_index, &document_index).generate().unwrap();
+            files
+                .into_iter()
+                .find(|file| file.file_path == "schema.js")
+                .unwrap()
+                .code
+        };
+
+        let code = schema_code_with("query GetUser { user { id } }");
+        assert_starts_with!(code, "export const schema = {");
+        assert_eq!(code, schema_code_with("query GetName { user { name } }"));
     }
 
     #[test]

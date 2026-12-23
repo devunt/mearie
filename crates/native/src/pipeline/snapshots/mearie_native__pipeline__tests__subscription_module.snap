@@ -9,6 +9,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            subscription OnMessageAdded($channelId: ID!) {\n                messageAdded(channelId: $channelId) {\n                    id\n                    text\n                    sender\n                }\n            }\n        "): OnMessageAdded;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

@@ -26,7 +26,7 @@ pub struct Pipeline<'a> {
 /// code generation). The output contains generated code files and any errors
 /// encountered during processing.
 pub struct PipelineOutput {
-    /// Generated source files (types.d.ts, graphql.d.ts, graphql.js)
+    /// Generated source files (types.d.ts, graphql.d.ts, graphql.js, schema.js)
     pub sources: Vec<SourceBuf>,
     /// Errors encountered during parsing, validation, or code generation
     pub errors: Vec<MearieError>,

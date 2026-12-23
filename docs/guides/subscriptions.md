@@ -59,7 +59,7 @@ Simple HTTP-based protocol. Recommended for most use cases.
 ```typescript
 import { createClient, httpExchange, subscriptionExchange } from '@mearie/react'; // or @mearie/vue, @mearie/svelte, @mearie/solid
 import { createClient as createSSEClient } from 'graphql-sse';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -90,7 +90,7 @@ Alternative protocol with lower latency using GraphQL over WebSocket.
 ```typescript
 import { createClient, httpExchange, subscriptionExchange } from '@mearie/react'; // or @mearie/vue, @mearie/svelte, @mearie/solid
 import { createClient as createWSClient } from 'graphql-ws';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,

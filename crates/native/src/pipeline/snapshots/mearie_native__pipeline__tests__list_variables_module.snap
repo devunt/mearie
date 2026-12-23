@@ -9,6 +9,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            query FindUsers($ids: [ID!]!, $tags: [String]) {\n                usersByIds(ids: $ids) {\n                    id\n                    name\n                }\n                search(tags: $tags) {\n                    id\n                    title\n                }\n            }\n        "): FindUsers;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

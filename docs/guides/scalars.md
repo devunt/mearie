@@ -40,7 +40,7 @@ Configure runtime transformations when creating your client:
 
 ```typescript
 import { createClient, httpExchange } from '@mearie/react';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,

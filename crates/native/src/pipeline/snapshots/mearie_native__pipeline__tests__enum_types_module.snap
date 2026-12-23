@@ -10,6 +10,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            query GetUsersByRole($role: Role!) {\n                usersByRole(role: $role) {\n                    id\n                    name\n                    role\n                }\n            }\n        "): GetUsersByRole;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

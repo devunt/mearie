@@ -21,7 +21,8 @@ Mearie consists of two parts:
 Here's a quick example:
 
 ```tsx
-import { graphql, schema } from '$mearie';
+import { graphql } from '$mearie';
+import { schema } from '$mearie/schema';
 import { createClient, httpExchange, cacheExchange, ClientProvider, useQuery } from '@mearie/react';
 
 const client = createClient({

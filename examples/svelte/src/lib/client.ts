@@ -7,7 +7,7 @@ import {
   subscriptionExchange,
 } from '@mearie/svelte';
 import { createClient as createSSEClient } from 'graphql-sse';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const mearieClient = createClient({
   schema,

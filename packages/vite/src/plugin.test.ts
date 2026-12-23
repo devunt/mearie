@@ -18,6 +18,11 @@ import { graphql } from '$mearie';
 export const document = graphql(\`query Entry { name }\`);
 `;
 
+const schemaEntry = `
+import './page.ts';
+export { schema } from '$mearie/schema';
+`;
+
 describe('mearie', () => {
   let root: string;
   let server: ViteDevServer;
@@ -35,6 +40,7 @@ describe('mearie', () => {
       await environment.transformRequest('/entry.ts');
       await environment.transformRequest('/page.ts');
       await environment.transformRequest('$mearie');
+      await environment.transformRequest('$mearie/schema');
     }
   };
 
@@ -109,6 +115,28 @@ describe('mearie', () => {
     const [update] = await change({ 'page.ts': page('query Page { name }', 'changed') });
 
     expect(update!.payload).toMatchObject({ type: 'update', updates: [{ path: '/page.ts' }] });
+  });
+
+  it('should not update what imports only the schema when a document changes', async () => {
+    await writeFile(path.join(root, 'entry.ts'), schemaEntry);
+    await start();
+
+    const [update] = await change({ 'page.ts': page('query Page { name age }') });
+
+    expect(update!.payload).toMatchObject({ type: 'update', updates: [{ path: '/page.ts' }] });
+  });
+
+  it('should reload what imports the schema when the schema changes', async () => {
+    await writeFile(path.join(root, 'entry.ts'), schemaEntry);
+    await start();
+
+    const [update] = await change({
+      'schema.graphql': 'type Query { name: String age: Int user: User } type User { id: ID! }',
+    });
+    const schema = await server.environments.client.transformRequest('$mearie/schema');
+
+    expect(update!.payload).toMatchObject({ type: 'full-reload' });
+    expect(schema!.code).toContain('User');
   });
 
   it('should send the code generated for every file changed at once', async () => {

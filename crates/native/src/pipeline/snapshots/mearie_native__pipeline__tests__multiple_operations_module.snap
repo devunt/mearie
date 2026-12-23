@@ -15,6 +15,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            mutation DeleteUser($id: ID!) {\n                deleteUser(id: $id)\n            }\n        "): DeleteUser;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

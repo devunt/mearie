@@ -5,6 +5,7 @@ export default defineConfig({
     projects: [
       'packages/core',
       'packages/codegen',
+      'packages/vite',
       'packages/react',
       'packages/vue',
       'packages/solid',

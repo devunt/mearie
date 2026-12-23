@@ -4,6 +4,7 @@ import { makeTestOperation, makeTestForward, testExchange, makeTestClient } from
 import type { SchemaMeta, Artifact, FragmentRefs, Selection } from '@mearie/shared';
 import type { Operation, RequestOperation, Exchange, ExchangeIO, OperationResult } from '../exchange.ts';
 import { Client } from '../client.ts';
+import { GraphQLError } from '../errors.ts';
 import { pipe } from '../stream/pipe.ts';
 import { subscribe } from '../stream/sinks/subscribe.ts';
 import { peek } from '../stream/sinks/peek.ts';
@@ -2569,6 +2570,75 @@ describe('cacheExchange', () => {
       expect(errors).toBeDefined();
       expect(errors?.length).toBeGreaterThan(0);
       expect(errors?.[0]?.message).toContain('denormalize');
+    });
+
+    const selections: Selection[] = [
+      {
+        kind: 'Field',
+        name: 'user',
+        type: 'User',
+        selections: [
+          { kind: 'Field', name: '__typename', type: 'String' },
+          { kind: 'Field', name: 'id', type: 'ID' },
+          { kind: 'Field', name: 'name', type: 'String' },
+        ],
+      },
+    ];
+
+    const failedName = {
+      data: { user: { __typename: 'User', id: '1', name: null } },
+      errors: [new GraphQLError('Internal error', { path: ['user', 'name'] })],
+    };
+
+    it.each(['query', 'mutation', 'subscription'] as const)(
+      'should not write the data of a %s that has errors',
+      async (kind) => {
+        const exchange = cacheExchange();
+        const forward = makeTestForward((op) =>
+          op.key === 'read'
+            ? { operation: op, data: { user: { __typename: 'User', id: '1', name: 'Alice' } } }
+            : { operation: op, ...failedName },
+        );
+
+        const read = makeTestOperation({ kind: 'query', name: 'GetUser', key: 'read', selections });
+        const failed = makeTestOperation({
+          kind,
+          name: 'Failed',
+          key: 'failed',
+          selections,
+          ...(kind === 'query' && { metadata: { cache: { fetchPolicy: 'network-only' } } }),
+        });
+        const readAgain = makeTestOperation({ kind: 'query', name: 'GetUser', key: 'readAgain', selections });
+
+        const results = await testExchange(exchange, forward, [read, failed, readAgain], client);
+
+        expect(results.filter((r) => r.operation.key === 'read')).toHaveLength(1);
+        expect(results.find((r) => r.operation.key === 'failed')).toMatchObject(failedName);
+        expect(results.find((r) => r.operation.key === 'readAgain')!.data).toEqual({
+          user: { __typename: 'User', id: '1', name: 'Alice' },
+        });
+      },
+    );
+
+    it('should fetch again after a first fetch that has errors', async () => {
+      const forwarded: string[] = [];
+      const exchange = cacheExchange();
+      const forward = makeTestForward((op) => {
+        forwarded.push(op.key);
+        return op.key === 'first'
+          ? { operation: op, ...failedName }
+          : { operation: op, data: { user: { __typename: 'User', id: '1', name: 'Alice' } } };
+      });
+
+      const first = makeTestOperation({ kind: 'query', name: 'GetUser', key: 'first', selections });
+      const second = makeTestOperation({ kind: 'query', name: 'GetUser', key: 'second', selections });
+
+      const results = await testExchange(exchange, forward, [first, second], client);
+
+      expect(forwarded).toEqual(['first', 'second']);
+      expect(results.find((r) => r.operation.key === 'second')!.data).toEqual({
+        user: { __typename: 'User', id: '1', name: 'Alice' },
+      });
     });
   });
 

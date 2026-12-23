@@ -6,6 +6,7 @@ export default defineConfig({
       'packages/core',
       'packages/config',
       'packages/codegen',
+      'packages/vite',
       'packages/react',
       'packages/vue',
       'packages/solid',

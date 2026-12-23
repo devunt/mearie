@@ -1,5 +1,15 @@
 # @mearie/vite
 
+## 0.1.10
+
+### Patch Changes
+
+- 38461f1: Look for the Mearie config file in Vite's `root` first. The Vite plugin only looked in the folder Vite was run from, so running Vite for an app from another folder, as a monorepo or a test runner does, ignored the app's `mearie.config.ts` and wrote `.mearie` to the wrong folder. When `root` has no config file, the plugin looks in the current folder as before.
+- 6eb625f: Update a changed document together with the code generated for it. The Vite plugin generated the code 100 ms after a change, so the browser ran the changed file with the old generated code, which does not have the new document, and the update failed with an error such as `Cannot read properties of undefined`. The plugin now waits for the generation and sends both in one update. It also leaves the generated module alone when its code did not change.
+- Updated dependencies [38461f1]
+  - @mearie/config@0.1.3
+  - @mearie/codegen@0.2.2
+
 ## 0.1.9
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @mearie/core
 
+## 0.8.3
+
+### Patch Changes
+
+- b3f01e1: Stop the cache from storing the data of a result that has errors. A field that failed is `null` in the response, and the cache stored it like a field that is really `null`: a refetch that failed in part blanked what was on screen, and other queries over the same entity read the `null` as its value. The result still reaches the caller with its data and errors.
+- e144565: Read the GraphQL errors of a response with an error status. The HTTP exchange dropped the body of every such response, so a request the server rejected, such as one with an invalid variable, only gave `HTTP 400`. It now sends `Accept: application/graphql-response+json, application/json;q=0.9` and reads the body whatever the status is when the server answers with `application/graphql-response+json`.
+
 ## 0.8.2
 
 ### Patch Changes

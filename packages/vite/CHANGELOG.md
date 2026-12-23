@@ -1,5 +1,16 @@
 # @mearie/vite
 
+## 0.2.0
+
+### Minor Changes
+
+- b11af2d: Add `$mearie/schema`, a module with only the generated `schema`. `$mearie` holds the schema together with the code of every document, so editing a document also updated the module that creates the client. That module usually starts the app and cannot be replaced on its own, so the Vite dev server reloaded the page. Import `schema` from `$mearie/schema` to keep the page; `$mearie` still exports it.
+
+### Patch Changes
+
+- Updated dependencies [b11af2d]
+  - @mearie/codegen@0.3.0
+
 ## 0.1.10
 
 ### Patch Changes

@@ -1,5 +1,13 @@
 # mearie
 
+## 0.1.11
+
+### Patch Changes
+
+- Updated dependencies [b11af2d]
+  - @mearie/vite@0.2.0
+  - @mearie/cli@0.1.11
+
 ## 0.1.10
 
 ### Patch Changes

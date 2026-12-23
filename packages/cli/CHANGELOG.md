@@ -1,5 +1,12 @@
 # @mearie/cli
 
+## 0.1.11
+
+### Patch Changes
+
+- Updated dependencies [b11af2d]
+  - @mearie/codegen@0.3.0
+
 ## 0.1.10
 
 ### Patch Changes

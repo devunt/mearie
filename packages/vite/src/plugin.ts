@@ -20,11 +20,12 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
   let context: CodegenContext;
   let generateTimer: NodeJS.Timeout | null = null;
 
-  const ensureInitialized = async () => {
+  const ensureInitialized = async (root: string) => {
     if (context) return;
 
     const { config, cwd } = await loadConfig({
       filename: options.config,
+      root,
     });
 
     projectRoot = cwd;
@@ -59,7 +60,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     generateTimer = setTimeout(() => {
       void (async () => {
         try {
-          await ensureInitialized();
+          await ensureInitialized(server.config.root);
           await context?.generate();
 
           const virtualModule = server.moduleGraph.getModuleById(RESOLVED_VIRTUAL_MODULE_ID);
@@ -79,7 +80,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
 
     async configResolved(config) {
       try {
-        await ensureInitialized();
+        await ensureInitialized(config.root);
         await context?.generate();
       } catch (error) {
         report(logger, error);
@@ -91,7 +92,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     },
 
     async configureServer(server) {
-      await ensureInitialized();
+      await ensureInitialized(server.config.root);
 
       const { schema, exclude } = mearieConfig;
 
@@ -106,7 +107,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     },
 
     async hotUpdate({ file, type, server }) {
-      await ensureInitialized();
+      await ensureInitialized(server.config.root);
 
       const { schema, document, exclude } = mearieConfig;
       const relativePath = path.relative(projectRoot, file);

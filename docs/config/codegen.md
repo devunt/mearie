@@ -38,6 +38,8 @@ export default defineConfig({
 });
 ```
 
+The Vite plugin looks for this file in Vite's `root`, then in the folder you run Vite from.
+
 ## Configuration Options
 
 ### `schema`

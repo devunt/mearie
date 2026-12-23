@@ -11,6 +11,7 @@ impls
 insta
 itertools
 mearie
+mearierc
 msvc
 napi
 nums

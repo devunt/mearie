@@ -1,5 +1,15 @@
 # mearie
 
+## 0.1.10
+
+### Patch Changes
+
+- Updated dependencies [38461f1]
+- Updated dependencies [6eb625f]
+  - @mearie/config@0.1.3
+  - @mearie/vite@0.1.10
+  - @mearie/cli@0.1.10
+
 ## 0.1.9
 
 ### Patch Changes

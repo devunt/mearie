@@ -1,5 +1,13 @@
 # @mearie/cli
 
+## 0.1.10
+
+### Patch Changes
+
+- Updated dependencies [38461f1]
+  - @mearie/config@0.1.3
+  - @mearie/codegen@0.2.2
+
 ## 0.1.9
 
 ### Patch Changes

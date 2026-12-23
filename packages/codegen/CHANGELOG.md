@@ -1,5 +1,14 @@
 # @mearie/codegen
 
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [ce4cade]
+- Updated dependencies [38461f1]
+  - @mearie/native@0.6.1
+  - @mearie/config@0.1.3
+
 ## 0.2.1
 
 ### Patch Changes

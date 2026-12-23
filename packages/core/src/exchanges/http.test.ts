@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { httpExchange } from './http.ts';
 import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
-import { isExchangeError } from '../errors.ts';
+import { isExchangeError, isGraphQLError } from '../errors.ts';
 import type { Operation } from '../exchange.ts';
 
 describe('httpExchange', () => {
@@ -150,6 +150,30 @@ describe('httpExchange', () => {
       expect((callArgs[1] as { headers: Record<string, string> }).headers['Content-Type']).toBe('application/json');
     });
 
+    it('should ask for a GraphQL response before plain JSON', async () => {
+      mockFetch.mockResolvedValue(Response.json({ data: {} }));
+
+      const exchange = httpExchange({ url: 'http://test.com/graphql' });
+
+      await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+      const callArgs = mockFetch.mock.calls[0]!;
+      expect((callArgs[1] as { headers: Record<string, string> }).headers.Accept).toBe(
+        'application/graphql-response+json, application/json;q=0.9',
+      );
+    });
+
+    it('should let custom headers replace the Accept header', async () => {
+      mockFetch.mockResolvedValue(Response.json({ data: {} }));
+
+      const exchange = httpExchange({ url: 'http://test.com/graphql', headers: { Accept: 'application/json' } });
+
+      await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+      const callArgs = mockFetch.mock.calls[0]!;
+      expect((callArgs[1] as { headers: Record<string, string> }).headers.Accept).toBe('application/json');
+    });
+
     it('should include custom headers', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
@@ -260,6 +284,7 @@ describe('httpExchange', () => {
         ok: false,
         status: 500,
         statusText: 'Internal Server Error',
+        headers: new Headers(),
       });
 
       const exchange = httpExchange({ url: 'http://test.com/graphql' });
@@ -270,6 +295,41 @@ describe('httpExchange', () => {
 
       expect(results[0]!.errors).toBeDefined();
       expect(results[0]!.errors![0]!.message).toContain('500');
+    });
+
+    it.each(['application/graphql-response+json', 'Application/GraphQL-Response+JSON; charset=utf-8'])(
+      'should read the GraphQL errors of a %s response with an error status',
+      async (contentType) => {
+        mockFetch.mockResolvedValue(
+          Response.json(
+            { errors: [{ message: 'Invalid variable', extensions: { code: 'BAD_USER_INPUT' } }] },
+            { status: 400, headers: { 'Content-Type': contentType } },
+          ),
+        );
+
+        const exchange = httpExchange({ url: 'http://test.com/graphql' });
+
+        const results = await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+        expect(results[0]!.errors).toHaveLength(1);
+        const error = results[0]!.errors![0]!;
+        expect(isGraphQLError(error)).toBe(true);
+        expect(error.message).toBe('Invalid variable');
+        expect(error.extensions).toEqual({ code: 'BAD_USER_INPUT' });
+      },
+    );
+
+    it('should not read an application/json response with an error status', async () => {
+      mockFetch.mockResolvedValue(Response.json({ errors: [{ message: 'From a proxy' }] }, { status: 502 }));
+
+      const exchange = httpExchange({ url: 'http://test.com/graphql' });
+
+      const results = await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+      expect(results[0]!.errors).toHaveLength(1);
+      const error = results[0]!.errors![0]!;
+      expect(isExchangeError(error, 'http')).toBe(true);
+      expect(error.extensions).toEqual({ statusCode: 502 });
     });
 
     it('should handle JSON parse errors', async () => {

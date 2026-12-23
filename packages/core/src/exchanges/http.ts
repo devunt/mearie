@@ -42,6 +42,16 @@ type ExecuteFetchOptions = {
   signal: AbortSignal;
 };
 
+const GRAPHQL_RESPONSE_TYPE = 'application/graphql-response+json';
+
+/**
+ * Whether the body is a GraphQL response whatever the status is. An `application/json` body with an error status may
+ * come from something between the client and the server
+ * (https://graphql.github.io/graphql-over-http/draft/#sec-Status-Codes).
+ */
+const isGraphQLResponse = (response: Response): boolean =>
+  response.headers.get('Content-Type')?.split(';')[0]!.trim().toLowerCase() === GRAPHQL_RESPONSE_TYPE;
+
 const executeFetch = async ({
   url,
   fetchFn,
@@ -60,6 +70,7 @@ const executeFetch = async ({
       mode: fetchOptions.mode,
       credentials: fetchOptions.credentials,
       headers: {
+        Accept: `${GRAPHQL_RESPONSE_TYPE}, application/json;q=0.9`,
         'Content-Type': 'application/json',
         ...fetchOptions.headers,
       },
@@ -85,7 +96,7 @@ const executeFetch = async ({
     };
   }
 
-  if (!response.ok) {
+  if (!response.ok && !isGraphQLResponse(response)) {
     return {
       operation,
       errors: [

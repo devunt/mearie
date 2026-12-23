@@ -76,6 +76,15 @@ export const client = createClient({
 });
 ```
 
+## Error Responses
+
+The exchange sends `Accept: application/graphql-response+json, application/json;q=0.9`, as the [GraphQL over HTTP specification](https://graphql.github.io/graphql-over-http/draft/) recommends. Set `Accept` in `headers` to send another value.
+
+When the response has an error status (`4xx` or `5xx`), its content type decides what you get:
+
+- `application/graphql-response+json`: the body is a GraphQL response, so you get its GraphQL errors.
+- Anything else: the body may come from a proxy instead of the GraphQL server, so you get an exchange error with the status in `extensions.statusCode`.
+
 ## Common Patterns
 
 ### Request Cancellation

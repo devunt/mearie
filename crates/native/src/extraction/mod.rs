@@ -1779,11 +1779,22 @@ impl<'a> Visit<'_> for Extractor<'a> {
     }
 }
 
+/// A TypeScript file is parsed without JSX: `<string>value` and `<T>(value: T) => value` mean something else with it.
+fn source_type_of(file_path: &str) -> SourceType {
+    match Path::new(file_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        Some("ts" | "mts" | "cts") => SourceType::ts(),
+        _ => SourceType::tsx(),
+    }
+}
+
 fn collect_typed_graphql_fragment_registry(
     source: &SourceBuf,
 ) -> Result<TypedGraphqlFileFragmentRegistry, Vec<MearieError>> {
     let allocator = Allocator::default();
-    let source_type = SourceType::tsx();
+    let source_type = source_type_of(&source.file_path);
 
     let parser = Parser::new(&allocator, &source.code, source_type);
     let result = parser.parse();
@@ -1822,7 +1833,7 @@ fn extract_graphql_sources_with_fragment_bindings(
     resolved_fragment_bindings: TypedGraphqlResolvedFragmentBindings,
 ) -> ExtractResult {
     let allocator = Allocator::default();
-    let source_type = SourceType::tsx();
+    let source_type = source_type_of(&source.file_path);
 
     let parser = Parser::new(&allocator, &source.code, source_type);
     let result = parser.parse();
@@ -3010,5 +3021,34 @@ mod tests {
         assert_len_eq_x!(&result.errors, 1usize);
         assert_contains!(&result.sources[0].code, "GetUser");
         assert_contains!(&result.sources[1].code, "GetComment");
+    }
+
+    #[test]
+    fn test_typescript_only_syntax_in_typescript_files() {
+        let code = r#"
+            const identity = <T>(value: T) => value;
+            const text = <string>identity(input);
+            const query = graphql(`query GetUser { user { id } }`);
+        "#;
+
+        for file_path in ["test.ts", "test.mts", "test.cts", "Test.svelte.instance.ts"] {
+            let result = extract_graphql_sources(create_source_with_path(file_path, code));
+            assert_is_empty!(&result.errors, "{}", file_path);
+            assert_len_eq_x!(&result.sources, 1usize, "{}", file_path);
+        }
+    }
+
+    #[test]
+    fn test_jsx_in_other_files() {
+        let code = r#"
+            const query = graphql(`query GetUser { user { id } }`);
+            const view = <div>{query}</div>;
+        "#;
+
+        for file_path in ["test.tsx", "test.jsx", "test.js", "Test.vue"] {
+            let result = extract_graphql_sources(create_source_with_path(file_path, code));
+            assert_is_empty!(&result.errors, "{}", file_path);
+            assert_len_eq_x!(&result.sources, 1usize, "{}", file_path);
+        }
     }
 }

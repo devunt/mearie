@@ -14,18 +14,19 @@ const RESOLVED_VIRTUAL_MODULE_ID = '\0' + VIRTUAL_MODULE_ID;
  * @returns Vite plugin.
  */
 export const mearie = (options: MearieOptions = {}): Plugin => {
+  let viteRoot: string;
   let projectRoot: string;
   let mearieConfig: ResolvedMearieConfig;
 
   let context: CodegenContext;
   let generateTimer: NodeJS.Timeout | null = null;
 
-  const ensureInitialized = async (root: string) => {
+  const ensureInitialized = async () => {
     if (context) return;
 
     const { config, cwd } = await loadConfig({
       filename: options.config,
-      root,
+      root: viteRoot,
     });
 
     projectRoot = cwd;
@@ -60,7 +61,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     generateTimer = setTimeout(() => {
       void (async () => {
         try {
-          await ensureInitialized(server.config.root);
+          await ensureInitialized();
           await context?.generate();
 
           const virtualModule = server.moduleGraph.getModuleById(RESOLVED_VIRTUAL_MODULE_ID);
@@ -79,8 +80,10 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     enforce: 'pre',
 
     async configResolved(config) {
+      viteRoot = config.root;
+
       try {
-        await ensureInitialized(config.root);
+        await ensureInitialized();
         await context?.generate();
       } catch (error) {
         report(logger, error);
@@ -92,7 +95,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     },
 
     async configureServer(server) {
-      await ensureInitialized(server.config.root);
+      await ensureInitialized();
 
       const { schema, exclude } = mearieConfig;
 
@@ -107,7 +110,7 @@ export const mearie = (options: MearieOptions = {}): Plugin => {
     },
 
     async hotUpdate({ file, type, server }) {
-      await ensureInitialized(server.config.root);
+      await ensureInitialized();
 
       const { schema, document, exclude } = mearieConfig;
       const relativePath = path.relative(projectRoot, file);

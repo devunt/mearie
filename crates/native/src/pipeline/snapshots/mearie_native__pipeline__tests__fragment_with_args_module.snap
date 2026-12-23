@@ -14,6 +14,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            fragment Avatar($size: Int! = 50) on User {\n                profilePic(size: $size)\n            }\n        "): Avatar;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

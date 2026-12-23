@@ -23,7 +23,7 @@ First, create a client and wrap your app with the provider:
 // src/App.tsx
 import { type Component } from 'solid-js';
 import { createClient, httpExchange, cacheExchange, dedupExchange, ClientProvider } from '@mearie/solid';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 const client = createClient({
   schema,

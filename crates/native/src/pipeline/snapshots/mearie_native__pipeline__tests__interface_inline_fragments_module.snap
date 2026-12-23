@@ -9,6 +9,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            query GetNode($id: ID!) {\n                node(id: $id) {\n                    id\n                    ... on User {\n                        name\n                    }\n                    ... on Post {\n                        title\n                    }\n                }\n            }\n        "): GetNode;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

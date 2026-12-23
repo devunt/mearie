@@ -31,10 +31,12 @@ impl<'a, 'b> ModuleGenerator<'a, 'b> {
     pub fn generate(&self) -> Result<SourceBuf> {
         let module_statements = self.gen_module();
         let module_declaration_statement = self.stmt_module_decl("$mearie", module_statements);
+        let schema_module_declaration_statement =
+            self.stmt_module_decl("$mearie/schema", self.ast.vec1(self.stmt_schema_declaration()));
 
         let all_statements = self.ast.vec_from_iter(chain![
             self.gen_top_level(),
-            std::iter::once(module_declaration_statement),
+            [module_declaration_statement, schema_module_declaration_statement],
         ]);
 
         let program = self.ast.program(

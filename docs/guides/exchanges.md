@@ -18,7 +18,7 @@ Mearie's exchange architecture is based on [urql's exchange system](https://near
 
 ```typescript
 import { createClient, httpExchange, cacheExchange } from '@mearie/react'; // or @mearie/vue, @mearie/svelte, @mearie/solid
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -101,7 +101,7 @@ This means:
 Sends GraphQL requests over HTTP (terminating exchange):
 
 ```typescript
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -116,7 +116,7 @@ export const client = createClient({
 Normalized caching with automatic updates:
 
 ```typescript
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -131,7 +131,7 @@ export const client = createClient({
 Automatic retry with exponential backoff:
 
 ```typescript
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -146,7 +146,7 @@ export const client = createClient({
 Deduplicates identical concurrent requests:
 
 ```typescript
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -162,7 +162,7 @@ Handles real-time subscriptions via Server-Sent Events or WebSocket (terminating
 
 ```typescript
 import { createClient as createSSEClient } from 'graphql-sse';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -185,7 +185,7 @@ export const client = createClient({
 
 ```typescript
 import { createClient as createSSEClient } from 'graphql-sse';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -206,7 +206,7 @@ export const client = createClient({
 ### Retry on Network Errors
 
 ```typescript
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -227,7 +227,7 @@ Exchanges transform operation streams. Here's a simple logging exchange:
 ```typescript
 import { pipe, tap } from '@mearie/core/stream';
 import { type Exchange } from '@mearie/react';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 const loggingExchange = (): Exchange => {
   return ({ forward }) => {

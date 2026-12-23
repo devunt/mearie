@@ -23,7 +23,7 @@ First, create a client and set it up in your app:
 <!-- src/App.svelte -->
 <script lang="ts">
 import { createClient, httpExchange, cacheExchange, dedupExchange, setClient } from '@mearie/svelte';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 const client = createClient({
   schema,

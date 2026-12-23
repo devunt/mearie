@@ -13,6 +13,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            fragment UserInfo on User {\n                name\n                email\n            }\n        "): UserInfo;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

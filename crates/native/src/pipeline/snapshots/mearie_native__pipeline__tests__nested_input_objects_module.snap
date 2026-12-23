@@ -9,6 +9,9 @@ declare module "$mearie" {
 	export function graphql(artifact: "\n            mutation CreateOrder($input: CreateOrderInput!) {\n                createOrder(input: $input) {\n                    id\n                    status\n                }\n            }\n        "): CreateOrder;
 	export const schema: import("./types.d.ts").$Schema;
 }
+declare module "$mearie/schema" {
+	export const schema: import("./types.d.ts").$Schema;
+}
 
 
 type $$Scalars = import("./types.d.ts").$Scalars;

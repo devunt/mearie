@@ -13,7 +13,7 @@ Create a client with at least one terminating exchange (like `httpExchange`):
 ```typescript
 // src/lib/graphql-client.ts
 import { createClient, httpExchange } from '@mearie/react'; // or @mearie/vue, @mearie/svelte, @mearie/solid
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -25,13 +25,17 @@ export const client = createClient({
 });
 ```
 
+::: tip
+Import `schema` from `$mearie/schema` rather than `$mearie`. The code of `$mearie` changes with every document, and the module that creates the client usually starts the app, so with `$mearie` the dev server reloads the page each time you edit a document.
+:::
+
 ## Recommended Configuration
 
 Add caching and deduplication for production use:
 
 ```typescript
 import { createClient, httpExchange, cacheExchange, dedupExchange } from '@mearie/react'; // or @mearie/vue, @mearie/svelte, @mearie/solid
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,
@@ -51,7 +55,7 @@ Transform custom GraphQL scalars like `DateTime`, `JSON`, or `UUID` between Grap
 
 ```typescript
 import { createClient, httpExchange } from '@mearie/react'; // or @mearie/vue, @mearie/svelte, @mearie/solid
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 export const client = createClient({
   schema,

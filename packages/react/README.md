@@ -22,7 +22,7 @@ First, create a client and wrap your app with the provider:
 ```tsx
 // src/App.tsx
 import { createClient, httpExchange, cacheExchange, dedupExchange, ClientProvider } from '@mearie/react';
-import { schema } from '$mearie';
+import { schema } from '$mearie/schema';
 
 const client = createClient({
   schema,

@@ -305,7 +305,10 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               cache.removeOptimistic(result.operation.key);
             }
 
-            if (result.operation.variant === 'request' && result.data) {
+            const hasErrors = !!result.errors && result.errors.length > 0;
+
+            // A field that failed is null in the data, which the cache could not tell from a field that is null.
+            if (result.operation.variant === 'request' && result.data && !hasErrors) {
               cache.writeQuery(result.operation.artifact, result.operation.variables, result.data);
             }
 
@@ -313,7 +316,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               result.operation.variant !== 'request' ||
               result.operation.artifact.kind !== 'query' ||
               getOperationFetchPolicy(result.operation) === 'network-only' ||
-              !!(result.errors && result.errors.length > 0)
+              hasErrors
             ) {
               return fromValue(result);
             }

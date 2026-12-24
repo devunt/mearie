@@ -7,6 +7,11 @@ import type { Operation } from '../exchange.ts';
 describe('httpExchange', () => {
   const mockFetch = vi.fn();
 
+  const sentHeader = (name: string, call = 0): string | null => {
+    const [, init] = mockFetch.mock.calls[call] as [string, RequestInit];
+    return new Headers(init.headers).get(name);
+  };
+
   beforeEach(() => {
     mockFetch.mockClear();
     globalThis.fetch = mockFetch;
@@ -146,8 +151,7 @@ describe('httpExchange', () => {
 
       await testExchange(exchange, forward, [operation]);
 
-      const callArgs = mockFetch.mock.calls[0]!;
-      expect((callArgs[1] as { headers: Record<string, string> }).headers['Content-Type']).toBe('application/json');
+      expect(sentHeader('Content-Type')).toBe('application/json');
     });
 
     it('should ask for a GraphQL response before plain JSON', async () => {
@@ -157,10 +161,7 @@ describe('httpExchange', () => {
 
       await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
 
-      const callArgs = mockFetch.mock.calls[0]!;
-      expect((callArgs[1] as { headers: Record<string, string> }).headers.Accept).toBe(
-        'application/graphql-response+json, application/json;q=0.9',
-      );
+      expect(sentHeader('Accept')).toBe('application/graphql-response+json, application/json;q=0.9');
     });
 
     it('should let custom headers replace the Accept header', async () => {
@@ -170,8 +171,7 @@ describe('httpExchange', () => {
 
       await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
 
-      const callArgs = mockFetch.mock.calls[0]!;
-      expect((callArgs[1] as { headers: Record<string, string> }).headers.Accept).toBe('application/json');
+      expect(sentHeader('Accept')).toBe('application/json');
     });
 
     it('should include custom headers', async () => {
@@ -189,8 +189,46 @@ describe('httpExchange', () => {
 
       await testExchange(exchange, forward, [operation]);
 
-      const callArgs = mockFetch.mock.calls[0]!;
-      expect((callArgs[1] as { headers: Record<string, string> }).headers.Authorization).toBe('Bearer token123');
+      expect(sentHeader('Authorization')).toBe('Bearer token123');
+    });
+
+    it.each([
+      ['a Headers object', new Headers({ accept: 'application/json', authorization: 'Bearer token123' })],
+      [
+        'an array of pairs',
+        [
+          ['accept', 'application/json'],
+          ['authorization', 'Bearer token123'],
+        ] as [string, string][],
+      ],
+      ['an object with lowercase names', { accept: 'application/json', authorization: 'Bearer token123' }],
+    ])('should include custom headers given as %s', async (_, headers) => {
+      mockFetch.mockResolvedValue(Response.json({ data: {} }));
+
+      const exchange = httpExchange({ url: 'http://test.com/graphql', headers });
+
+      await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+      expect(sentHeader('Authorization')).toBe('Bearer token123');
+      expect(sentHeader('Accept')).toBe('application/json');
+      expect(sentHeader('Content-Type')).toBe('application/json');
+    });
+
+    it.each([
+      ['returns', (token: string) => ({ Authorization: token })],
+      ['resolves to', (token: string) => Promise.resolve({ Authorization: token })],
+    ])('should send the headers a function %s at each request', async (_, makeHeaders) => {
+      mockFetch.mockImplementation(() => Promise.resolve(Response.json({ data: {} })));
+
+      let token = 'first';
+      const exchange = httpExchange({ url: 'http://test.com/graphql', headers: () => makeHeaders(token) });
+
+      await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+      token = 'second';
+      await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+      expect(sentHeader('Authorization', 0)).toBe('first');
+      expect(sentHeader('Authorization', 1)).toBe('second');
     });
   });
 
@@ -277,6 +315,32 @@ describe('httpExchange', () => {
 
       expect(results[0]!.errors).toBeDefined();
       expect(results[0]!.errors![0]!.message).toBe('Network error');
+    });
+
+    it('should not send a request when the headers function fails', async () => {
+      const cause = new Error('No token');
+      const exchange = httpExchange({ url: 'http://test.com/graphql', headers: () => Promise.reject(cause) });
+
+      const results = await testExchange(exchange, makeTestForward(), [makeTestOperation({ kind: 'query' })]);
+
+      const error = results[0]!.errors![0]!;
+      expect(isExchangeError(error, 'http')).toBe(true);
+      expect(error.cause).toBe(cause);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('should give no result when the headers function fails after teardown', async () => {
+      const headers = Promise.withResolvers<HeadersInit>();
+      const exchange = httpExchange({ url: 'http://test.com/graphql', headers: () => headers.promise });
+      const forward = makeTestForward((op) => {
+        headers.reject(new Error('No token'));
+        return { operation: op };
+      });
+      const operation = makeTestOperation({ kind: 'query' });
+
+      const results = await testExchange(exchange, forward, [operation, { ...operation, variant: 'teardown' }]);
+
+      expect(results.filter((result) => result.errors)).toHaveLength(0);
     });
 
     it('should handle HTTP error status codes', async () => {

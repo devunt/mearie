@@ -58,6 +58,24 @@ export const client = createClient({
 });
 ```
 
+Pass a function when a header changes while the client is in use, such as an access token. It is called each time a request is sent, retries included, and may return a promise:
+
+```typescript
+import { schema } from '$mearie/schema';
+
+export const client = createClient({
+  schema,
+  exchanges: [
+    httpExchange({
+      url: 'https://api.example.com/graphql',
+      headers: async () => ({ Authorization: `Bearer ${await getAccessToken()}` }),
+    }),
+  ],
+});
+```
+
+If the function throws or its promise rejects, no request is sent and you get an exchange error with that error as its `cause`.
+
 ### Credentials
 
 Control cookie/credential behavior:

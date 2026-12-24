@@ -28,7 +28,8 @@ type GraphQLResponse = {
 
 export type HttpOptions = {
   url: string;
-  headers?: HeadersInit;
+  /** The headers of each request, or a function that returns them, called each time a request is sent. */
+  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
   mode?: RequestMode;
   credentials?: RequestCredentials;
   fetch?: typeof globalThis.fetch;
@@ -37,7 +38,7 @@ export type HttpOptions = {
 type ExecuteFetchOptions = {
   url: string;
   fetchFn: typeof globalThis.fetch;
-  fetchOptions: { mode?: RequestMode; credentials?: RequestCredentials; headers?: HeadersInit };
+  fetchOptions: Pick<HttpOptions, 'mode' | 'credentials' | 'headers'>;
   operation: RequestOperation;
   signal: AbortSignal;
 };
@@ -63,17 +64,21 @@ const executeFetch = async ({
 
   let response;
   try {
-    await Promise.resolve();
+    const headers = new Headers(
+      await (typeof fetchOptions.headers === 'function' ? fetchOptions.headers() : fetchOptions.headers),
+    );
+    if (!headers.has('Accept')) {
+      headers.set('Accept', `${GRAPHQL_RESPONSE_TYPE}, application/json;q=0.9`);
+    }
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
 
     response = await fetchFn(url, {
       method: 'POST',
       mode: fetchOptions.mode,
       credentials: fetchOptions.credentials,
-      headers: {
-        Accept: `${GRAPHQL_RESPONSE_TYPE}, application/json;q=0.9`,
-        'Content-Type': 'application/json',
-        ...fetchOptions.headers,
-      },
+      headers,
       body: JSON.stringify({
         operationName: artifact.name,
         query: artifact.body,
@@ -82,7 +87,7 @@ const executeFetch = async ({
       signal,
     });
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
+    if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
       return null;
     }
     return {

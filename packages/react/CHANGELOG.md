@@ -1,5 +1,12 @@
 # @mearie/react
 
+## 0.5.4
+
+### Patch Changes
+
+- Updated dependencies [a14b384]
+  - @mearie/core@0.9.0
+
 ## 0.5.3
 
 ### Patch Changes

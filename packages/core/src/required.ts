@@ -27,6 +27,15 @@ const getRequiredAction = (directives?: Directive[]): RequiredAction | null => {
   return 'THROW';
 };
 
+const hasRequired = (selections: readonly Selection[]): boolean =>
+  selections.some(
+    (selection) =>
+      (selection.kind === 'Field' && getRequiredAction(selection.directives) !== null) ||
+      (selection.selections !== undefined && hasRequired(selection.selections)),
+  );
+
+// The cache keeps the data it hands out and computes later patches from it, so the data is copied where it changes
+// instead of being modified.
 const validateRequiredInner = (
   selections: readonly Selection[],
   data: unknown,
@@ -42,13 +51,14 @@ const validateRequiredInner = (
   }
 
   if (Array.isArray(data)) {
-    return data.map((item, index) => {
+    const items = data.map((item: unknown, index) => {
       const result = validateRequiredInner(selections, item, [...fieldPath, `[${index}]`], validatedMap);
       return result === CASCADE_NULL ? null : result;
     });
+    return items.some((item, index) => item !== data[index]) ? items : data;
   }
 
-  const obj = data as Record<string, unknown>;
+  let obj = data as Record<string, unknown>;
   validatedMap ??= new WeakMap();
 
   let validated = validatedMap.get(obj);
@@ -56,6 +66,14 @@ const validateRequiredInner = (
     validated = new Set<string>();
     validatedMap.set(obj, validated);
   }
+
+  const setField = (fieldName: string, value: unknown) => {
+    if (obj === data) {
+      obj = { ...obj };
+      validatedMap.set(obj, validated);
+    }
+    obj[fieldName] = value;
+  };
 
   for (const selection of selections) {
     if (selection.kind === 'Field') {
@@ -85,10 +103,12 @@ const validateRequiredInner = (
           if (result === CASCADE_NULL) {
             const isEffectivelyNullable = selection.nullable && !getRequiredAction(selection.directives);
             if (isEffectivelyNullable) {
-              obj[fieldName] = null;
+              setField(fieldName, null);
             } else {
               return CASCADE_NULL;
             }
+          } else if (result !== fieldValue) {
+            setField(fieldName, result);
           }
         }
       } else {
@@ -104,15 +124,17 @@ const validateRequiredInner = (
         }
       }
     } else if (selection.kind === 'FragmentSpread' || selection.kind === 'InlineFragment') {
-      const result = validateRequiredInner(selection.selections, data, fieldPath, validatedMap);
+      const result = validateRequiredInner(selection.selections, obj, fieldPath, validatedMap);
 
       if (result === CASCADE_NULL) {
         return CASCADE_NULL;
       }
+
+      obj = result as Record<string, unknown>;
     }
   }
 
-  return data;
+  return obj;
 };
 
 const validateRequired = (selections: readonly Selection[], data?: unknown, fieldPath: string[] = []): unknown => {
@@ -120,5 +142,5 @@ const validateRequired = (selections: readonly Selection[], data?: unknown, fiel
   return result === CASCADE_NULL ? null : result;
 };
 
-export { validateRequired, RequiredFieldError };
+export { hasRequired, validateRequired, RequiredFieldError };
 export type { RequiredAction };

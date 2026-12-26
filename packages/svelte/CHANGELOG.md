@@ -1,5 +1,12 @@
 # @mearie/svelte
 
+## 0.5.5
+
+### Patch Changes
+
+- Updated dependencies [8c105c5]
+  - @mearie/core@0.9.1
+
 ## 0.5.4
 
 ### Patch Changes

@@ -628,4 +628,54 @@ describe('validateRequired', () => {
       expect(() => validateRequired(selections, data)).toThrow(RequiredFieldError);
     });
   });
+
+  describe('source data', () => {
+    const cascade = [{ name: 'required', args: { action: 'CASCADE' } }];
+    const title: Selection = { kind: 'Field', name: 'title', type: 'String', directives: cascade };
+
+    it('should not modify the given data when CASCADE nulls a field', () => {
+      const selections: Selection[] = [
+        { kind: 'Field', name: 'post', type: 'Post', nullable: true, selections: [title] },
+        { kind: 'Field', name: 'user', type: 'User', selections: [{ kind: 'Field', name: 'id', type: 'ID' }] },
+      ];
+      const data = { post: { title: null }, user: { id: '1' } };
+
+      const result = validateRequired(selections, data) as typeof data;
+
+      expect(result).toEqual({ post: null, user: { id: '1' } });
+      expect(result.user).toBe(data.user);
+      expect(data).toEqual({ post: { title: null }, user: { id: '1' } });
+    });
+
+    it('should null an item of a nested array when CASCADE reaches it', () => {
+      const selections: Selection[] = [
+        { kind: 'Field', name: 'posts', type: 'Post', array: true, selections: [title] },
+      ];
+      const data = { posts: [{ title: 'Hello' }, { title: null }] };
+
+      expect(validateRequired(selections, data)).toEqual({ posts: [{ title: 'Hello' }, null] });
+      expect(data).toEqual({ posts: [{ title: 'Hello' }, { title: null }] });
+    });
+
+    it('should keep the changes of a fragment spread', () => {
+      const selections: Selection[] = [
+        {
+          kind: 'FragmentSpread',
+          name: 'PostFields',
+          selections: [{ kind: 'Field', name: 'post', type: 'Post', nullable: true, selections: [title] }],
+        },
+      ];
+
+      expect(validateRequired(selections, { post: { title: null } })).toEqual({ post: null });
+    });
+
+    it('should return the given data itself when nothing is nulled', () => {
+      const selections: Selection[] = [
+        { kind: 'Field', name: 'posts', type: 'Post', array: true, selections: [title] },
+      ];
+      const data = { posts: [{ title: 'Hello' }] };
+
+      expect(validateRequired(selections, data)).toBe(data);
+    });
+  });
 });

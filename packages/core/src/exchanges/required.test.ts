@@ -1,9 +1,20 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { requiredExchange } from './required.ts';
+import { cacheExchange } from './cache.ts';
 import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
-import { isExchangeError } from '../errors.ts';
-import type { Selection } from '@mearie/shared';
-import type { Operation } from '../exchange.ts';
+import { applyPatchesImmutable } from '../cache/patch.ts';
+import { createClient } from '../client.ts';
+import { GraphQLError, isExchangeError } from '../errors.ts';
+import { initObserverState, reduceObserverResult } from '../observer.ts';
+import { pipe } from '../stream/pipe.ts';
+import { filter } from '../stream/operators/filter.ts';
+import { mergeMap } from '../stream/operators/merge-map.ts';
+import { subscribe } from '../stream/sinks/subscribe.ts';
+import { fromPromise } from '../stream/sources/from-promise.ts';
+import { makeSubject } from '../stream/sources/make-subject.ts';
+import type { Artifact, Selection } from '@mearie/shared';
+import type { Patch } from '../cache/types.ts';
+import type { Operation, OperationResult } from '../exchange.ts';
 
 describe('requiredExchange', () => {
   describe('passthrough', () => {
@@ -283,6 +294,204 @@ describe('requiredExchange', () => {
       expect(results[0]!.data).toEqual({ name: 'Alice' });
       expect(results[0]!.errors).toBeUndefined();
       expect(results[1]!.errors).toHaveLength(1);
+    });
+  });
+
+  describe('cache patches', () => {
+    const makeSelections = (action: 'THROW' | 'CASCADE'): Selection[] => [
+      {
+        kind: 'Field',
+        name: 'user',
+        type: 'User',
+        nullable: true,
+        selections: [
+          { kind: 'Field', name: 'id', type: 'ID' },
+          { kind: 'Field', name: 'name', type: 'String', directives: [{ name: 'required', args: { action } }] },
+        ],
+      },
+    ];
+
+    const setup = (selections: Selection[]) => {
+      const upstream = makeSubject<OperationResult>();
+      const operations = makeSubject<Operation>();
+      const operation = makeTestOperation({ kind: 'query', selections });
+      const results: OperationResult[] = [];
+
+      pipe(
+        operations.source,
+        requiredExchange()({
+          forward: (ops$) => {
+            pipe(ops$, subscribe({}));
+            return upstream.source;
+          },
+          client: null as never,
+        }).io,
+        subscribe({ next: (result) => void results.push(result) }),
+      );
+      operations.next(operation);
+
+      return {
+        results,
+        emitData: (data: unknown) => upstream.next({ operation, data, errors: [] }),
+        emitErrors: () => upstream.next({ operation, errors: [new GraphQLError('Failed')] }),
+        emitPatches: (...patches: Patch[]) =>
+          upstream.next({ operation, metadata: { cache: { patches } }, errors: [] }),
+        teardown: () => operations.next({ variant: 'teardown', key: operation.key, metadata: {} }),
+      };
+    };
+
+    const setName = (value: unknown): Patch => ({ type: 'set', path: ['user', 'name'], value });
+
+    it('should pass patches through while the data satisfies @required', () => {
+      const { results, emitData, emitPatches } = setup(makeSelections('THROW'));
+
+      emitData({ user: { id: '1', name: 'Alice' } });
+      emitPatches(setName('Bob'));
+
+      expect(results[1]!.data).toBeUndefined();
+      expect(results[1]!.errors).toEqual([]);
+      expect(results[1]!.metadata?.cache?.patches).toEqual([setName('Bob')]);
+    });
+
+    it('should report an error without the patches when a patch nulls a @required field', () => {
+      const { results, emitData, emitPatches } = setup(makeSelections('THROW'));
+
+      emitData({ user: { id: '1', name: 'Alice' } });
+      emitPatches(setName(null));
+
+      expect(isExchangeError(results[1]!.errors![0]!, 'required')).toBe(true);
+      expect(results[1]!.data).toBeUndefined();
+      expect(results[1]!.metadata?.cache?.patches).toBeUndefined();
+    });
+
+    it('should send the whole data once a withheld patch is followed by valid data', () => {
+      const { results, emitData, emitPatches } = setup(makeSelections('THROW'));
+
+      emitData({ user: { id: '1', name: 'Alice' } });
+      emitPatches({ type: 'set', path: ['user', 'id'], value: '2' }, setName(null));
+      emitPatches(setName('Bob'));
+      emitPatches(setName('Carol'));
+
+      expect(results[2]!.data).toEqual({ user: { id: '2', name: 'Bob' } });
+      expect(results[2]!.errors).toEqual([]);
+      expect(results[2]!.metadata?.cache?.patches).toBeUndefined();
+      expect(results[3]!.metadata?.cache?.patches).toEqual([setName('Carol')]);
+    });
+
+    it('should send the cascaded data when a patch nulls a field with CASCADE, and restore it later', () => {
+      const { results, emitData, emitPatches } = setup(makeSelections('CASCADE'));
+
+      emitData({ user: { id: '1', name: 'Alice' } });
+      emitPatches(setName(null));
+      emitPatches(setName('Bob'));
+
+      expect(results[1]!.data).toEqual({ user: null });
+      expect(results[1]!.metadata?.cache?.patches).toBeUndefined();
+      expect(results[2]!.data).toEqual({ user: { id: '1', name: 'Bob' } });
+    });
+
+    it('should apply patches to the data received before CASCADE changed it', () => {
+      const { results, emitData, emitPatches } = setup(makeSelections('CASCADE'));
+
+      emitData({ user: { id: '1', name: null } });
+      emitPatches(setName('Alice'));
+
+      expect(results[0]!.data).toEqual({ user: null });
+      expect(results[1]!.data).toEqual({ user: { id: '1', name: 'Alice' } });
+    });
+
+    it('should keep passing patches through after a result with errors', () => {
+      const { results, emitData, emitErrors, emitPatches } = setup(makeSelections('THROW'));
+
+      emitData({ user: { id: '1', name: 'Alice' } });
+      emitErrors();
+      emitPatches(setName('Bob'));
+
+      expect(results[2]!.metadata?.cache?.patches).toEqual([setName('Bob')]);
+    });
+
+    it('should pass patches through when no selection has @required', () => {
+      const { results, emitData, emitPatches } = setup([{ kind: 'Field', name: 'name', type: 'String' }]);
+      const patch: Patch = { type: 'set', path: ['name'], value: null };
+
+      emitData({ name: 'Alice' });
+      emitPatches(patch);
+
+      expect(results[1]!.errors).toEqual([]);
+      expect(results[1]!.metadata?.cache?.patches).toEqual([patch]);
+    });
+
+    it('should forget the data on teardown', () => {
+      const { results, emitData, emitPatches, teardown } = setup(makeSelections('THROW'));
+
+      emitData({ user: { id: '1', name: 'Alice' } });
+      teardown();
+      emitPatches(setName(null));
+
+      expect(results[1]!.errors).toEqual([]);
+    });
+
+    it('should report a field that another query nulls in the cache', async () => {
+      const responses: Record<string, unknown> = {
+        First: { user: { __typename: 'User', id: '1', name: 'Alice' } },
+        Second: { user: { __typename: 'User', id: '1', name: null } },
+      };
+      const client = createClient({
+        schema: { entities: { User: { keyFields: ['id'] } }, inputs: {}, scalars: {} },
+        exchanges: [
+          cacheExchange(),
+          () => ({
+            name: 'server',
+            io: (ops$) =>
+              pipe(
+                ops$,
+                filter((op) => op.variant === 'request'),
+                mergeMap((op) =>
+                  fromPromise(Promise.resolve({ operation: op, data: responses[op.artifact.name], errors: [] })),
+                ),
+              ),
+          }),
+        ],
+      });
+      const makeQuery = (name: string, required: boolean): Artifact<'query'> => ({
+        kind: 'query',
+        name,
+        body: '',
+        selections: [
+          {
+            kind: 'Field',
+            name: 'user',
+            type: 'User',
+            nullable: true,
+            selections: [
+              { kind: 'Field', name: '__typename', type: 'String' },
+              { kind: 'Field', name: 'id', type: 'ID' },
+              {
+                kind: 'Field',
+                name: 'name',
+                type: 'String',
+                ...(required && { directives: [{ name: 'required' }] }),
+              },
+            ],
+          },
+        ],
+      });
+      let state = initObserverState<unknown>();
+
+      const unsubscribe = pipe(
+        client.executeQuery(makeQuery('First', true), {}),
+        subscribe({
+          next: (result) => {
+            state = reduceObserverResult(state, 'First', result, { applyPatches: applyPatchesImmutable });
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(state.emission).toBeDefined());
+      await client.query(makeQuery('Second', false), {}, { fetchPolicy: 'network-only' });
+
+      expect(state.emission?.data).toEqual(responses.First);
+      expect(state.emission?.error?.errors).toHaveLength(1);
+      unsubscribe();
     });
   });
 });

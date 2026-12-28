@@ -1,3 +1,5 @@
+import type { Selection } from '@mearie/shared';
+import { collectFields } from '../selections.ts';
 import type { Patch, PropertyPath } from './types.ts';
 import { isEqual } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
@@ -112,16 +114,18 @@ const pathToKey = (path: PropertyPath): string => path.map(String).join('\0');
 /**
  * Diffs two denormalized data snapshots to produce patches.
  * Handles entity link arrays with identity-aware splice/swap patches.
+ * With the selections of the data, a scalar whose value is an object is replaced as a whole.
  * @internal
  */
 export const diffSnapshots = (
   oldData: unknown,
   newData: unknown,
   entityArrayChanges?: Map<string, EntityArrayChange>,
+  selections?: readonly Selection[],
 ): Patch[] => {
   const patches: Patch[] = [];
 
-  const diff = (old: unknown, cur: unknown, path: PropertyPath): void => {
+  const diff = (old: unknown, cur: unknown, path: PropertyPath, selections?: readonly Selection[]): void => {
     if (isEqual(old, cur)) return;
 
     if (
@@ -141,7 +145,7 @@ export const diffSnapshots = (
         const key = pathToKey(path);
         const change = entityArrayChanges.get(key);
         if (change) {
-          diffEntityArray(old, cur, path, change);
+          diffEntityArray(old, cur, path, change, selections);
           return;
         }
       }
@@ -156,14 +160,30 @@ export const diffSnapshots = (
 
     const oldObj = old as Record<string, unknown>;
     const curObj = cur as Record<string, unknown>;
+    const fields = selections && collectFields(selections);
 
     for (const key of Object.keys(curObj)) {
       if (key === '__fragmentRef' || key === '__fragmentVars') continue;
-      diff(oldObj[key], curObj[key], [...path, key]);
+
+      const field = fields?.get(key);
+      if (field && !field.selections) {
+        if (!isEqual(oldObj[key], curObj[key])) {
+          patches.push({ type: 'set', path: [...path, key], value: curObj[key] });
+        }
+        continue;
+      }
+
+      diff(oldObj[key], curObj[key], [...path, key], field?.selections);
     }
   };
 
-  const diffEntityArray = (old: unknown[], cur: unknown[], path: PropertyPath, change: EntityArrayChange): void => {
+  const diffEntityArray = (
+    old: unknown[],
+    cur: unknown[],
+    path: PropertyPath,
+    change: EntityArrayChange,
+    selections?: readonly Selection[],
+  ): void => {
     const { oldKeys, newKeys } = change;
 
     const oldByKey = new Map<string, unknown>();
@@ -182,12 +202,12 @@ export const diffSnapshots = (
     for (const [i, item] of cur.entries()) {
       const entityKey = newKeys[i];
       if (entityKey && oldByKey.has(entityKey)) {
-        diff(oldByKey.get(entityKey), item, [...path, i]);
+        diff(oldByKey.get(entityKey), item, [...path, i], selections);
       }
     }
   };
 
-  diff(oldData, newData, []);
+  diff(oldData, newData, [], selections);
   return patches;
 };
 

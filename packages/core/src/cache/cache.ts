@@ -624,7 +624,7 @@ export class Cache {
         this.#stalled.delete(subId);
 
         const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
-        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges);
+        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
         if (patches.length > 0) {
           sub.data = traceResult.data;
           result.set(subId, patches);

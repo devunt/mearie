@@ -169,7 +169,7 @@ export const processStructuralChanges = (
         stalled.delete(subId);
 
         const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
-        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges);
+        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
         sub.data = traceResult.data;
         if (patches.length > 0) {
           result.set(subId, patches);

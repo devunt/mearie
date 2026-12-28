@@ -1,6 +1,6 @@
 {
   "name": "@mearie/solid",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "sideEffects": false,
   "type": "module",
   "exports": {

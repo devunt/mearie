@@ -1,5 +1,12 @@
 # @mearie/vue
 
+## 0.5.6
+
+### Patch Changes
+
+- Updated dependencies [d35ea5e]
+  - @mearie/core@0.9.2
+
 ## 0.5.5
 
 ### Patch Changes

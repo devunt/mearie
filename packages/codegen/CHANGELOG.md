@@ -1,5 +1,12 @@
 # @mearie/codegen
 
+## 0.3.1
+
+### Patch Changes
+
+- Updated dependencies [72a58e4]
+  - @mearie/native@0.7.1
+
 ## 0.3.0
 
 ### Minor Changes

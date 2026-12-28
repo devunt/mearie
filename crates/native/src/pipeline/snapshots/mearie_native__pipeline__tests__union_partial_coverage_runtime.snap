@@ -42,6 +42,7 @@ export const schema = {
 		"Success": { keyFields: ["id"] },
 		"Error": { keyFields: ["id"] }
 	},
+	inputs: {},
 	unions: { "Result": { members: ["Success", "Error"] } }
 };
 export const graphql = (artifact) => artifactMap[artifact];

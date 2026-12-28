@@ -37,7 +37,10 @@ export const $ListCombinations = {
 };
 export const artifactMap = { "\n            query ListCombinations {\n                a\n                b\n                c\n                d\n            }\n        ": $ListCombinations };
 export const artifactByName = { "query:ListCombinations": $ListCombinations };
-export const schema = { entities: {} };
+export const schema = {
+	entities: {},
+	inputs: {}
+};
 export const graphql = (artifact) => artifactMap[artifact];
 graphql.query = (name) => artifactByName["query:" + name];
 graphql.mutation = (name) => artifactByName["mutation:" + name];

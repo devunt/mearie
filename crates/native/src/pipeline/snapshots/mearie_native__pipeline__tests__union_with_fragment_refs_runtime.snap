@@ -108,6 +108,7 @@ export const schema = {
 		"Article": { keyFields: ["id"] },
 		"Comment": { keyFields: ["id"] }
 	},
+	inputs: {},
 	unions: { "FeedItem": { members: ["Article", "Comment"] } }
 };
 export const graphql = (artifact) => artifactMap[artifact];

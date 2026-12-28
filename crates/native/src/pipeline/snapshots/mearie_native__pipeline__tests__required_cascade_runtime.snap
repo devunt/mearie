@@ -51,10 +51,13 @@ export const $GetUserAvatar = {
 };
 export const artifactMap = { "\n            query GetUserAvatar {\n                user {\n                    id\n                    profile {\n                        id\n                        avatar @required(action: CASCADE)\n                    }\n                }\n            }\n        ": $GetUserAvatar };
 export const artifactByName = { "query:GetUserAvatar": $GetUserAvatar };
-export const schema = { entities: {
-	"User": { keyFields: ["id"] },
-	"Profile": { keyFields: ["id"] }
-} };
+export const schema = {
+	entities: {
+		"User": { keyFields: ["id"] },
+		"Profile": { keyFields: ["id"] }
+	},
+	inputs: {}
+};
 export const graphql = (artifact) => artifactMap[artifact];
 graphql.query = (name) => artifactByName["query:" + name];
 graphql.mutation = (name) => artifactByName["mutation:" + name];

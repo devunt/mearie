@@ -605,13 +605,12 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
 
         let entities_obj =
             Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, entity_properties)));
-        let mut schema_props = self.ast.vec1(self.prop_object("entities", entities_obj));
-
-        if !input_type_properties.is_empty() {
-            let input_types_obj =
-                Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, input_type_properties)));
-            schema_props.push(self.prop_object("inputs", input_types_obj));
-        }
+        let input_types_obj =
+            Expression::ObjectExpression(self.ast.alloc(self.ast.object_expression(SPAN, input_type_properties)));
+        let mut schema_props = self.ast.vec_from_array([
+            self.prop_object("entities", entities_obj),
+            self.prop_object("inputs", input_types_obj),
+        ]);
 
         if !union_properties.is_empty() {
             let unions_obj =

@@ -66,6 +66,7 @@ export const schema = {
 		"Post": { keyFields: ["id"] },
 		"User": { keyFields: ["id"] }
 	},
+	inputs: {},
 	unions: { "SearchResult": { members: ["User", "Post"] } }
 };
 export const graphql = (artifact) => artifactMap[artifact];

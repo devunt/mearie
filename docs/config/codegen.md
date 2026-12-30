@@ -29,7 +29,7 @@ Create `mearie.config.ts` for custom schema locations or advanced options:
 import { defineConfig } from 'mearie';
 
 export default defineConfig({
-  schema: 'https://api.example.com/graphql',
+  schema: './graphql/schema.graphql',
   document: 'src/**/*.{ts,tsx,vue}',
   exclude: ['**/*.test.ts'],
   scalars: {
@@ -48,16 +48,18 @@ GraphQL schema location (default: `schema.graphql`):
 
 ```typescript
 export default defineConfig({
-  // Local file
+  // Single file
   schema: './schema.graphql',
 
-  // Remote URL
-  schema: 'https://api.example.com/graphql',
+  // Glob pattern
+  schema: './graphql/**/*.graphql',
 
   // Multiple schemas
   schema: ['./schema1.graphql', './schema2.graphql'],
 });
 ```
+
+The schema is read from local files. URLs are not supported.
 
 ### `document`
 
@@ -65,7 +67,7 @@ Glob patterns for files to process (default: `**/*.{js,jsx,ts,tsx,vue,svelte,ast
 
 ```typescript
 export default defineConfig({
-  schema: 'https://api.example.com/graphql',
+  schema: './schema.graphql',
   document: 'src/**/*.{ts,tsx}',
 });
 ```
@@ -76,7 +78,7 @@ Glob patterns to exclude (default: `['**/node_modules/**', '**/dist/**']`):
 
 ```typescript
 export default defineConfig({
-  schema: 'https://api.example.com/graphql',
+  schema: './schema.graphql',
   exclude: ['**/*.test.ts', '**/*.spec.ts'],
 });
 ```
@@ -87,7 +89,7 @@ Map custom GraphQL scalars to TypeScript types:
 
 ```typescript
 export default defineConfig({
-  schema: 'https://api.example.com/graphql',
+  schema: './schema.graphql',
   scalars: {
     DateTime: 'Date',
     JSON: 'Record<string, any>',

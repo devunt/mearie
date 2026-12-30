@@ -78,6 +78,8 @@ export class Cache {
           entityStaleCleared.add(storageKey);
         }
 
+        this.#optimistic.record(null, depKey, oldValue as FieldValue, newValue as FieldValue);
+
         if (!isEqual(oldValue, newValue)) {
           changes.push({
             depKey,
@@ -383,7 +385,6 @@ export class Cache {
    */
   writeOptimistic<T extends Artifact>(key: string, artifact: T, variables: VariablesOf<T>, data: DataOf<T>): void {
     const changes: FieldChange[] = [];
-    const optimisticChanges = new Map<DependencyKey, { old: FieldValue; new: FieldValue }>();
 
     normalize(
       this.#schemaMeta,
@@ -393,6 +394,8 @@ export class Cache {
       variables as Record<string, unknown>,
       (storageKey, fieldKey, oldValue, newValue) => {
         const depKey = makeDependencyKey(storageKey, fieldKey);
+        this.#optimistic.record(key, depKey, oldValue as FieldValue, newValue as FieldValue);
+
         if (!isEqual(oldValue, newValue)) {
           changes.push({
             depKey,
@@ -401,12 +404,10 @@ export class Cache {
             oldValue: oldValue as FieldValue,
             newValue: newValue as FieldValue,
           });
-          optimisticChanges.set(depKey, { old: oldValue as FieldValue, new: newValue as FieldValue });
         }
       },
     );
 
-    this.#optimistic.push(key, optimisticChanges);
     this.#notifySubscribers(changes);
   }
 
@@ -547,6 +548,7 @@ export class Cache {
     this.#registry.clear();
     this.#subscriptions.clear();
     this.#stalled.clear();
+    this.#optimistic.clear();
     this.#stale.clear();
   }
 

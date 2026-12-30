@@ -29,6 +29,9 @@ export const requiredExchange = (): Exchange => {
         try {
           return { ...result, data: validateRequired(operation.artifact.selections, result.data) };
         } catch (error) {
+          // The errors of the response tell why the field is null.
+          if (hasErrors(result)) return result;
+
           return {
             ...result,
             errors: [

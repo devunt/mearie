@@ -53,7 +53,13 @@ export class OptimisticStack {
         restorations.push({ depKey, ...parseDependencyKey(depKey), oldValue, newValue });
       }
 
-      if (writes.every((write) => write.key === null)) {
+      // Results below the oldest layer that is left can no longer change places with a layer. Without this, a field that
+      // always has an open layer would keep all of its results, and every rollback would repeat them.
+      while (writes[0]?.key === null) {
+        field.base = mergeFieldValue(field.base, writes.shift()!.value, false) as FieldValue;
+      }
+
+      if (writes.length === 0) {
         this.#fields.delete(depKey);
       }
     }

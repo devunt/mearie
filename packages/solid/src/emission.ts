@@ -1,13 +1,7 @@
+import { markRaw } from 'solid-js';
 import { markSafeError } from '@solidjs/web';
 import type { ObserverEmission, OperationError } from '@mearie/core';
-import {
-  AggregatedError,
-  ExchangeError,
-  GraphQLError,
-  isAggregatedError,
-  isExchangeError,
-  isGraphQLError,
-} from '@mearie/core';
+import { AggregatedError, ExchangeError, GraphQLError, isExchangeError, isGraphQLError } from '@mearie/core';
 
 /** The state of a query for one set of variables, which the memo of the query passes on. */
 export type Emission<D> = ObserverEmission<D>;
@@ -107,15 +101,6 @@ export const readTag = <D>(tag: Tag): Emission<D> | undefined => {
 export const isTag = (value: unknown): value is Tag => typeof value === 'object' && value !== null && 'from' in value;
 
 /**
- * Tells whether an error comes from a field with `@required` that is null.
- * @internal
- * @param error - The error.
- * @returns Whether it does.
- */
-export const isRequiredViolation = (error: unknown): boolean =>
-  isAggregatedError(error) && error.errors.some((item) => isExchangeError(item, 'required'));
-
-/**
  * Tells whether reading the data has to throw. A failed request leaves the data on the screen as it is, but a violation
  * of `@required` means that the data itself is wrong by now.
  * @internal
@@ -123,7 +108,8 @@ export const isRequiredViolation = (error: unknown): boolean =>
  * @returns Whether to throw its error.
  */
 export const shouldThrow = (emission: Emission<unknown>): boolean =>
-  emission.error !== undefined && (emission.data === undefined || isRequiredViolation(emission.error));
+  emission.error !== undefined &&
+  (emission.data === undefined || emission.error.errors.some((error) => isExchangeError(error, 'required')));
 
 /**
  * Identifies an object when Solid matches the new data with the data on the screen. Objects of different types may
@@ -134,3 +120,23 @@ export const shouldThrow = (emission: Emission<unknown>): boolean =>
  */
 export const itemKey = (item: { id?: string | number | null; __typename?: string }): string | undefined =>
   item.id === undefined || item.id === null ? undefined : `${item.__typename ?? ''}:${item.id}`;
+
+const visited = new WeakSet<object>();
+
+/**
+ * Keeps custom scalars that are class instances out of the store that the data goes into. Solid would wrap them in a
+ * proxy, which cannot read their private fields.
+ * @internal
+ * @param value - The data. What it shares with data that was given before is skipped.
+ */
+export const keepScalars = (value: unknown): void => {
+  if (typeof value !== 'object' || value === null || visited.has(value)) return;
+  visited.add(value);
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (Array.isArray(value) || prototype === Object.prototype || prototype === null) {
+    for (const item of Object.values(value)) keepScalars(item);
+  } else {
+    markRaw(value);
+  }
+};

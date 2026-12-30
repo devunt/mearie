@@ -1,9 +1,19 @@
 import { flush } from 'solid-js';
 import { render } from '@solidjs/web';
 import { vi } from 'vitest';
-import type { Artifact, Client, Exchange, Operation, OperationResult } from '@mearie/core';
+import type { Artifact, Client, Exchange, Operation, OperationResult, QueryOptions } from '@mearie/core';
 import { ExchangeError, GraphQLError, cacheExchange, createClient, stringify } from '@mearie/core';
-import { filter, fromPromise, fromValue, makeSubject, merge, mergeMap, pipe, takeUntil } from '@mearie/core/stream';
+import {
+  filter,
+  fromPromise,
+  fromValue,
+  makeSubject,
+  map,
+  merge,
+  mergeMap,
+  pipe,
+  takeUntil,
+} from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { scalars, schema } from './test-schema.ts';
 
@@ -18,7 +28,13 @@ export const createMockClient = () => {
   };
 
   const client = {
-    executeQuery: vi.fn(() => subjects.query.source),
+    // As with a real client, a result carries the metadata of the query it is for.
+    executeQuery: vi.fn((_query: unknown, _variables: unknown, options?: QueryOptions) =>
+      pipe(
+        subjects.query.source,
+        map((result) => ({ ...result, operation: { ...result.operation, metadata: options?.metadata ?? {} } })),
+      ),
+    ),
     executeMutation: vi.fn(() => subjects.mutation.source),
     executeSubscription: vi.fn(() => subjects.subscription.source),
     executeFragment: vi.fn(() => subjects.fragment.source),

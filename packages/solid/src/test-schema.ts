@@ -5,9 +5,16 @@ type Selection = Artifact['selections'][number];
 /** A custom scalar that is a class instance, which the hydration serializer cannot carry. */
 export class Money {
   readonly amount: number;
+  // A proxy of the instance could not read it.
+  readonly #text: string;
 
   constructor(amount: number) {
     this.amount = amount;
+    this.#text = String(amount);
+  }
+
+  format(): string {
+    return this.#text;
   }
 }
 

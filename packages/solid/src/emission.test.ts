@@ -1,6 +1,7 @@
+import { createStore } from 'solid-js';
 import { describe, expect, it } from 'vitest';
 import { AggregatedError, ExchangeError, GraphQLError, type OperationError } from '@mearie/core';
-import { createTag, itemKey, readTag, shouldThrow, type Emission } from './emission.ts';
+import { createTag, itemKey, keepScalars, readTag, shouldThrow, type Emission } from './emission.ts';
 
 const emit = (data?: unknown, ...errors: OperationError[]): Emission<unknown> => ({
   key: 'GetUser',
@@ -76,5 +77,54 @@ describe('itemKey', () => {
 
   it('tells apart the same id of different types', () => {
     expect(itemKey({ __typename: 'User', id: '1' })).not.toBe(itemKey({ __typename: 'Post', id: '1' }));
+  });
+});
+
+describe('keepScalars', () => {
+  class Money {
+    #amount = 100;
+    format() {
+      return `${this.#amount}`;
+    }
+  }
+
+  it('keeps class instances out of a store, wherever they are', () => {
+    const [root, inList, inObject] = [new Money(), new Money(), new Money()];
+    const data = {
+      root,
+      users: [{ balance: inObject, history: [inList, null] }],
+    };
+    keepScalars(data);
+    const [store] = createStore(data);
+
+    expect(store.root).toBe(root);
+    expect(store.users[0]!.balance).toBe(inObject);
+    expect(store.users[0]!.history[0]).toBe(inList);
+    expect(store.root.format()).toBe('100');
+  });
+
+  it('leaves the objects and lists of the data to the store', () => {
+    const bare = Object.assign(Object.create(null) as object, { name: 'Bob' });
+    const data = { users: [{ name: 'Alice' }], bare };
+    keepScalars(data);
+    const [store] = createStore(data);
+
+    expect(store.users).not.toBe(data.users);
+    expect(store.users[0]).not.toBe(data.users[0]);
+    expect(store.bare).not.toBe(bare);
+  });
+
+  it('finds what a patch added to data that was given before', () => {
+    const data = { users: [{ balance: new Money() }] };
+    keepScalars(data);
+    const added = new Money();
+    const next = { users: [...data.users, { balance: added }] };
+    keepScalars(next);
+
+    expect(createStore(next)[0].users[1]!.balance).toBe(added);
+  });
+
+  it.each([undefined, null, 1, 'text'])('accepts %s', (value) => {
+    expect(() => keepScalars(value)).not.toThrow();
   });
 });

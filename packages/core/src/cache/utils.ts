@@ -191,7 +191,7 @@ export const markNormalized = (obj: object): void => {
   Object.defineProperty(obj, NormalizedKey, { value: true });
 };
 
-export const isNormalizedRecord = (value: unknown): boolean => {
+const isNormalizedRecord = (value: unknown): boolean => {
   return typeof value === 'object' && value !== null && NormalizedKey in value;
 };
 
@@ -201,9 +201,10 @@ export const isNormalizedRecord = (value: unknown): boolean => {
  * unmarked plain objects (e.g. JSON scalars) are atomically replaced.
  * When {@link deep} is true, all objects are recursively merged unconditionally.
  * Arrays are element-wise merged, entity links and primitives use last-write-wins.
+ * Neither value is modified, because optimistic layers and field changes keep the values they have seen.
  * @internal
  */
-const mergeFieldValue = (existing: unknown, incoming: unknown, deep: boolean): unknown => {
+export const mergeFieldValue = (existing: unknown, incoming: unknown, deep: boolean): unknown => {
   if (isNullish(existing) || isNullish(incoming)) {
     return incoming;
   }
@@ -230,12 +231,16 @@ const mergeFieldValue = (existing: unknown, incoming: unknown, deep: boolean): u
     return incoming;
   }
 
-  mergeFields(existing as Record<string, unknown>, incoming, deep);
-  return existing;
+  const merged = { ...(existing as Record<string, unknown>) };
+  if (isNormalizedRecord(existing)) {
+    markNormalized(merged);
+  }
+  mergeFields(merged, incoming, deep);
+  return merged;
 };
 
 /**
- * Deeply merges source fields into target.
+ * Deeply merges source fields into target, which is modified. The values of its fields are not.
  * When {@link deep} is false (default), only {@link markNormalized normalized}
  * objects are recursively merged; unmarked objects are atomically replaced.
  * When {@link deep} is true, all objects are recursively merged unconditionally.

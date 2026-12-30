@@ -130,7 +130,7 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
     if (!shouldThrow(emission)) return () => emission.data;
 
     // This memo depends on nothing, so only `reset` of `<Errored>` runs it again. Thrown by a memo with dependencies,
-    // the error would also be gone once variables that were loading turn out the same.
+    // the error would also be gone once variables that were loading turn out the same (solidjs/solid#5833).
     let isThrown = false;
     return createMemo((): undefined => {
       if (isThrown) return;

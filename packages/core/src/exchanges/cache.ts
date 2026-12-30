@@ -3,6 +3,7 @@ import type { Exchange, RequestOperation, OperationResult } from '../exchange.ts
 import type { FetchPolicy } from '../client.ts';
 import type { CacheNotification, CacheOperations, CacheSnapshot, InvalidateTarget, Patch } from '../cache/types.ts';
 import { Cache } from '../cache/cache.ts';
+import { applyPatchesImmutable } from '../cache/patch.ts';
 import { pipe } from '../stream/pipe.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromValue } from '../stream/sources/from-value.ts';
@@ -89,10 +90,25 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               const results = makeSubject<OperationResult>();
               const unsubscribes: (() => void)[] = [];
               const subIds: number[] = [];
+              const items: unknown[] = [];
+              // The items while some of them have no data. The list is `null` until then, which patches cannot change.
+              let waiting: unknown[] | undefined;
 
               for (const [index, ref] of fragmentRef.entries()) {
                 const listener = (notification: CacheNotification) => {
-                  if (notification.type === 'patch') {
+                  if (waiting && notification.type === 'patch') {
+                    waiting[index] = applyPatchesImmutable(waiting[index], notification.patches);
+                    if (waiting.includes(null)) return;
+                    const data = waiting;
+                    const { stale } = cache.readFragments(op.artifact, fragmentRef);
+                    waiting = undefined;
+                    results.next({
+                      operation: op,
+                      data,
+                      ...(stale && { metadata: { cache: { stale: true } } }),
+                      errors: [],
+                    });
+                  } else if (notification.type === 'patch') {
                     const indexedPatches: Patch[] = notification.patches.map(
                       (patch) => ({ ...patch, path: [index, ...patch.path] }) as Patch,
                     );
@@ -104,6 +120,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                       for (const subId of subIds) {
                         cache.dropPending(subId);
                       }
+                      waiting = undefined;
                       results.next({
                         operation: op,
                         data,
@@ -114,10 +131,12 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   }
                 };
 
-                const { subId, unsubscribe } = cache.subscribeFragment(op.artifact, ref, listener);
+                const { data, subId, unsubscribe } = cache.subscribeFragment(op.artifact, ref, listener);
                 subIds.push(subId);
+                items.push(data);
                 unsubscribes.push(unsubscribe);
               }
+              if (items.includes(null)) waiting = items;
 
               const { data: initialData, stale: initialStale } = cache.readFragments(op.artifact, fragmentRef);
 
@@ -245,7 +264,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 if (!hadData) return;
                 lost.add(op.key);
                 results.next({ operation: op, metadata: { cache: { patches: [], stale: true } }, errors: [] });
-                if (!requested.has(op.key)) refetch$.next(op);
+                // The query can have stopped in its callback.
+                if (subscriptionHasData.has(op.key) && !requested.has(op.key)) refetch$.next(op);
               } else {
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);

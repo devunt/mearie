@@ -24,7 +24,7 @@ import type {
   VariablesOf,
 } from '@mearie/core';
 import { AggregatedError, GraphQLError, cacheExchange, dedupExchange, isExchangeError, stringify } from '@mearie/core';
-import { fromValue, pipe, tap } from '@mearie/core/stream';
+import { fromValue, pipe, subscribe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
@@ -195,6 +195,13 @@ const openUser = (
       ),
     showUser,
   );
+
+/** Gives all of the user, unlike `LikeUser`. */
+const SaveUser: Artifact<'mutation', 'SaveUser', DataOf<typeof GetUser>, { id: string }> = {
+  ...GetUser,
+  kind: 'mutation',
+  name: 'SaveUser',
+};
 
 const createUser = (likes: number, id = '1'): DataOf<typeof GetUser> => ({
   user: { __typename: 'User', id, name: `Name of ${id}`, likes, balance: new Money(100) },
@@ -780,6 +787,71 @@ describe('createQuery errors', () => {
 
     expect(root.textContent).toBe('Name of 1 likes: 5');
     expect(server.requests).toEqual([]);
+  });
+
+  it.each([
+    ['<Loading> within <Errored>', false],
+    ['<Errored> within <Loading>', true],
+  ])('leaves a cache-only miss once all of the data is in the cache: %s', async (_name, isLoadingOutside) => {
+    const server = createServer();
+    const { root } = openPage(
+      server.client,
+      () =>
+        createQuery(
+          GetUser,
+          () => ({ id: '1' }),
+          () => ({ fetchPolicy: 'cache-only' }),
+        ),
+      showUser,
+      isLoadingOutside,
+    );
+    await server.query(GetUserLikes, { id: '1' });
+    expect(root.textContent).toBe('failed');
+
+    await server.query(GetUser, { id: '1' });
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    await server.like('1');
+    expect(root.textContent).toBe('Name of 1 likes: 2');
+    expect(server.requests).toHaveLength(3);
+  });
+
+  it.each([
+    ['to the error', undefined, 'failed'],
+    ['to initialData', createUser(5), 'Name of 1 likes: 5'],
+  ])('goes back when cache-only data came from a mutation that fails: %s', async (_name, initialData, text) => {
+    const server = createServer();
+    const { root } = openUser(server.client, () => ({ fetchPolicy: 'cache-only', initialData }));
+    await tick();
+    expect(root.textContent).toBe(text);
+
+    const saved = server.client.mutation(SaveUser, { id: '1' }, {
+      metadata: { cache: { optimisticResponse: createUser(50) } },
+    } as MutationOptions<typeof SaveUser>);
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 50');
+
+    await Promise.all([expect(saved).rejects.toThrow(), server.fail()]);
+    await tick();
+    expect(root.textContent).toBe(text);
+
+    await server.query(GetUser, { id: '1' });
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+  });
+
+  it('gives null until the data is in the cache when cache-only is the default of the cache', async () => {
+    const server = createServer((http) => [cacheExchange({ fetchPolicy: 'cache-only' }), http]);
+    const { root } = openPage(
+      server.client,
+      () => createQuery(GetUser, () => ({ id: '1' })),
+      (data) => ((data as unknown) === null ? 'null' : showUser(data)),
+    );
+    await server.query(GetUserLikes, { id: '1' });
+    expect(root.textContent).toBe('null');
+
+    await server.query(GetUser, { id: '1' });
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+    expect(server.requests).toHaveLength(2);
   });
 
   it('leaves the error boundary when variables change', async () => {
@@ -1555,6 +1627,37 @@ describe('createQuery with optimistic responses', () => {
     await liked;
     await tick();
     expect(root.textContent).toBe('Name of 1 likes: 2');
+  });
+
+  // Not in an effect, as Solid runs effects once every query has the new data.
+  it('shows the latest data when a listener to another query changes the cache', async () => {
+    const server = createServer();
+    await server.query(GetUser, { id: '1' });
+    let isReset = false;
+    cleanups.push(
+      pipe(
+        server.client.executeQuery(GetUserLikes, { id: '1' }),
+        subscribe({
+          next: ({ metadata }) => {
+            if (isReset || !metadata?.cache?.patches) return;
+            isReset = true;
+            const optimisticResponse = { likeUser: { __typename: 'User' as const, id: '1', likes: 0 } };
+            server.client
+              .mutation(LikeUser, { id: '1' }, { metadata: { cache: { optimisticResponse } } })
+              .catch(() => {});
+          },
+        }),
+      ),
+    );
+    const { root } = openUser(server.client);
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    server.user.likes = 5;
+    await server.query(GetUser, { id: '1' });
+
+    expect(isReset).toBe(true);
+    expect(root.textContent).toBe('Name of 1 likes: 0');
   });
 });
 

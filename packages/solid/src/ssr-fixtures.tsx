@@ -1071,6 +1071,8 @@ export const fixtures = {
   'error cache-first': failing({ fetchPolicy: 'cache-first' }),
   'error cache-and-network': failing({ fetchPolicy: 'cache-and-network' }),
   'error network-only': failing({ fetchPolicy: 'network-only' }),
+  // The server requests nothing.
+  'error cache-only': failing({ fetchPolicy: 'cache-only' }, { steps: [] }),
   'error without cache': failing({}, { exchanges: withoutCache }),
   'error changing policy': {
     App: (props) => (

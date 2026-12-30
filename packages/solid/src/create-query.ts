@@ -28,6 +28,7 @@ import type {
 import {
   AggregatedError,
   ExchangeError,
+  acceptInitialData,
   acceptResult,
   applyPatchesImmutable,
   computeObserverKey,
@@ -93,11 +94,8 @@ type CreateQueryFn = {
 const getFetchPolicy = (options: QueryOptions | undefined): FetchPolicy | undefined =>
   options?.fetchPolicy ?? options?.metadata?.cache?.fetchPolicy;
 
-/** With `cache-only`, the cache answers `null` when it does not have the data, which is not a valid result. */
-const rejectCacheMiss = (result: OperationResult): OperationResult =>
-  result.data === null && !result.errors?.length
-    ? { ...result, errors: [new ExchangeError('Query data not found in cache', { exchangeName: 'cache' })] }
-    : result;
+/** With `cache-only`, the cache answers `null` while it does not have the data, which is not a valid result. */
+const isCacheMiss = (result: OperationResult): boolean => result.data === null && !result.errors?.length;
 
 /** The options for an operation of a refetch, which may not share the request of another component. */
 const toOwnOptions = <T extends Artifact<'query'>>(
@@ -159,12 +157,16 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   const isSubscribedToCache = (current: CreateQueryOptions<T> | undefined): boolean =>
     client.maybeExtension('cache') !== undefined && getFetchPolicy(current) !== 'network-only';
 
-  /** Tells whether the error the server rendered is the final answer, as the policy asks for no request after it. */
+  /**
+   * Tells whether the error the server rendered is the final answer, as the policy asks for no request after it. With
+   * `cache-only`, there is none either, but the cache of the browser may have the data, or get it later.
+   */
   const keepsError = (value: Emission<Data> | Tag, current: CreateQueryOptions<T> | undefined): value is Tag =>
     isTag(value) &&
     value.from === 'error' &&
     isSubscribedToCache(current) &&
-    getFetchPolicy(current) !== 'cache-and-network';
+    getFetchPolicy(current) !== 'cache-and-network' &&
+    getFetchPolicy(current) !== 'cache-only';
 
   let lastInitialData: InitialDataRef | undefined;
 
@@ -281,7 +283,18 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
           source,
           subscribe({
             next: (operationResult) => {
-              accept(policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult);
+              if (policy !== 'cache-only' || !isCacheMiss(operationResult)) {
+                accept(operationResult);
+                return;
+              }
+
+              // What the cache gave before is wrong by now, such as an optimistic response whose mutation has failed.
+              state = initObserverState();
+              const initialData = currentOptions?.initialData;
+              // A copy, as Solid goes on showing the newer data if a store gets an object that it had before.
+              if (initialData !== undefined) state = acceptInitialData(state, key, copyPlain(initialData));
+              const error = new ExchangeError('Query data not found in cache', { exchangeName: 'cache' });
+              accept({ ...operationResult, errors: [error] });
             },
           }),
         );

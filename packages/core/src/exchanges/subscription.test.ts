@@ -493,6 +493,13 @@ describe('subscriptionExchange', () => {
       ]);
     });
 
+    it('should unsubscribe from a failed attempt without waiting for the next one', async () => {
+      const subscription = await run(failAlways);
+
+      expect(subscription.times).toEqual([0]);
+      expect(subscription.attempt(0).unsubscribe).toHaveBeenCalledOnce();
+    });
+
     it('should not unsubscribe twice when the next attempt fails at once and the app closes the subscription', async () => {
       const subscription = await run(
         (attempt, index) => {

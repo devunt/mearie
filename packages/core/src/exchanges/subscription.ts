@@ -92,12 +92,17 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
             let failures = 0;
             let completed = false;
 
+            // A client can hold on to its connection for an attempt that failed until that is unsubscribed from.
+            const release = () => {
+              unsubscribe?.();
+              unsubscribe = undefined;
+            };
+
             const doSubscribe = () => {
               if (completed) return;
 
-              // A client can hold on to its connection for an attempt that failed until that is unsubscribed from.
-              unsubscribe?.();
-              unsubscribe = undefined;
+              // An attempt that failed before `subscribe` returned could not be released then.
+              release();
 
               unsubscribe = client.subscribe(
                 {
@@ -161,6 +166,7 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
 
                     // The same delays as the default of `retryExchange`.
                     timer = setTimeout(doSubscribe, Math.min(1000 * 2 ** failures++, 30_000));
+                    release();
                   },
                   complete: observer.complete,
                 },
@@ -172,7 +178,7 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
             return () => {
               completed = true;
               clearTimeout(timer);
-              unsubscribe?.();
+              release();
             };
           });
 

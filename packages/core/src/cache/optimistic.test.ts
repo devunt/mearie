@@ -4,32 +4,18 @@ import type { DependencyKey, FieldValue } from './types.ts';
 
 const dk = (storageKey: string, fieldName: string): DependencyKey => `${storageKey}.${fieldName}@{}` as DependencyKey;
 
-type ChangeEntry = [DependencyKey, { old: FieldValue; new: FieldValue }];
+type Write = [DependencyKey, { old: FieldValue; new: FieldValue }];
+
+const push = (stack: OptimisticStack, key: string | null, writes: Write[]): void => {
+  for (const [depKey, write] of writes) {
+    stack.record(key, depKey, write.old, write.new);
+  }
+};
 
 describe('OptimisticStack', () => {
-  it('records field changes', () => {
-    const stack = new OptimisticStack();
-    const changes = new Map<DependencyKey, { old: FieldValue; new: FieldValue }>([
-      [dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }],
-    ] satisfies ChangeEntry[]);
-
-    stack.push('mutation-1', changes);
-
-    expect(stack.has('mutation-1')).toBe(true);
-  });
-
-  it('has returns false for unknown key', () => {
-    const stack = new OptimisticStack();
-    expect(stack.has('unknown')).toBe(false);
-  });
-
   it('rollback restores old values for single entry', () => {
     const stack = new OptimisticStack();
-    const changes = new Map<DependencyKey, { old: FieldValue; new: FieldValue }>([
-      [dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }],
-    ] satisfies ChangeEntry[]);
-
-    stack.push('mutation-1', changes);
+    push(stack, 'mutation-1', [[dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }]]);
 
     const restorations = stack.rollback('mutation-1');
     expect(restorations).toHaveLength(1);
@@ -38,22 +24,17 @@ describe('OptimisticStack', () => {
       oldValue: 'Bob',
       newValue: 'Alice',
     });
-    expect(stack.has('mutation-1')).toBe(false);
+    expect(stack.rollback('mutation-1')).toEqual([]);
   });
 
   it('rollback skips fields overwritten by later entries', () => {
     const stack = new OptimisticStack();
 
-    const pushEntries = (entries: [string, ChangeEntry[]][]) => {
-      for (const [key, changes] of entries) {
-        stack.push(key, new Map<DependencyKey, { old: FieldValue; new: FieldValue }>(changes));
-      }
-    };
-
-    pushEntries([
+    const layers: [string, Write[]][] = [
       ['A', [[dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }]]],
       ['B', [[dk('User:1', 'name'), { old: 'Bob', new: 'Charlie' }]]],
-    ]);
+    ];
+    for (const [key, writes] of layers) push(stack, key, writes);
 
     const restorationsA = stack.rollback('A');
     expect(restorationsA).toHaveLength(0);
@@ -69,13 +50,7 @@ describe('OptimisticStack', () => {
   it('rollback returns correct values with earlier entry still active', () => {
     const stack = new OptimisticStack();
 
-    const pushEntries = (entries: [string, ChangeEntry[]][]) => {
-      for (const [key, changes] of entries) {
-        stack.push(key, new Map<DependencyKey, { old: FieldValue; new: FieldValue }>(changes));
-      }
-    };
-
-    pushEntries([
+    const layers: [string, Write[]][] = [
       [
         'A',
         [
@@ -84,7 +59,8 @@ describe('OptimisticStack', () => {
         ],
       ],
       ['B', [[dk('User:1', 'name'), { old: 'Bob', new: 'Charlie' }]]],
-    ]);
+    ];
+    for (const [key, writes] of layers) push(stack, key, writes);
 
     const restorationsB = stack.rollback('B');
     expect(restorationsB).toHaveLength(1);
@@ -102,14 +78,10 @@ describe('OptimisticStack', () => {
 
   it('multiple fields across entries', () => {
     const stack = new OptimisticStack();
-
-    stack.push(
-      'A',
-      new Map<DependencyKey, { old: FieldValue; new: FieldValue }>([
-        [dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }],
-        [dk('User:1', 'email'), { old: 'alice@test.com', new: 'bob@test.com' }],
-      ] satisfies ChangeEntry[]),
-    );
+    push(stack, 'A', [
+      [dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }],
+      [dk('User:1', 'email'), { old: 'alice@test.com', new: 'bob@test.com' }],
+    ]);
 
     const restorations = stack.rollback('A');
     expect(restorations).toHaveLength(2);
@@ -118,13 +90,7 @@ describe('OptimisticStack', () => {
   it('three-layer rollback with shared and unique fields', () => {
     const stack = new OptimisticStack();
 
-    const pushEntries = (entries: [string, ChangeEntry[]][]) => {
-      for (const [key, changes] of entries) {
-        stack.push(key, new Map<DependencyKey, { old: FieldValue; new: FieldValue }>(changes));
-      }
-    };
-
-    pushEntries([
+    const layers: [string, Write[]][] = [
       ['A', [[dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }]]],
       [
         'B',
@@ -134,7 +100,8 @@ describe('OptimisticStack', () => {
         ],
       ],
       ['C', [[dk('User:1', 'name'), { old: 'Charlie', new: 'Dave' }]]],
-    ]);
+    ];
+    for (const [key, writes] of layers) push(stack, key, writes);
 
     const restorationsB = stack.rollback('B');
     expect(restorationsB).toHaveLength(1);
@@ -153,55 +120,42 @@ describe('OptimisticStack', () => {
     });
   });
 
-  it('same key pushed twice', () => {
+  it('rollback removes all writes of a key', () => {
     const stack = new OptimisticStack();
+    push(stack, 'mutation-1', [[dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }]]);
+    push(stack, 'mutation-1', [
+      [dk('User:1', 'name'), { old: 'Bob', new: 'Carol' }],
+      [dk('User:1', 'email'), { old: 'a@x', new: 'b@x' }],
+    ]);
 
-    stack.push(
-      'mutation-1',
-      new Map<DependencyKey, { old: FieldValue; new: FieldValue }>([
-        [dk('User:1', 'name'), { old: 'Alice', new: 'Bob' }],
-      ] satisfies ChangeEntry[]),
-    );
-    expect(stack.has('mutation-1')).toBe(true);
-
-    stack.push(
-      'mutation-1',
-      new Map<DependencyKey, { old: FieldValue; new: FieldValue }>([
-        [dk('User:1', 'email'), { old: 'a@x', new: 'b@x' }],
-      ] satisfies ChangeEntry[]),
-    );
-
-    const firstRollback = stack.rollback('mutation-1');
-    expect(firstRollback).toHaveLength(1);
-    expect(firstRollback[0]).toMatchObject({
-      depKey: dk('User:1', 'name'),
-      oldValue: 'Bob',
-      newValue: 'Alice',
-    });
-
-    expect(stack.has('mutation-1')).toBe(true);
-
-    const secondRollback = stack.rollback('mutation-1');
-    expect(secondRollback).toHaveLength(1);
-    expect(secondRollback[0]).toMatchObject({
-      depKey: dk('User:1', 'email'),
-      oldValue: 'b@x',
-      newValue: 'a@x',
-    });
-
-    expect(stack.has('mutation-1')).toBe(false);
+    expect(stack.rollback('mutation-1')).toMatchObject([
+      { depKey: dk('User:1', 'name'), oldValue: 'Carol', newValue: 'Alice' },
+      { depKey: dk('User:1', 'email'), oldValue: 'b@x', newValue: 'a@x' },
+    ]);
+    expect(stack.rollback('mutation-1')).toEqual([]);
   });
 
-  it('push with empty changes map', () => {
+  it('ignores a result for a field that no layer has written', () => {
     const stack = new OptimisticStack();
+    const name = dk('User:1', 'name');
+    push(stack, 'other', [[dk('User:1', 'email'), { old: 'a@x', new: 'b@x' }]]);
 
-    stack.push('empty-op', new Map());
+    push(stack, null, [[name, { old: 'Alice', new: 'Bob' }]]);
+    push(stack, 'A', [[name, { old: 'Carol', new: 'Dave' }]]);
 
-    expect(stack.has('empty-op')).toBe(true);
+    expect(stack.rollback('A')).toMatchObject([{ oldValue: 'Dave', newValue: 'Carol' }]);
+  });
 
-    const restorations = stack.rollback('empty-op');
-    expect(restorations).toHaveLength(0);
+  it('forgets the results of a field after its last layer is gone', () => {
+    const stack = new OptimisticStack();
+    const name = dk('User:1', 'name');
+    push(stack, 'other', [[dk('User:1', 'email'), { old: 'a@x', new: 'b@x' }]]);
+    push(stack, 'A', [[name, { old: 'Alice', new: 'Bob' }]]);
+    push(stack, null, [[name, { old: 'Bob', new: 'Carol' }]]);
+    expect(stack.rollback('A')).toEqual([]);
 
-    expect(stack.has('empty-op')).toBe(false);
+    push(stack, 'B', [[name, { old: 'Dave', new: 'Erin' }]]);
+
+    expect(stack.rollback('B')).toMatchObject([{ oldValue: 'Erin', newValue: 'Dave' }]);
   });
 });

@@ -1,5 +1,5 @@
 import type { Selection } from '@mearie/shared';
-import type { CursorEntry, DependencyKey, PropertyPath, Storage, StorageKey } from './types.ts';
+import type { CursorEntry, DependencyKey, PropertyPath, Storage, StorageKey, Subscription } from './types.ts';
 import {
   makeFieldKey,
   makeDependencyKey,
@@ -10,6 +10,7 @@ import {
   shouldIncludeField,
 } from './utils.ts';
 import { EntityLinkKey, RootFieldKey, FragmentRefKey, FragmentVarsKey } from './constants.ts';
+import { pathToKeyFn } from './diff.ts';
 
 const inlineFragmentMatches = (
   selection: Selection,
@@ -49,9 +50,9 @@ export class CursorRegistry {
 
   removeAll(cursors: Set<CursorEntry>): void {
     for (const [depKey, set] of this.#index) {
-      for (const cursor of cursors) {
-        if (set.has(cursor)) {
-          set.delete(cursor);
+      for (const entry of set) {
+        if (cursors.has(entry)) {
+          set.delete(entry);
         }
       }
       if (set.size === 0) {
@@ -140,13 +141,15 @@ export const traceSelections = (
     val: unknown,
     path: PropertyPath,
     trackCursors: boolean,
+    // The field of a record that holds the value, if the value is not a record itself.
+    holder?: DependencyKey,
   ): unknown => {
     if (isNullish(val)) {
       return val;
     }
 
     if (Array.isArray(val)) {
-      return val.map((item: unknown, i: number) => traceField(sk, sels, item, [...path, i], trackCursors));
+      return val.map((item: unknown, i: number) => traceField(sk, sels, item, [...path, i], trackCursors, holder));
     }
 
     const data = val as Record<string, unknown>;
@@ -177,9 +180,11 @@ export const traceSelections = (
         const fieldValue = data[fieldKey];
         const fieldPath = [...path, selection.alias ?? selection.name];
 
-        if (sk !== null && trackCursors) {
-          const depKey = makeDependencyKey(sk, fieldKey);
-          const entry: CursorEntry = {
+        const depKey = sk === null ? holder : makeDependencyKey(sk, fieldKey);
+        let entry: CursorEntry | undefined;
+
+        if (sk !== null && depKey && trackCursors) {
+          entry = {
             subscriptionId,
             path: fieldPath,
             dependency: 'direct',
@@ -189,8 +194,7 @@ export const traceSelections = (
         }
 
         if (fieldValue === undefined) {
-          if (sk !== null) {
-            const depKey = makeDependencyKey(sk, fieldKey);
+          if (depKey) {
             missingDeps.add(depKey);
           }
           complete = false;
@@ -198,9 +202,13 @@ export const traceSelections = (
         }
 
         const name = selection.alias ?? selection.name;
+        const cursorCount = cursors.length;
         const resolvedValue = selection.selections
-          ? traceField(null, selection.selections, fieldValue, fieldPath, trackCursors)
+          ? traceField(null, selection.selections, fieldValue, fieldPath, trackCursors, depKey)
           : fieldValue;
+        if (entry && cursors.length > cursorCount) {
+          entry.hasEntities = true;
+        }
 
         if (name in fields) {
           mergeFields(fields, { [name]: resolvedValue }, true);
@@ -213,10 +221,10 @@ export const traceSelections = (
         } else if (sk === RootFieldKey) {
           traceFragmentSpread(selection, RootFieldKey, storage[RootFieldKey], RootFieldKey, fields, path);
         } else {
-          mergeFields(fields, traceField(sk, selection.selections, val, path, trackCursors), true);
+          mergeFields(fields, traceField(sk, selection.selections, val, path, trackCursors, holder), true);
         }
       } else if (inlineFragmentMatches(selection, data[typenameFieldKey])) {
-        mergeFields(fields, traceField(sk, selection.selections, val, path, trackCursors), true);
+        mergeFields(fields, traceField(sk, selection.selections, val, path, trackCursors, holder), true);
       }
     }
 
@@ -226,4 +234,74 @@ export const traceSelections = (
   const data = traceField(storageKey, selections, value, basePath, true);
 
   return { complete, cursors, missingDeps, data };
+};
+
+type Cursors = TraceResult['cursors'];
+
+const makeCursorKey = (depKey: DependencyKey, { path }: CursorEntry): string => `${depKey}\0${pathToKeyFn(path)}`;
+
+const groupSelections = (cursors: Cursors): Map<string, Set<CursorEntry['selections']>> => {
+  const groups = new Map<string, Set<CursorEntry['selections']>>();
+  for (const { depKey, entry } of cursors) {
+    if (entry.dependency === 'transitive') continue;
+    const key = makeCursorKey(depKey, entry);
+    const group = groups.get(key);
+    if (group) {
+      group.add(entry.selections);
+    } else {
+      groups.set(key, new Set([entry.selections]));
+    }
+  }
+  return groups;
+};
+
+/**
+ * Finds the traced entries whose field a subscription shows at the same path of its data and with the same selections.
+ * An object of another type can have the field at that path, too, but with other fields inside. If the subscription shows
+ * several selections of the field there, for example directly and in a fragment on a type, all of them have to be traced.
+ * @internal
+ */
+export const findShown = (registry: CursorRegistry, sub: Subscription, traced: Cursors): Set<CursorEntry> => {
+  const previous: Cursors = [];
+  for (const depKey of new Set(traced.map((cursor) => cursor.depKey))) {
+    for (const entry of registry.get(depKey) ?? []) {
+      if (sub.cursors.has(entry)) previous.push({ depKey, entry });
+    }
+  }
+
+  const shownSelections = groupSelections(previous);
+  const tracedSelections = groupSelections(traced);
+
+  const shown = new Set<CursorEntry>();
+  for (const { depKey, entry } of traced) {
+    if (entry.dependency === 'transitive') continue;
+    const key = makeCursorKey(depKey, entry);
+    const group = shownSelections.get(key);
+    if (group?.has(entry.selections) && [...group].every((selections) => tracedSelections.get(key)?.has(selections))) {
+      shown.add(entry);
+    }
+  }
+  return shown;
+};
+
+/**
+ * Replaces the cursors of a subscription with those of a new trace.
+ * If the trace is incomplete, the subscription keeps showing its previous data. A field that is not a part of that data
+ * must not send patches, so its cursor is only used to find the subscription.
+ * @internal
+ */
+export const replaceCursors = (registry: CursorRegistry, sub: Subscription, trace: TraceResult): void => {
+  let { cursors } = trace;
+  if (!trace.complete) {
+    const shown = findShown(registry, sub, cursors);
+    cursors = cursors.map(({ depKey, entry }) =>
+      shown.has(entry) ? { depKey, entry } : { depKey, entry: { ...entry, dependency: 'transitive' } },
+    );
+  }
+
+  registry.removeAll(sub.cursors);
+  sub.cursors = new Set(cursors.map(({ entry }) => entry));
+  for (const { depKey, entry } of cursors) {
+    registry.add(depKey, entry);
+  }
 };

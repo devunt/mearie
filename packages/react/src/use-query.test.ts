@@ -1,8 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { act } from 'react';
-import type { Artifact, Client } from '@mearie/core';
-import { AggregatedError, stringify } from '@mearie/core';
-import { fromValue } from '@mearie/core/stream';
+import type { Artifact, Client, OperationResult } from '@mearie/core';
+import { AggregatedError, cacheExchange, Client as MearieClient, GraphQLError, stringify } from '@mearie/core';
+import { fromValue, makeSubject, pipe, subscribe } from '@mearie/core/stream';
+import { useMutation } from './use-mutation.ts';
 import { useQuery } from './use-query.ts';
 import {
   createMockClient,
@@ -14,6 +15,8 @@ import {
 } from './test-utils.ts';
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
+type MockQueryWithDate = Artifact<'query', string, unknown, { from: Date }>;
+type MockQueryWithBigInt = Artifact<'query', string, unknown, { id: bigint }>;
 type MockQueryWithIds = Artifact<'query', string, unknown, { ids: string[] }>;
 type MockNamedQuery = Artifact<'query', string, { id: string; name: string }, { id: string }>;
 
@@ -228,6 +231,46 @@ describe('useQuery data ownership', () => {
     unmount();
   });
 
+  it('runs again when only a date in the variables changes', () => {
+    const executeQuery = vi.fn((_q: unknown, variables: { from: Date }) =>
+      fromValue(makeResult({ since: variables.from.toISOString() })),
+    );
+    const client = { executeQuery } as unknown as Client;
+    const { result, rerender, unmount } = renderHookWithProps(
+      (props: { from: string }) => useQuery(mockQuery as MockQueryWithDate, { from: new Date(props.from) }),
+      { from: '2026-01-01' },
+      client,
+    );
+
+    rerender({ from: '2026-01-01' });
+    expect(executeQuery).toHaveBeenCalledTimes(1);
+
+    rerender({ from: '2026-02-01' });
+    expect(result.current.data).toEqual({ since: '2026-02-01T00:00:00.000Z' });
+    unmount();
+  });
+
+  it('runs with a bigint in the variables, and again when it changes', () => {
+    const executeQuery = vi.fn((_q: unknown, variables: { id: bigint }) =>
+      fromValue(makeResult({ id: String(variables.id) })),
+    );
+    const client = { executeQuery } as unknown as Client;
+    const { result, rerender, unmount } = renderHookWithProps(
+      (props: { id: bigint }) => useQuery(mockQuery as MockQueryWithBigInt, { id: props.id }),
+      { id: 1n },
+      client,
+    );
+
+    expect(result.current.data).toEqual({ id: '1' });
+
+    rerender({ id: 1n });
+    expect(executeQuery).toHaveBeenCalledTimes(1);
+
+    rerender({ id: 2n });
+    expect(result.current.data).toEqual({ id: '2' });
+    unmount();
+  });
+
   it('resets when variables changed under skip', () => {
     const { client, subjects } = createMockClient();
     const { result, rerender, unmount } = renderHookWithProps(
@@ -332,6 +375,74 @@ describe('useQuery modal reopen regression', () => {
     expect(result.current.data).toEqual({ items: [{ id: 'b', secret: null }] });
     expect(result.current.loading).toBe(false);
     expect(seen.slice(before)).not.toContainEqual({ items: [{ id: 'a', secret: 'alpha' }] });
+    unmount();
+  });
+});
+
+describe('useQuery with the cache', () => {
+  it('should mark data that a failed mutation took away as stale until the refetched data arrives', async () => {
+    const network = makeSubject<OperationResult>();
+    const requests: Extract<OperationResult['operation'], { variant: 'request' }>[] = [];
+    const client = new MearieClient({
+      schema: { entities: { User: { keyFields: ['id'] } }, inputs: {}, scalars: {} },
+      exchanges: [
+        cacheExchange(),
+        () => ({
+          name: 'http',
+          io: (ops$) => {
+            pipe(ops$, subscribe({ next: (op) => void (op.variant === 'request' && requests.push(op)) }));
+            return network.source;
+          },
+        }),
+      ],
+    });
+    const reply = (name: string, result: Partial<OperationResult>) => {
+      const operation = requests.findLast((op) => op.artifact.name === name)!;
+      network.next({ operation, ...result } as OperationResult);
+    };
+
+    const field = (name: string) => ({ kind: 'Field' as const, name, type: 'String' });
+    const user = (...names: string[]) => [
+      { ...field('user'), type: 'User', selections: ['__typename', 'id', ...names].map((name) => field(name)) },
+    ];
+    const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections: user('name', 'email') };
+    const setName: Artifact<'mutation'> = { kind: 'mutation', name: 'SetName', body: '', selections: user('name') };
+    const setEmail: Artifact<'mutation'> = { kind: 'mutation', name: 'SetEmail', body: '', selections: user('email') };
+    const ann = { user: { __typename: 'User', id: '1', name: 'Ann', email: 'ann@example.com' } };
+    const bob = (email: string) => ({ user: { __typename: 'User', id: '2', name: 'Bob', email } });
+
+    const { result, unmount } = renderHook(() => ({ query: useQuery(query), setEmail: useMutation(setEmail) }), client);
+    const state = () => {
+      const { data, loading, error, metadata } = result.current.query;
+      return { data, loading, error, stale: metadata?.cache?.stale ?? false };
+    };
+    act(() => reply('GetUser', { data: ann }));
+
+    // The query waits for the email of the new user, which only the optimistic response has.
+    act(() => {
+      pipe(client.executeMutation(setName, {}), subscribe({ next: () => {} }));
+      reply('SetName', { data: { user: { __typename: 'User', id: '2', name: 'Bob' } } });
+    });
+    expect(state()).toEqual({ data: ann, loading: false, error: undefined, stale: false });
+
+    let mutated: Promise<unknown>;
+    act(() => {
+      const optimisticResponse = { user: { __typename: 'User', id: '2', email: 'optimistic' } } as never;
+      const options = { metadata: { cache: { optimisticResponse } } };
+      mutated = result.current.setEmail[0](undefined, options).catch((error: unknown) => error);
+    });
+    expect(state()).toEqual({ data: bob('optimistic'), loading: false, error: undefined, stale: false });
+
+    await act(async () => {
+      reply('SetEmail', { errors: [new GraphQLError('Not allowed')] });
+      await mutated;
+    });
+    expect(result.current.setEmail[1].error).toBeInstanceOf(AggregatedError);
+    expect(state()).toEqual({ data: bob('optimistic'), loading: false, error: undefined, stale: true });
+    expect(requests.map((op) => op.artifact.name)).toEqual(['GetUser', 'SetName', 'SetEmail', 'GetUser']);
+
+    act(() => reply('GetUser', { data: bob('bob@example.com') }));
+    expect(state()).toEqual({ data: bob('bob@example.com'), loading: false, error: undefined, stale: false });
     unmount();
   });
 });

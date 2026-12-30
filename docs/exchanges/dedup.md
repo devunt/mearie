@@ -22,7 +22,7 @@ export const client = createClient({
 
 When multiple identical queries are made concurrently:
 
-1. Identifies duplicate requests (same query + variables)
+1. Identifies duplicate requests (same query + variables + fetch policy)
 2. Executes only one request
 3. Returns the same result to all waiting callers
 
@@ -45,6 +45,7 @@ Requests are considered identical if they have:
 
 - Same query (by name)
 - Same variables (deep equality)
+- Same `fetchPolicy`, for queries
 
 ```typescript
 // These ARE deduplicated (identical)
@@ -54,7 +55,19 @@ client.query(GetUserQuery, { id: '1' });
 // These are NOT deduplicated (different variables)
 client.query(GetUserQuery, { id: '1' });
 client.query(GetUserQuery, { id: '2' });
+
+// These are NOT deduplicated (different fetch policies)
+client.query(GetUserQuery, { id: '1' });
+client.query(GetUserQuery, { id: '1' }, { fetchPolicy: 'network-only' });
 ```
+
+The fetch policy decides whether a query is answered from the cache and follows its updates, so queries with different policies can't share a result. If both need the network at the same time, two requests are made. This includes refetches after `invalidate`, and clients without `cacheExchange`, where the policy has no other effect.
+
+A query without a `fetchPolicy` is not deduplicated with one that sets it, even if it is the same as the default of `cacheExchange`. Set the default only on the exchange to avoid the second request.
+
+::: warning
+A `cache-only` query does not wait for another query that is fetching the same data, for example in a parent component. If the data is not cached when it starts, it gets `null` first, and the data once all of it has arrived in the cache. To wait for the data instead, give both queries the same policy, for example by leaving out `fetchPolicy` on both, and they share one request.
+:::
 
 ## Real-World Example
 

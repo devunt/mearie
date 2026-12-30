@@ -3,6 +3,7 @@ import type { Exchange, RequestOperation, OperationResult } from '../exchange.ts
 import type { FetchPolicy } from '../client.ts';
 import type { CacheNotification, CacheOperations, CacheSnapshot, InvalidateTarget, Patch } from '../cache/types.ts';
 import { Cache } from '../cache/cache.ts';
+import { applyPatchesImmutable } from '../cache/patch.ts';
 import { pipe } from '../stream/pipe.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromValue } from '../stream/sources/from-value.ts';
@@ -59,7 +60,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
       },
       io: (ops$) => {
         const subscriptionHasData = new Map<string, boolean>();
+        const subscriptionIds = new Map<string, number>();
         const refetch$ = makeSubject<RequestOperation<'query'>>();
+        // The queries with a request that has no result yet, and those that wait for one because a rollback took data away.
+        const requested = new Set<string>();
+        const lost = new Set<string>();
 
         const fragment$ = pipe(
           ops$,
@@ -84,10 +89,26 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             if (isFragmentRefArray(fragmentRef)) {
               const results = makeSubject<OperationResult>();
               const unsubscribes: (() => void)[] = [];
+              const subIds: number[] = [];
+              const items: unknown[] = [];
+              // The items while some of them have no data. The list is `null` until then, which patches cannot change.
+              let waiting: unknown[] | undefined;
 
               for (const [index, ref] of fragmentRef.entries()) {
                 const listener = (notification: CacheNotification) => {
-                  if (notification.type === 'patch') {
+                  if (waiting && notification.type === 'patch') {
+                    waiting[index] = applyPatchesImmutable(waiting[index], notification.patches);
+                    if (waiting.includes(null)) return;
+                    const data = waiting;
+                    const { stale } = cache.readFragments(op.artifact, fragmentRef);
+                    waiting = undefined;
+                    results.next({
+                      operation: op,
+                      data,
+                      ...(stale && { metadata: { cache: { stale: true } } }),
+                      errors: [],
+                    });
+                  } else if (notification.type === 'patch') {
                     const indexedPatches: Patch[] = notification.patches.map(
                       (patch) => ({ ...patch, path: [index, ...patch.path] }) as Patch,
                     );
@@ -95,6 +116,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   } else {
                     const { data, stale } = cache.readFragments(op.artifact, fragmentRef);
                     if (data !== null && stale) {
+                      // Other items can still have patches, which would be applied to data that has the changes.
+                      for (const subId of subIds) {
+                        cache.dropPending(subId);
+                      }
+                      waiting = undefined;
                       results.next({
                         operation: op,
                         data,
@@ -105,9 +131,12 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   }
                 };
 
-                const { unsubscribe } = cache.subscribeFragment(op.artifact, ref, listener);
+                const { data, subId, unsubscribe } = cache.subscribeFragment(op.artifact, ref, listener);
+                subIds.push(subId);
+                items.push(data);
                 unsubscribes.push(unsubscribe);
               }
+              if (items.includes(null)) waiting = items;
 
               const { data: initialData, stale: initialStale } = cache.readFragments(op.artifact, fragmentRef);
 
@@ -141,6 +170,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             const results = makeSubject<OperationResult>();
 
             const listener = (notification: CacheNotification) => {
+              // A fragment that starts without data has sent no result that patches could change.
+              if (data === null) return;
+
               if (notification.type === 'patch') {
                 results.next({ operation: op, metadata: { cache: { patches: notification.patches } }, errors: [] });
               } else {
@@ -217,12 +249,43 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
 
             const listener = (notification: CacheNotification) => {
               if (notification.type === 'patch') {
+                // A cache-only query has no request that brings its first data. Once all of it is cached, a patch replaces
+                // the whole data.
+                if (
+                  operationFetchPolicy === 'cache-only' &&
+                  notification.patches.some(({ path }) => path.length === 0)
+                ) {
+                  const { stale } = cache.readQuery(op.artifact, op.variables);
+                  subscriptionHasData.set(op.key, true);
+                  results.next({
+                    operation: op,
+                    data: applyPatchesImmutable<unknown>(null, notification.patches),
+                    ...(stale && { metadata: { cache: { stale: true } } }),
+                    errors: [],
+                  });
+                  return;
+                }
+
                 if (!subscriptionHasData.get(op.key)) return;
                 results.next({
                   operation: op,
                   metadata: { cache: { patches: notification.patches } },
                   errors: [],
                 });
+              } else if (notification.type === 'lost') {
+                const hadData = subscriptionHasData.get(op.key);
+
+                if (operationFetchPolicy === 'cache-only') {
+                  cache.resetData(subId);
+                  if (hadData) results.next({ operation: op, data: null, errors: [] });
+                  return;
+                }
+
+                if (!hadData) return;
+                lost.add(op.key);
+                results.next({ operation: op, metadata: { cache: { patches: [], stale: true } }, errors: [] });
+                // The query can have stopped in its callback.
+                if (subscriptionHasData.has(op.key) && !requested.has(op.key)) refetch$.next(op);
               } else {
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);
@@ -235,13 +298,15 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   });
                 }
                 if (shouldRefetchStaleQuery(op)) {
-                  refetch$.next(op);
+                  // The operation may be a retry of an earlier request. This request is a new one, with all its attempts.
+                  refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
                 }
               }
             };
 
             const { data, stale, subId: id, unsubscribe } = cache.subscribeQuery(op.artifact, op.variables, listener);
             subId = id;
+            subscriptionIds.set(op.key, id);
 
             subscriptionHasData.set(op.key, data !== null);
 
@@ -251,6 +316,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               tap(() => {
                 unsubscribe();
                 subscriptionHasData.delete(op.key);
+                subscriptionIds.delete(op.key);
+                requested.delete(op.key);
+                lost.delete(op.key);
                 results.complete();
               }),
             );
@@ -291,25 +359,38 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         const teardown$ = pipe(
           ops$,
           filter((op) => op.variant === 'teardown'),
+          // A mutation that is torn down before its result gets none, so its optimistic response is removed here.
+          tap((op) => cache.removeOptimistic(op.key)),
         );
 
         const forward$ = pipe(
-          merge(nonCache$, network$, teardown$, refetch$.source),
+          merge(
+            nonCache$,
+            pipe(
+              merge(network$, refetch$.source),
+              tap((op) => requested.add(op.key)),
+            ),
+            teardown$,
+          ),
           forward,
           mergeMap((result) => {
-            if (
+            requested.delete(result.operation.key);
+            const wasLost = lost.delete(result.operation.key);
+
+            const layer =
               result.operation.variant === 'request' &&
               result.operation.artifact.kind === 'mutation' &&
               result.operation.metadata?.cache?.optimisticResponse
-            ) {
-              cache.removeOptimistic(result.operation.key);
-            }
+                ? result.operation.key
+                : undefined;
 
             const hasErrors = !!result.errors && result.errors.length > 0;
 
             // A field that failed is null in the data, which the cache could not tell from a field that is null.
             if (result.operation.variant === 'request' && result.data && !hasErrors) {
-              cache.writeQuery(result.operation.artifact, result.operation.variables, result.data);
+              cache.writeQuery(result.operation.artifact, result.operation.variables, result.data, layer);
+            } else if (layer !== undefined) {
+              cache.removeOptimistic(layer);
             }
 
             if (
@@ -328,7 +409,10 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 result.operation.variables,
               );
               if (data !== null) {
-                return empty();
+                // The patches have brought the data. If it is the same as before, there were none to end `stale`.
+                return wasLost
+                  ? fromValue({ operation: result.operation, metadata: { cache: { patches: [] } }, errors: [] })
+                  : empty();
               }
 
               return fromValue({
@@ -343,6 +427,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               });
             }
 
+            // The listener ignored patches until now, and the full read below has the changes of those that still wait.
+            const subId = subscriptionIds.get(result.operation.key);
+            if (subId !== undefined) {
+              cache.dropPending(subId);
+            }
             subscriptionHasData.set(result.operation.key, true);
 
             const { data } = cache.readQuery(

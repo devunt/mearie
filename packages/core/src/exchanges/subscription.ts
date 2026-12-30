@@ -88,10 +88,21 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
 
           const source$ = make<OperationResult>((observer) => {
             let unsubscribe: (() => void) | undefined;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let failures = 0;
             let completed = false;
+
+            // A client can hold on to its connection for an attempt that failed until that is unsubscribed from.
+            const release = () => {
+              unsubscribe?.();
+              unsubscribe = undefined;
+            };
 
             const doSubscribe = () => {
               if (completed) return;
+
+              // An attempt that failed before `subscribe` returned could not be released then.
+              release();
 
               unsubscribe = client.subscribe(
                 {
@@ -101,6 +112,9 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
                 },
                 {
                   next: (result) => {
+                    // Whatever it contains, an event shows that the subscription works.
+                    failures = 0;
+
                     const response = result as GraphQLResponse;
 
                     try {
@@ -147,8 +161,12 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
                       ],
                     });
 
-                    unsubscribe = undefined;
-                    void Promise.resolve().then(doSubscribe);
+                    // The error may have made the app close the subscription.
+                    if (completed) return;
+
+                    // The same delays as the default of `retryExchange`.
+                    timer = setTimeout(doSubscribe, Math.min(1000 * 2 ** failures++, 30_000));
+                    release();
                   },
                   complete: observer.complete,
                 },
@@ -159,7 +177,8 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
 
             return () => {
               completed = true;
-              unsubscribe?.();
+              clearTimeout(timer);
+              release();
             };
           });
 

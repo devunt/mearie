@@ -7,7 +7,8 @@ import {
   isEntityLink,
   isFragmentRefArray,
   isEntityLinkArray,
-  isEntityLinkArrayEqual,
+  markNormalized,
+  mergeFields,
 } from './utils.ts';
 import { EntityLinkKey, FragmentRefKey } from './constants.ts';
 import type { FieldSelection, FragmentRefs } from '@mearie/shared';
@@ -435,53 +436,29 @@ describe('isEntityLinkArray', () => {
   });
 });
 
-describe('isEntityLinkArrayEqual', () => {
-  it('should return true for same keys in same order', () => {
-    expect(
-      isEntityLinkArrayEqual(
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-      ),
-    ).toBe(true);
+describe('mergeFields', () => {
+  it('should not modify the values it merges', () => {
+    const existing = { color: 'red', accent: { size: 1 } };
+    const incoming = { accent: { size: 2 } };
+    const target = { theme: existing };
+
+    mergeFields(target, { theme: incoming }, true);
+
+    expect(target).toEqual({ theme: { color: 'red', accent: { size: 2 } } });
+    expect(existing).toEqual({ color: 'red', accent: { size: 1 } });
+    expect(incoming).toEqual({ accent: { size: 2 } });
   });
 
-  it('should return false for different keys', () => {
-    expect(isEntityLinkArrayEqual([{ [EntityLinkKey]: 'User:1' }], [{ [EntityLinkKey]: 'User:2' }])).toBe(false);
-  });
+  it('should keep a normalized object normalized when unmarked data is merged into it', () => {
+    const existing = { color: 'red' };
+    markNormalized(existing);
+    const target = { theme: existing };
 
-  it('should return false for different lengths', () => {
-    expect(
-      isEntityLinkArrayEqual(
-        [{ [EntityLinkKey]: 'User:1' }],
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-      ),
-    ).toBe(false);
-  });
+    mergeFields(target, { theme: { size: 1 } }, true);
 
-  it('should return true for both empty', () => {
-    expect(isEntityLinkArrayEqual([], [])).toBe(true);
-  });
-
-  it('should return true for same null slots', () => {
-    expect(isEntityLinkArrayEqual([null, { [EntityLinkKey]: 'User:1' }], [null, { [EntityLinkKey]: 'User:1' }])).toBe(
-      true,
-    );
-  });
-
-  it('should return false for null vs non-null', () => {
-    expect(isEntityLinkArrayEqual([null], [{ [EntityLinkKey]: 'User:1' }])).toBe(false);
-  });
-
-  it('should return false for different order', () => {
-    expect(
-      isEntityLinkArrayEqual(
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-        [{ [EntityLinkKey]: 'User:2' }, { [EntityLinkKey]: 'User:1' }],
-      ),
-    ).toBe(false);
-  });
-
-  it('should return false for one empty one not', () => {
-    expect(isEntityLinkArrayEqual([], [{ [EntityLinkKey]: 'User:1' }])).toBe(false);
+    // Only a normalized object is merged into another one, others replace it.
+    const other = { theme: { shade: 'dark' } };
+    mergeFields(other, target);
+    expect(other).toEqual({ theme: { shade: 'dark', color: 'red', size: 1 } });
   });
 });

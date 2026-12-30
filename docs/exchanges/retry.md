@@ -36,6 +36,8 @@ export const client = createClient({
 });
 ```
 
+For subscriptions, the count starts again after each event.
+
 ### Backoff Strategy
 
 Customize the delay before each retry in milliseconds. `attempt` is `0` for the first retry:

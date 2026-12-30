@@ -26,8 +26,8 @@ import type {
   Subscription,
   EntityKey,
 } from './types.ts';
-import { CursorRegistry, traceSelections } from './cursor.ts';
-import { classifyChanges, processScalarChanges, processStructuralChanges, buildEntityArrayContext } from './change.ts';
+import { CursorRegistry, replaceCursors, traceSelections } from './cursor.ts';
+import { classifyChanges, processScalarChanges, processStructuralChanges } from './change.ts';
 import { diffSnapshots } from './diff.ts';
 import { OptimisticStack } from './optimistic.ts';
 import { applyPatchesImmutable } from './patch.ts';
@@ -55,8 +55,11 @@ export class Cache {
    * @param artifact - GraphQL document artifact.
    * @param variables - Query variables.
    * @param data - Query result data.
+   * @param layer - Key of the optimistic layer that this result replaces.
    */
-  writeQuery<T extends Artifact>(artifact: T, variables: VariablesOf<T>, data: DataOf<T>): void {
+  writeQuery<T extends Artifact>(artifact: T, variables: VariablesOf<T>, data: DataOf<T>, layer?: string): void {
+    // The patches of the rollback are sent together with those of the result, so nobody sees the data in between.
+    const { patches, lost } = this.#rollback(layer);
     const changes: FieldChange[] = [];
     const staleClearedKeys = new Set<DependencyKey>();
     const entityStaleCleared = new Set<StorageKey>();
@@ -78,6 +81,8 @@ export class Cache {
           entityStaleCleared.add(storageKey);
         }
 
+        this.#optimistic.record(null, depKey, oldValue as FieldValue, newValue as FieldValue);
+
         if (!isEqual(oldValue, newValue)) {
           changes.push({
             depKey,
@@ -90,9 +95,17 @@ export class Cache {
       },
     );
 
-    this.#notifySubscribers(changes);
+    for (const [subId, added] of this.#collectPatches(changes)) {
+      const joined = [...(patches.get(subId) ?? []), ...added];
+      const sub = this.#subscriptions.get(subId);
+      // Patches in place cannot follow one that replaces the whole data.
+      const isReplaced = sub && patches.has(subId) && joined.some(({ path }) => path.length === 0);
+      patches.set(subId, isReplaced ? [{ type: 'set', path: [], value: sub.data }] : joined);
+    }
+    this.#sendPatches(patches);
 
     this.#notifyStaleCleared(staleClearedKeys, entityStaleCleared, changes);
+    this.#notifyLost(lost);
   }
 
   /**
@@ -169,6 +182,7 @@ export class Cache {
       listener,
       data: traceResult.complete ? traceResult.data : null,
       stale,
+      pending: [],
       cursors: new Set(traceResult.cursors.map((c) => c.entry)),
     };
 
@@ -251,35 +265,21 @@ export class Cache {
     const fragmentVars = getFragmentVars(fragmentRef, artifact.name);
     const id = this.#nextId++;
 
-    const value = storageKey === RootFieldKey ? this.#storage[RootFieldKey] : this.#storage[storageKey];
-    if (!value) {
-      const subscription: Subscription = {
-        id,
-        kind: 'fragment',
-        artifact,
-        variables: fragmentVars,
-        listener,
-        entityKey: storageKey,
-        data: null,
-        stale: false,
-        cursors: new Set(),
-      };
-      this.#subscriptions.set(id, subscription);
-      return { data: null, stale: false, subId: id, unsubscribe: () => this.#subscriptions.delete(id) };
-    }
-
+    const value = this.#storage[storageKey] as Record<string, unknown> | undefined;
     let stale = false;
 
-    const denormalizeValue = storageKey === RootFieldKey ? value : value;
+    // Without a record all fields are missing, and the subscription waits for them like for a single one.
     const traceResult = traceSelections(
       artifact.selections,
       this.#storage,
-      denormalizeValue as Record<string, unknown>,
+      value ?? {},
       fragmentVars,
       storageKey,
       [],
       id,
     );
+
+    const data = value && traceResult.complete ? traceResult.data : null;
 
     for (const { depKey } of traceResult.cursors) {
       const { storageKey: sk, fieldKey } = parseDependencyKey(depKey);
@@ -289,22 +289,6 @@ export class Cache {
       }
     }
 
-    if (!traceResult.complete) {
-      const subscription: Subscription = {
-        id,
-        kind: 'fragment',
-        artifact,
-        variables: fragmentVars,
-        listener,
-        entityKey: storageKey,
-        data: null,
-        stale: false,
-        cursors: new Set(),
-      };
-      this.#subscriptions.set(id, subscription);
-      return { data: null, stale: false, subId: id, unsubscribe: () => this.#subscriptions.delete(id) };
-    }
-
     const subscription: Subscription = {
       id,
       kind: 'fragment',
@@ -312,8 +296,9 @@ export class Cache {
       variables: fragmentVars,
       listener,
       entityKey: storageKey,
-      data: traceResult.data,
+      data,
       stale,
+      pending: [],
       cursors: new Set(traceResult.cursors.map((c) => c.entry)),
     };
 
@@ -323,6 +308,10 @@ export class Cache {
       this.#registry.add(depKey, entry);
     }
 
+    if (!traceResult.complete) {
+      this.#stalled.set(id, { subscription, missingDeps: traceResult.missingDeps });
+    }
+
     const unsubscribe = () => {
       this.#registry.removeAll(subscription.cursors);
       this.#subscriptions.delete(id);
@@ -330,7 +319,7 @@ export class Cache {
     };
 
     return {
-      data: traceResult.data as DataOf<T>,
+      data: data as DataOf<T> | null,
       stale,
       subId: id,
       unsubscribe,
@@ -383,7 +372,6 @@ export class Cache {
    */
   writeOptimistic<T extends Artifact>(key: string, artifact: T, variables: VariablesOf<T>, data: DataOf<T>): void {
     const changes: FieldChange[] = [];
-    const optimisticChanges = new Map<DependencyKey, { old: FieldValue; new: FieldValue }>();
 
     normalize(
       this.#schemaMeta,
@@ -393,6 +381,8 @@ export class Cache {
       variables as Record<string, unknown>,
       (storageKey, fieldKey, oldValue, newValue) => {
         const depKey = makeDependencyKey(storageKey, fieldKey);
+        this.#optimistic.record(key, depKey, oldValue as FieldValue, newValue as FieldValue);
+
         if (!isEqual(oldValue, newValue)) {
           changes.push({
             depKey,
@@ -401,13 +391,11 @@ export class Cache {
             oldValue: oldValue as FieldValue,
             newValue: newValue as FieldValue,
           });
-          optimisticChanges.set(depKey, { old: oldValue as FieldValue, new: newValue as FieldValue });
         }
       },
     );
 
-    this.#optimistic.push(key, optimisticChanges);
-    this.#notifySubscribers(changes);
+    this.#sendPatches(this.#collectPatches(changes));
   }
 
   /**
@@ -415,6 +403,20 @@ export class Cache {
    * @internal
    */
   removeOptimistic(key: string): void {
+    const { patches, lost } = this.#rollback(key);
+    this.#sendPatches(patches);
+    this.#notifyLost(lost);
+  }
+
+  /**
+   * Takes an optimistic layer out of the storage, without notifying the subscribers.
+   * @returns The patches to send, and the subscriptions that show a field for which the cache has no value any more. Those
+   * that already waited before are not among them, because they still show their data from before that.
+   */
+  #rollback(key: string | undefined): { patches: Map<number, Patch[]>; lost: number[] } {
+    if (key === undefined) return { patches: new Map(), lost: [] };
+
+    const waiting = new Set(this.#stalled.keys());
     const restorations = this.#optimistic.rollback(key);
 
     for (const restoration of restorations) {
@@ -425,7 +427,18 @@ export class Cache {
       }
     }
 
-    this.#notifySubscribers(restorations);
+    const patches = this.#collectPatches(restorations);
+    return { patches, lost: [...this.#stalled.keys()].filter((subId) => !waiting.has(subId)) };
+  }
+
+  #notifyLost(lost: number[]): void {
+    for (const subId of lost) {
+      const sub = this.#subscriptions.get(subId);
+      if (sub?.kind !== 'query') continue;
+      this.#flush(sub);
+      // A result can have brought the fields again.
+      if (this.#stalled.has(subId)) sub.listener({ type: 'lost' });
+    }
   }
 
   /**
@@ -501,6 +514,7 @@ export class Cache {
       }
     }
     for (const sub of subsToNotify) {
+      this.#flush(sub);
       if (sub.stale) {
         sub.listener({ type: 'stale' });
       }
@@ -514,6 +528,26 @@ export class Cache {
   isStale(subId: number): boolean {
     const sub = this.#subscriptions.get(subId);
     return sub?.stale ?? false;
+  }
+
+  /**
+   * Drops the pending patches of a subscription. A full read of the cache has their changes already.
+   * @internal
+   */
+  dropPending(subId: number): void {
+    const sub = this.#subscriptions.get(subId);
+    if (sub) {
+      sub.pending = [];
+    }
+  }
+
+  /**
+   * Forgets the data of a subscription that shows none any more, so it gets all of it once it is complete.
+   * @internal
+   */
+  resetData(subId: number): void {
+    const sub = this.#subscriptions.get(subId);
+    if (sub) sub.data = null;
   }
 
   /**
@@ -547,27 +581,57 @@ export class Cache {
     this.#registry.clear();
     this.#subscriptions.clear();
     this.#stalled.clear();
+    this.#optimistic.clear();
     this.#stale.clear();
   }
 
-  #notifySubscribers(changes: FieldChange[]): void {
-    if (changes.length === 0) return;
+  /**
+   * Sends a subscription its pending patches. A listener can change the cache while other subscriptions still wait for
+   * the patches of the previous change. They have to get those before the new ones, and before a stale notification, as
+   * that makes them read the cache, which has all changes already.
+   */
+  #flush(sub: Subscription): void {
+    while (this.#subscriptions.has(sub.id)) {
+      const patches = sub.pending.shift();
+      if (!patches) return;
+      sub.listener({ type: 'patch', patches });
+    }
+  }
+
+  #collectPatches(changes: FieldChange[]): Map<number, Patch[]> {
+    const allPatches = new Map<number, Patch[]>();
+    if (changes.length === 0) return allPatches;
 
     const unstalledPatches = this.#checkStalled(changes);
 
     const { scalar, structural } = classifyChanges(changes);
 
-    const scalarPatches = processScalarChanges(scalar, this.#registry, this.#subscriptions, this.#storage);
+    const { patches: scalarPatches, structural: nestedStructural } = processScalarChanges(
+      scalar,
+      this.#registry,
+      this.#subscriptions,
+      this.#storage,
+    );
+
+    // The structural patches come after the scalar ones, so they are computed from data that has those.
+    for (const [subId, patches] of scalarPatches) {
+      const sub = this.#subscriptions.get(subId);
+      if (sub?.data === null) {
+        // There is nothing to patch yet.
+        scalarPatches.delete(subId);
+      } else if (sub) {
+        sub.data = applyPatchesImmutable(sub.data, patches);
+      }
+    }
 
     const structuralPatches = processStructuralChanges(
-      structural,
+      [...structural, ...nestedStructural],
       this.#registry,
       this.#subscriptions,
       this.#storage,
       this.#stalled,
     );
 
-    const allPatches = new Map<number, Patch[]>();
     for (const [subId, patches] of unstalledPatches) {
       allPatches.set(subId, patches);
     }
@@ -580,13 +644,19 @@ export class Cache {
       allPatches.set(subId, [...(allPatches.get(subId) ?? []), ...patches]);
     }
 
+    return allPatches;
+  }
+
+  #sendPatches(allPatches: Map<number, Patch[]>): void {
     for (const [subId, patches] of allPatches) {
+      if (patches.length > 0) {
+        this.#subscriptions.get(subId)?.pending.push(patches);
+      }
+    }
+    for (const subId of allPatches.keys()) {
       const sub = this.#subscriptions.get(subId);
-      if (sub && patches.length > 0) {
-        if (!structuralPatches.has(subId) && !unstalledPatches.has(subId)) {
-          sub.data = applyPatchesImmutable(sub.data, patches);
-        }
-        sub.listener({ type: 'patch', patches });
+      if (sub) {
+        this.#flush(sub);
       }
     }
   }
@@ -614,17 +684,12 @@ export class Cache {
         sub.id,
       );
 
-      this.#registry.removeAll(sub.cursors);
-      sub.cursors = new Set(traceResult.cursors.map((c) => c.entry));
-      for (const { depKey, entry } of traceResult.cursors) {
-        this.#registry.add(depKey, entry);
-      }
+      replaceCursors(this.#registry, sub, traceResult);
 
       if (traceResult.complete) {
         this.#stalled.delete(subId);
 
-        const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
-        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
+        const patches = diffSnapshots(sub.data, traceResult.data, undefined, sub.artifact.selections);
         if (patches.length > 0) {
           sub.data = traceResult.data;
           result.set(subId, patches);
@@ -663,6 +728,7 @@ export class Cache {
     for (const subId of notifiedSubs) {
       const sub = this.#subscriptions.get(subId);
       if (sub?.stale) {
+        this.#flush(sub);
         sub.stale = false;
         sub.listener({ type: 'stale' });
       }

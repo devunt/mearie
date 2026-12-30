@@ -16,13 +16,16 @@ import { createMutation } from './create-mutation.ts';
 import { createQuery } from './create-query.ts';
 import { createSubscription } from './create-subscription.ts';
 import {
+  GetPrice,
   GetUser,
   GetUserCard,
   GetUserCards,
   GetUserLikes,
   LikeUser,
   Money,
+  PriceCard,
   RequiredCard,
+  type TimeKind,
   UserCard,
   UserChanged,
 } from './test-schema.ts';
@@ -256,6 +259,35 @@ const LateCards = () => {
   );
 };
 
+/** The number of times the page mounted the fallback around a price. The server counts its own. */
+export const priceFallbacks = { count: 0 };
+
+const PriceFallback = () => {
+  priceFallbacks.count += 1;
+  return <i>[price]</i>;
+};
+
+const PriceView = (props: { price: FragmentRefs<'PriceCard'> }) => {
+  const card = createFragment(PriceCard, () => props.price);
+
+  return <p>{`${card.data.amount} at ${card.data.at && Number(card.data.at)}`}</p>;
+};
+
+/** Hydrates the price once another query of the same boundary has its data, but the query for it with the heading. */
+const LatePrice = () => {
+  const query = createQuery(GetPrice, () => ({ id: 'x' }));
+
+  return (
+    <>
+      <h2>{query.data.price && 'Price'}</h2>
+      <Loading fallback={<PriceFallback />}>
+        <PriceView price={query.data.price} />
+        <Likes id="slow" />
+      </Loading>
+    </>
+  );
+};
+
 /** Creates the fragment before the server has its data, outside of the boundary that shows it. */
 const OuterCard = (props: { id: string }) => {
   const query = createQuery(GetUserCard, () => ({ id: props.id }));
@@ -329,6 +361,16 @@ export const answerUser = (
   return { operation, data: { [field]: data } };
 };
 
+/** Answers with a price whose times are parsed into objects of one kind, or are `null`. */
+export const answerPrice = (
+  operation: RequestOperation,
+  kind: TimeKind | null,
+  { amount = 5, date = '2026-12-30T08:00:00Z' }: { amount?: number; date?: string } = {},
+): OperationResult => {
+  const at = kind && `${kind} ${date}`;
+  return { operation, data: { price: { amount, at, sale: { until: at }, history: [{ at }] } } };
+};
+
 const answerGraphQLError: Resolve = (operation) => ({
   operation,
   errors: [
@@ -356,6 +398,19 @@ const failing = (policy: Policy, rest?: Partial<Fixture>): Fixture => ({
   steps: [['GetUser:x']],
   answer: answerGraphQLError,
   ...rest,
+});
+
+const price = (kind: TimeKind | null): Fixture => ({
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <Boundary name="a">
+        <LatePrice />
+      </Boundary>
+    </ClientProvider>
+  ),
+  steps: [['GetPrice:x'], ['GetUserLikes:slow']],
+  answer: (operation) =>
+    operation.artifact.name === 'GetPrice' ? answerPrice(operation, kind) : answerUser(operation),
 });
 
 const withoutCache = (http: Exchange): Exchange[] => [http];
@@ -712,6 +767,11 @@ export const fixtures = {
     ),
     steps: [['GetUserCard:x']],
   },
+  'zoned price': price('zoned'),
+  'utc price': price('utc'),
+  'plain price': price('plain'),
+  'date price': price('date'),
+  'price without times': price(null),
   // The ref holds the data itself.
   'fragment without cache': {
     App: (props) => (

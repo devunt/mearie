@@ -1890,6 +1890,24 @@ describe('cacheExchange', () => {
         query.stop();
       });
 
+      it('should send the same number of requests for each invalidation', async () => {
+        const { server, client } = setup();
+        const query = watch(client.executeQuery(GetUser, {}));
+        await vi.advanceTimersByTimeAsync(1000);
+
+        const requests: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          server.requests = 0;
+          server.statuses = [500, 500];
+          client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+          await vi.advanceTimersByTimeAsync(1000);
+          requests.push(server.requests);
+        }
+
+        expect(requests).toEqual([3, 3, 3, 3]);
+        query.stop();
+      });
+
       it.each(['cache-first', 'cache-and-network'] as const)(
         'should give up on a %s query that shows stale data after the maximum attempts',
         async (fetchPolicy) => {

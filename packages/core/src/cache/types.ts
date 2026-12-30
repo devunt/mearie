@@ -124,18 +124,13 @@ export type StalledInfo = {
 };
 
 /**
- * The writes of an operation: the value of each field before the write, and the value that was merged into it.
+ * A field that optimistic layers have written: its value from before them, and the writes since then in their order.
+ * The writes of a result have no key.
  * @internal
  */
-export type FieldWrites = Map<DependencyKey, { old: FieldValue; new: FieldValue }>;
-
-/**
- * An entry in the optimistic stack: an optimistic layer, or a result without a key.
- * @internal
- */
-export type OptimisticEntry = {
-  key: string | null;
-  writes: FieldWrites;
+export type OptimisticField = {
+  base: FieldValue;
+  writes: { key: string | null; value: FieldValue }[];
 };
 
 /**

@@ -191,7 +191,7 @@ export const markNormalized = (obj: object): void => {
   Object.defineProperty(obj, NormalizedKey, { value: true });
 };
 
-export const isNormalizedRecord = (value: unknown): boolean => {
+const isNormalizedRecord = (value: unknown): boolean => {
   return typeof value === 'object' && value !== null && NormalizedKey in value;
 };
 

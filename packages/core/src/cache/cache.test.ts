@@ -7071,6 +7071,28 @@ describe('Cache', () => {
       ]);
     });
 
+    it.each([
+      ['an object', (value: unknown) => value],
+      ['a list', (value: unknown) => [value]],
+      ['a list of lists', (value: unknown) => [[value]]],
+    ])('gives a query of a hydrated cache the data of %s, not the stored form', (_, wrap) => {
+      const server = new Cache(schema);
+      server.writeQuery(colorOnly, {}, userData({ theme: wrap({ color: 'red' }) }));
+      const cache = new Cache(schema);
+      cache.hydrate(server.extract());
+      const listener = vi.fn();
+      cache.subscribeQuery(colorOnly, {}, listener);
+
+      cache.writeOptimistic('layer', colorOnly, {}, userData({ theme: wrap({ color: 'blue' }) }));
+      cache.removeOptimistic('layer');
+
+      const patch = (color: string) => ({ type: 'set', path: ['user', 'theme'], value: wrap({ color }) });
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [patch('blue')] }],
+        [{ type: 'patch', patches: [patch('red')] }],
+      ]);
+    });
+
     it('keeps what a later layer wrote to another field of the object', () => {
       const cache = bases['a written cache']!();
       const both = user(theme(field('color'), field('size')));

@@ -1,92 +1,61 @@
-import type { DependencyKey, FieldChange, FieldValue, FieldWrites, OptimisticEntry } from './types.ts';
+import type { DependencyKey, FieldChange, FieldValue, OptimisticField } from './types.ts';
 import { isEqual, mergeFieldValue, parseDependencyKey } from './utils.ts';
 
-const merge = (existing: FieldValue, incoming: FieldValue): FieldValue =>
-  mergeFieldValue(existing, incoming, false) as FieldValue;
-
-/**
- * Adds a write to a field. An operation can write a field in several parts.
- * @internal
- */
-export const recordWrite = (
-  writes: FieldWrites,
-  depKey: DependencyKey,
-  oldValue: FieldValue,
-  newValue: FieldValue,
-): void => {
-  const previous = writes.get(depKey);
-  writes.set(
-    depKey,
-    previous ? { old: previous.old, new: merge(previous.new, newValue) } : { old: oldValue, new: newValue },
-  );
+const replay = ({ base, writes }: OptimisticField): FieldValue => {
+  let value = base;
+  for (const write of writes) {
+    value = mergeFieldValue(value, write.value, false) as FieldValue;
+  }
+  return value;
 };
 
 /**
- * Stack of the optimistic layers and the results that were written on top of them, in the order of the writes.
- * A layer is rolled back by repeating the later writes to its fields without it.
+ * Tracks the fields that open optimistic layers have written. Each has its value from before the first layer and the
+ * writes since then, of layers and of results, so a layer is rolled back by repeating the writes without its own.
  * @internal
  */
 export class OptimisticStack {
-  #stack: OptimisticEntry[] = [];
-
-  push(key: string, writes: FieldWrites): void {
-    this.#stack.push({ key, writes });
-  }
+  #fields = new Map<DependencyKey, OptimisticField>();
 
   /**
-   * Adds the writes of a result, which only matter to the layers below it.
+   * Records a write to a field.
+   * @param key - The key of the layer, or null for a result, which only matters if a layer has written the field.
+   * @param depKey - The field.
+   * @param oldValue - The value of the field before the write.
+   * @param value - The value that is merged into the field.
    */
-  pushResult(writes: FieldWrites): void {
-    if (writes.size > 0) {
-      this.#stack.push({ key: null, writes });
+  record(key: string | null, depKey: DependencyKey, oldValue: FieldValue, value: FieldValue): void {
+    let field = this.#fields.get(depKey);
+    if (!field) {
+      if (key === null) return;
+      field = { base: oldValue, writes: [] };
+      this.#fields.set(depKey, field);
     }
-  }
-
-  has(key: string): boolean {
-    return this.#stack.some((e) => e.key === key);
-  }
-
-  /**
-   * Checks if a layer has written a field.
-   */
-  hasWritten(depKey: DependencyKey): boolean {
-    return this.#stack.some((e) => e.writes.has(depKey));
+    field.writes.push({ key, value });
   }
 
   clear(): void {
-    this.#stack = [];
+    this.#fields.clear();
   }
 
   rollback(key: string): FieldChange[] {
-    const idx = this.#stack.findIndex((e) => e.key === key);
-    if (idx === -1) return [];
-
-    const entry = this.#stack[idx]!;
-    this.#stack.splice(idx, 1);
-
     const restorations: FieldChange[] = [];
 
-    for (const [depKey, write] of entry.writes) {
-      let current = merge(write.old, write.new);
-      let restored = write.old;
+    for (const [depKey, field] of this.#fields) {
+      const writes = field.writes.filter((write) => write.key !== key);
+      if (writes.length === field.writes.length) continue;
 
-      for (const later of this.#stack.slice(idx)) {
-        const laterWrite = later.writes.get(depKey);
-        if (!laterWrite) continue;
+      const oldValue = replay(field);
+      field.writes = writes;
+      const newValue = replay(field);
 
-        laterWrite.old = restored;
-        current = merge(current, laterWrite.new);
-        restored = merge(restored, laterWrite.new);
+      if (!isEqual(oldValue, newValue)) {
+        restorations.push({ depKey, ...parseDependencyKey(depKey), oldValue, newValue });
       }
 
-      if (isEqual(current, restored)) continue;
-
-      const { storageKey, fieldKey } = parseDependencyKey(depKey);
-      restorations.push({ depKey, storageKey, fieldKey, oldValue: current, newValue: restored });
-    }
-
-    while (this.#stack[0]?.key === null) {
-      this.#stack.shift();
+      if (writes.every((write) => write.key === null)) {
+        this.#fields.delete(depKey);
+      }
     }
 
     return restorations;

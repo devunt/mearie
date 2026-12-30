@@ -182,6 +182,7 @@ export class Cache {
       listener,
       data: traceResult.complete ? traceResult.data : null,
       stale,
+      pending: [],
       cursors: new Set(traceResult.cursors.map((c) => c.entry)),
     };
 
@@ -297,6 +298,7 @@ export class Cache {
       entityKey: storageKey,
       data,
       stale,
+      pending: [],
       cursors: new Set(traceResult.cursors.map((c) => c.entry)),
     };
 
@@ -431,9 +433,11 @@ export class Cache {
 
   #notifyLost(lost: number[]): void {
     for (const subId of lost) {
+      const sub = this.#subscriptions.get(subId);
+      if (sub?.kind !== 'query') continue;
+      this.#flush(sub);
       // A result can have brought the fields again.
-      const subscription = this.#stalled.get(subId)?.subscription;
-      if (subscription?.kind === 'query') subscription.listener({ type: 'lost' });
+      if (this.#stalled.has(subId)) sub.listener({ type: 'lost' });
     }
   }
 
@@ -510,6 +514,7 @@ export class Cache {
       }
     }
     for (const sub of subsToNotify) {
+      this.#flush(sub);
       if (sub.stale) {
         sub.listener({ type: 'stale' });
       }
@@ -523,6 +528,17 @@ export class Cache {
   isStale(subId: number): boolean {
     const sub = this.#subscriptions.get(subId);
     return sub?.stale ?? false;
+  }
+
+  /**
+   * Drops the pending patches of a subscription. A full read of the cache has their changes already.
+   * @internal
+   */
+  dropPending(subId: number): void {
+    const sub = this.#subscriptions.get(subId);
+    if (sub) {
+      sub.pending = [];
+    }
   }
 
   /**
@@ -567,6 +583,19 @@ export class Cache {
     this.#stalled.clear();
     this.#optimistic.clear();
     this.#stale.clear();
+  }
+
+  /**
+   * Sends a subscription its pending patches. A listener can change the cache while other subscriptions still wait for
+   * the patches of the previous change. They have to get those before the new ones, and before a stale notification, as
+   * that makes them read the cache, which has all changes already.
+   */
+  #flush(sub: Subscription): void {
+    while (this.#subscriptions.has(sub.id)) {
+      const patches = sub.pending.shift();
+      if (!patches) return;
+      sub.listener({ type: 'patch', patches });
+    }
   }
 
   #collectPatches(changes: FieldChange[]): Map<number, Patch[]> {
@@ -620,9 +649,14 @@ export class Cache {
 
   #sendPatches(allPatches: Map<number, Patch[]>): void {
     for (const [subId, patches] of allPatches) {
+      if (patches.length > 0) {
+        this.#subscriptions.get(subId)?.pending.push(patches);
+      }
+    }
+    for (const subId of allPatches.keys()) {
       const sub = this.#subscriptions.get(subId);
-      if (sub && patches.length > 0) {
-        sub.listener({ type: 'patch', patches });
+      if (sub) {
+        this.#flush(sub);
       }
     }
   }
@@ -694,6 +728,7 @@ export class Cache {
     for (const subId of notifiedSubs) {
       const sub = this.#subscriptions.get(subId);
       if (sub?.stale) {
+        this.#flush(sub);
         sub.stale = false;
         sub.listener({ type: 'stale' });
       }

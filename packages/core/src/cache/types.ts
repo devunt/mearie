@@ -108,6 +108,8 @@ export type Subscription = {
   entityKey?: StorageKey;
   data: unknown;
   stale: boolean;
+  /** The patches that the listener has yet to get, in the order of the changes. */
+  pending: Patch[][];
   cursors: Set<CursorEntry>;
 };
 

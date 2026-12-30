@@ -60,6 +60,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
       },
       io: (ops$) => {
         const subscriptionHasData = new Map<string, boolean>();
+        const subscriptionIds = new Map<string, number>();
         const refetch$ = makeSubject<RequestOperation<'query'>>();
         // The queries with a request that has no result yet, and those that wait for one because a rollback took data away.
         const requested = new Set<string>();
@@ -88,6 +89,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             if (isFragmentRefArray(fragmentRef)) {
               const results = makeSubject<OperationResult>();
               const unsubscribes: (() => void)[] = [];
+              const subIds: number[] = [];
               const items: unknown[] = [];
               // The items while some of them have no data. The list is `null` until then, which patches cannot change.
               let waiting: unknown[] | undefined;
@@ -114,6 +116,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   } else {
                     const { data, stale } = cache.readFragments(op.artifact, fragmentRef);
                     if (data !== null && stale) {
+                      // Other items can still have patches, which would be applied to data that has the changes.
+                      for (const subId of subIds) {
+                        cache.dropPending(subId);
+                      }
+                      waiting = undefined;
                       results.next({
                         operation: op,
                         data,
@@ -124,7 +131,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   }
                 };
 
-                const { data, unsubscribe } = cache.subscribeFragment(op.artifact, ref, listener);
+                const { data, subId, unsubscribe } = cache.subscribeFragment(op.artifact, ref, listener);
+                subIds.push(subId);
                 items.push(data);
                 unsubscribes.push(unsubscribe);
               }
@@ -281,6 +289,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
 
             const { data, stale, subId: id, unsubscribe } = cache.subscribeQuery(op.artifact, op.variables, listener);
             subId = id;
+            subscriptionIds.set(op.key, id);
 
             subscriptionHasData.set(op.key, data !== null);
 
@@ -290,6 +299,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               tap(() => {
                 unsubscribe();
                 subscriptionHasData.delete(op.key);
+                subscriptionIds.delete(op.key);
                 requested.delete(op.key);
                 lost.delete(op.key);
                 results.complete();
@@ -400,6 +410,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               });
             }
 
+            // The listener ignored patches until now, and the full read below has the changes of those that still wait.
+            const subId = subscriptionIds.get(result.operation.key);
+            if (subId !== undefined) {
+              cache.dropPending(subId);
+            }
             subscriptionHasData.set(result.operation.key, true);
 
             const { data } = cache.readQuery(

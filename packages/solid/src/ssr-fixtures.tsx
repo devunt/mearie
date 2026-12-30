@@ -32,16 +32,24 @@ type Fixture = {
 /** The error the innermost `<Errored>` of the page was given last. */
 export const caught: { error: unknown } = { error: undefined };
 
+/** Every balance `Profile` has read, in order. The markup cannot tell which of them the server had formatted. */
+export const balances: unknown[] = [];
+
 const Profile = (props: { id: string } & Policy) => {
   const query = createQuery(
     GetUser,
     () => ({ id: props.id }),
     () => ({ fetchPolicy: props.fetchPolicy }),
   );
+  const readBalance = () => {
+    const balance = query.data.user?.balance;
+    balances.push(balance);
+    return balance;
+  };
 
   return (
     <p>
-      {`${query.data.user?.name} likes: ${query.data.user?.likes} balance: ${query.data.user?.balance.constructor.name} ${query.data.user?.balance.amount}`}
+      {`${query.data.user?.name} likes: ${query.data.user?.likes} balance: ${query.data.user?.balance.constructor.name} ${readBalance()?.amount}`}
     </p>
   );
 };
@@ -67,6 +75,21 @@ const NextUser = (props: { id: string }) => {
   const next = createQuery(GetUserLikes, () => ({ id: `${query.data.user?.id}-next` }));
 
   return <p>{`${query.data.user?.name}, ${next.data.user?.id} likes: ${next.data.user?.likes}`}</p>;
+};
+
+const CachedLikes = (props: { id: string }) => {
+  const query = createQuery(
+    GetUser,
+    () => ({ id: props.id }),
+    () => ({ fetchPolicy: 'cache-first' }),
+  );
+  const cached = createQuery(
+    GetUserLikes,
+    () => ({ id: query.data.user!.id }),
+    () => ({ fetchPolicy: 'cache-only' }),
+  );
+
+  return <p>{`${cached.data.user?.id} likes: ${cached.data.user?.likes}`}</p>;
 };
 
 const Boundary = (props: { name: string; children: JSX.Element }) => (
@@ -231,6 +254,17 @@ export const fixtures = {
   'cache-first': single({ fetchPolicy: 'cache-first' }),
   'cache-and-network': single({ fetchPolicy: 'cache-and-network' }),
   'network-only': single({ fetchPolicy: 'network-only' }),
+  // The second query starts once the first one has filled the cache.
+  'cache-only': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <CachedLikes id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
+  },
   error: failing({}),
   'error cache-first': failing({ fetchPolicy: 'cache-first' }),
   'error cache-and-network': failing({ fetchPolicy: 'cache-and-network' }),

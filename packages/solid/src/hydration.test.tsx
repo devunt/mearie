@@ -10,9 +10,9 @@ import {
 } from '@mearie/core';
 import { pipe, tap } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
-import { answerUser, caught, type FixtureName } from './ssr-fixtures.tsx';
+import { answerUser, balances, caught, type FixtureName } from './ssr-fixtures.tsx';
 import { openPage, renderOnServer } from './ssr-harness.ts';
-import { LikeUser } from './test-schema.ts';
+import { LikeUser, Money } from './test-schema.ts';
 import { createTestClient, tick } from './test-utils.tsx';
 
 type Options = Parameters<typeof createTestClient>[0];
@@ -77,6 +77,7 @@ const openFinished = async (fixture: FixtureName, options?: Partial<Options>) =>
 
 beforeEach(() => {
   caught.error = undefined;
+  balances.length = 0;
 });
 
 afterEach(() => {
@@ -176,10 +177,16 @@ describe('cache transfer', () => {
   });
 
   it('restores class scalars', async () => {
-    const { render, root } = await openFinished('streaming');
+    const page = await open('streaming');
+    await page.feedAll();
+    const { client } = createBrowserClient();
+    page.hydrate(client);
 
-    expect(root.textContent).toContain('balance: Money 100');
-    expect(render.errors).toEqual([]);
+    // Hydration keeps the text of the server whatever it reads, so only the values tell. All of them count: the query
+    // reads the cache of the browser right after hydration, which would replace a scalar that was not restored.
+    expect(balances).toEqual([new Money(100), new Money(100)]);
+    expect(balances.every((balance) => balance instanceof Money)).toBe(true);
+    expect(page.render.errors).toEqual([]);
   });
 
   it('hydrates with an exchange in front of the cache that answers later', async () => {
@@ -327,6 +334,18 @@ describe('after hydration', () => {
     await tick();
     expect(root.textContent).toBe('Newer');
     expect(requests).toEqual([GET_X]);
+  });
+
+  it('never requests for cache-only', async () => {
+    const { render, serverText, requests, root } = await openFinished('cache-only', {
+      // With the default policy, ignoring the policy of the query would go unnoticed, as the cache has the data.
+      exchanges: (http) => [cacheExchange({ fetchPolicy: 'network-only' }), http],
+    });
+
+    expect(render.requests).toEqual([GET_X]);
+    expect(serverText).toBe('x likes: 7');
+    expect(root.textContent).toBe('x likes: 7');
+    expect(requests).toEqual([]);
   });
 
   it('keeps the data from the server when the request after hydration fails', async () => {

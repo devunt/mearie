@@ -86,6 +86,8 @@ const createServer = () => {
     emit: (id: string, name: string) =>
       send(id, { data: { userChanged: { __typename: 'User', id, name, likes: 1, balance: 100 } } }),
     fail: (id: string) => send(id, { errors: [{ message: 'Boom' }] }),
+    /** Ends the stream of a subscription. */
+    complete: (id: string) => sinks.get(id)!.complete(),
     /** Answers the query that has waited longest. */
     respond: async () => {
       waiting.shift()!();
@@ -625,11 +627,7 @@ describe('createSubscription errors', () => {
     expect(page.error).toBeInstanceOf(AggregatedError);
     expect(onError.mock.calls).toEqual([[page.error]]);
 
-    // As with a query, `reset` alone brings the same error back. The subscription is still open.
-    page.reset();
-    await tick();
-    expect(page.root.textContent).toBe('failed: 1 error(s) occurred');
-
+    // The subscription is still open.
     await server.emit('a', 'Recovered');
     expect(page.root.textContent).toBe('a: Recovered');
     expect(server.log).toEqual(['open a']);
@@ -850,6 +848,180 @@ describe('createSubscription failed starts', () => {
     expect(result.current.data).toEqual({ ch: 'b' });
     dispose();
   });
+});
+
+describe('createSubscription reset', () => {
+  const failed = 'failed: 1 error(s) occurred';
+
+  it('dismisses an error without data, but not the next one', async () => {
+    const onError = vitest.fn();
+    const server = createServer();
+    const { page } = await openRoom(server, { onError });
+    await server.fail('a');
+    expect(page.root.textContent).toBe(failed);
+
+    page.reset();
+    await tick();
+    expect(page.root.textContent).toBe('a: nothing yet');
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    await server.fail('a');
+    expect(page.root.textContent).toBe(failed);
+    expect(onError).toHaveBeenCalledTimes(2);
+
+    page.reset();
+    await tick();
+    expect(page.root.textContent).toBe('a: nothing yet');
+
+    await server.emit('a', 'Recovered');
+    expect(page.root.textContent).toBe('a: Recovered');
+    expect(server.log).toEqual(['open a']);
+  });
+
+  it('shows the event before a @required violation, also when the subscription starts over', async () => {
+    const { client, subjects } = createMockClient();
+    const [ch, setCh] = createSignal('a');
+    const [skip, setSkip] = createSignal(false);
+    const page = await openPage(client, () => {
+      const subscription = createSubscription(
+        mockSubscription as MockSubscriptionWithVars,
+        () => ({ ch: ch() }),
+        () => ({ skip: skip() }),
+      );
+      return <>{JSON.stringify(subscription.data) ?? 'nothing yet'}</>;
+    });
+    subjects.subscription.next(makeResult({ seq: 1 }));
+    subjects.subscription.next({
+      ...makeResult({ seq: 2 }),
+      errors: [new ExchangeError('Required', { exchangeName: 'required' })],
+    });
+    await tick();
+    expect(page.root.textContent).toBe(failed);
+
+    page.reset();
+    await tick();
+    expect(page.root.textContent).toBe('{"seq":1}');
+
+    setSkip(true);
+    await tick();
+    expect(page.root.textContent).toBe('{"seq":1}');
+
+    setCh('b');
+    await tick();
+    expect(page.root.textContent).toBe('nothing yet');
+
+    setCh('a');
+    await tick();
+    expect(page.root.textContent).toBe('{"seq":1}');
+  });
+
+  it('dismisses the error in every error boundary that shows it', async () => {
+    const server = createServer();
+    const resets: (() => void)[] = [];
+    const page = await openPage(server.client, () => {
+      const subscription = createSubscription(UserChanged, () => ({ id: 'a' }));
+      const Part = () => (
+        <Errored
+          fallback={(error, reset) => {
+            resets.push(reset);
+            return <p>{`failed: ${(error() as Error).message}`}</p>;
+          }}
+        >
+          <p>{nameOf(subscription)}</p>
+        </Errored>
+      );
+      return (
+        <>
+          <Part />
+          <Part />
+        </>
+      );
+    });
+    const texts = () => [...page.root.querySelectorAll('p')].map((node) => node.textContent);
+    await server.fail('a');
+    expect(texts()).toEqual([failed, failed]);
+
+    resets[0]!();
+    await tick();
+    expect(texts()).toEqual(['nothing yet', 'nothing yet']);
+
+    await server.emit('a', 'Recovered');
+    expect(texts()).toEqual(['Recovered', 'Recovered']);
+  });
+
+  it('does not subscribe again after the server has completed the stream', async () => {
+    const server = createServer();
+    const { page } = await openRoom(server);
+    await server.fail('a');
+    server.complete('a');
+    const log = [...server.log];
+
+    page.reset();
+    await tick();
+
+    expect(page.root.textContent).toBe('a: nothing yet');
+    expect(server.log).toEqual(log);
+  });
+
+  it('starts again after a failed start', async () => {
+    const onError = vitest.fn();
+    const { client, subjects } = createMockClient();
+    vitest.mocked(client).executeSubscription.mockImplementationOnce(() => {
+      throw new RangeError('Invalid time value');
+    });
+    const page = await openPage(client, () => {
+      const subscription = createSubscription(mockSubscription, undefined, () => ({ onError }));
+      return <>{JSON.stringify(subscription.data) ?? 'nothing yet'}</>;
+    });
+    expect(page.root.textContent).toBe('failed: Invalid time value');
+
+    page.reset();
+    await tick();
+    expect(page.root.textContent).toBe('nothing yet');
+
+    subjects.subscription.next(makeResult({ seq: 1 }));
+    await tick();
+    expect(page.root.textContent).toBe('{"seq":1}');
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['shown', 'dismissed'])(
+    'leaves an error as it is when the variables load, but turn out the same: %s',
+    async (state) => {
+      const server = createServer();
+      const answers: ((id: string) => void)[] = [];
+      const [version, setVersion] = createSignal(1);
+      let subscription!: Subscription<typeof UserChanged>;
+      const page = await openPage(server.client, () => {
+        const id = createMemo(() => {
+          version();
+          return new Promise<string>((resolve) => {
+            answers.push(resolve);
+          });
+        });
+        subscription = createSubscription(UserChanged, () => ({ id: id() }));
+        return <>{nameOf(subscription)}</>;
+      });
+      answers.shift()!('a');
+      await tick();
+      await server.fail('a');
+      if (state === 'dismissed') page.reset();
+      await tick();
+      const text = state === 'dismissed' ? 'nothing yet' : failed;
+      expect(page.root.textContent).toBe(text);
+
+      setVersion(2);
+      await tick();
+      answers.shift()!('a');
+      await tick();
+
+      expect(page.root.textContent).toBe(text);
+      expect(server.log).toEqual(['open a']);
+      // A component that reads the data from now on gets the same.
+      if (state === 'shown') expect(() => subscription.data).toThrow('1 error(s) occurred');
+      else expect(subscription.data).toBeUndefined();
+    },
+  );
 });
 
 describe('createSubscription callbacks', () => {

@@ -7650,6 +7650,38 @@ describe('Cache', () => {
       expect(observed.copied).toEqual(cache.readQuery(query, {}).data);
     });
 
+    it('keeps the fields of an object whose type changes while the query waits', () => {
+      const cache = new Cache(schema);
+      const badge = (...selections: Selection[]) => user('owner', field('badge', selections));
+      const query = createArtifact('query', 'GetTheme', [
+        field('theme', [
+          field('__typename'),
+          inline([badge(field('label'), field('level'))], 'Light'),
+          inline([badge(field('label')), field('contrast')], 'Dark'),
+        ]),
+      ]);
+      const light = {
+        theme: { __typename: 'Light', owner: userData('8', { badge: { label: 'Old', level: 1 } }) },
+      };
+      cache.writeQuery(query, {}, light);
+      const observed = observe(cache, query);
+      cache.writeQuery(
+        createArtifact('mutation', 'SetTheme', [field('theme', [field('__typename')])]),
+        {},
+        { theme: { __typename: 'Dark' } },
+      );
+
+      cache.writeQuery(
+        createArtifact('mutation', 'SetBadge', [user('user', field('badge', [field('label')]))]),
+        {},
+        { user: userData('8', { badge: { label: 'New' } }) },
+      );
+
+      expect(cache.readQuery(query, {}).data).toBeNull();
+      expect(observed.copied).toEqual(light);
+      expect(observed.changed).toEqual(light);
+    });
+
     it('tracks an entity that came into a list of lists', () => {
       const cache = new Cache(schema);
       const query = createArtifact('query', 'GetGrid', [user('grid', field('name'))]);

@@ -237,17 +237,25 @@ export const traceSelections = (
 };
 
 /**
- * Checks if a subscription shows the value of a field at a path of its data.
+ * Checks if a subscription shows the field of a cursor entry at the same path of its data and with the same selections.
+ * An object of another type can have the field at that path, too, but with other fields inside.
  * @internal
  */
 export const isShown = (
   registry: CursorRegistry,
   sub: Subscription,
   depKey: DependencyKey,
-  path: PropertyPath,
+  { path, selections }: CursorEntry,
 ): boolean => {
   for (const entry of registry.get(depKey) ?? []) {
-    if (entry.dependency === 'direct' && sub.cursors.has(entry) && isEqual(entry.path, path)) return true;
+    if (
+      entry.dependency === 'direct' &&
+      entry.selections === selections &&
+      sub.cursors.has(entry) &&
+      isEqual(entry.path, path)
+    ) {
+      return true;
+    }
   }
   return false;
 };
@@ -260,7 +268,7 @@ export const isShown = (
  */
 export const replaceCursors = (registry: CursorRegistry, sub: Subscription, trace: TraceResult): void => {
   const cursors = trace.cursors.map(({ depKey, entry }) =>
-    trace.complete || entry.dependency === 'transitive' || isShown(registry, sub, depKey, entry.path)
+    trace.complete || entry.dependency === 'transitive' || isShown(registry, sub, depKey, entry)
       ? { depKey, entry }
       : { depKey, entry: { ...entry, dependency: 'transitive' as const } },
   );

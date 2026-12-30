@@ -208,7 +208,7 @@ export const processStructuralChanges = (
       const shownLists = stalled.has(subId)
         ? []
         : traceResult.cursors.filter(
-            ({ depKey, entry }) => changedDeps.has(depKey) && isShown(registry, sub, depKey, entry.path),
+            ({ depKey, entry }) => changedDeps.has(depKey) && isShown(registry, sub, depKey, entry),
           );
 
       replaceCursors(registry, sub, traceResult);

@@ -28,7 +28,7 @@ import { fromValue, pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
-import { GetCredits, GetRequiredUser, GetUser, LikeUser, Money } from './test-schema.ts';
+import { GetCredits, GetRequiredUser, GetUser, GetUserLikes, LikeUser, Money } from './test-schema.ts';
 import { createMockClient, createTestClient, makeResult, mockQuery, renderPrimitive, tick } from './test-utils.tsx';
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
@@ -120,11 +120,12 @@ type Page<T extends Artifact<'query'>, TData = DataOf<T>> = {
   dispose: () => void;
 };
 
-/** Renders a query between `<Errored>` and `<Loading>`. */
+/** Renders a query between `<Errored>` and `<Loading>`. `<Loading>` is the inner one unless told otherwise. */
 const openPage = <T extends Artifact<'query'>, TData>(
   client: Client,
   create: () => Query<T, TData>,
   view: (data: TData) => JSX.Element,
+  isLoadingOutside = false,
 ): Page<T, TData> => {
   const root = document.createElement('div');
   const page = { root } as unknown as Page<T, TData>;
@@ -135,20 +136,35 @@ const openPage = <T extends Artifact<'query'>, TData>(
     return <p>{view(query.data)}</p>;
   };
 
+  const Failing = (props: { children: JSX.Element }) => (
+    <Errored
+      fallback={(error, reset) => {
+        page.error = error();
+        page.reset = reset;
+        return <p>failed</p>;
+      }}
+    >
+      {props.children}
+    </Errored>
+  );
+  const Waiting = (props: { children: JSX.Element }) => <Loading fallback={<p>loading</p>}>{props.children}</Loading>;
+
   page.dispose = render(
     () => (
       <ClientProvider client={client}>
-        <Errored
-          fallback={(error, reset) => {
-            page.error = error();
-            page.reset = reset;
-            return <p>failed</p>;
-          }}
-        >
-          <Loading fallback={<p>loading</p>}>
-            <View />
-          </Loading>
-        </Errored>
+        {isLoadingOutside ? (
+          <Waiting>
+            <Failing>
+              <View />
+            </Failing>
+          </Waiting>
+        ) : (
+          <Failing>
+            <Waiting>
+              <View />
+            </Waiting>
+          </Failing>
+        )}
       </ClientProvider>
     ),
     root,
@@ -778,10 +794,13 @@ describe('createQuery errors', () => {
   });
 
   describe.each([
-    ['cacheExchange', withCache],
-    ['no cacheExchange', withoutCache],
-    ['dedupExchange', withDedup],
-  ])('while the variables load again and turn out the same: %s', (_name, exchanges) => {
+    ['cacheExchange, <Loading> within <Errored>', withCache, false],
+    ['cacheExchange, <Errored> within <Loading>', withCache, true],
+    ['no cacheExchange, <Loading> within <Errored>', withoutCache, false],
+    ['no cacheExchange, <Errored> within <Loading>', withoutCache, true],
+    ['dedupExchange, <Loading> within <Errored>', withDedup, false],
+    ['dedupExchange, <Errored> within <Loading>', withDedup, true],
+  ])('while the variables load again and turn out the same: %s', (_name, exchanges, isLoadingOutside) => {
     const alice = { user: { __typename: 'User', id: '1', name: 'Alice' } };
 
     /** Opens a query whose variables load until the test answers with an id. */
@@ -800,6 +819,7 @@ describe('createQuery errors', () => {
         server.client,
         () => createQuery(GetRequiredUser, () => ({ id: id() })),
         (data) => String(data.user?.name),
+        isLoadingOutside,
       );
 
       return {
@@ -871,6 +891,62 @@ describe('createQuery errors', () => {
 
       expect(page.root.textContent).toBe('Bob');
     });
+
+    it.each(['a failed request', 'a @required violation'])(
+      'keeps the error of %s that is there on the first render, with variables from another query',
+      async (kind) => {
+        let answer: Omit<OperationResult, 'operation'> =
+          kind === 'a failed request'
+            ? { errors: [new GraphQLError('Bad gateway')] }
+            : { data: { user: { ...alice.user, name: null } } };
+        let gate: Promise<void> | undefined;
+        const { client, requests } = createTestClient({
+          exchanges,
+          resolve: (operation) => {
+            if (operation.artifact.name === 'GetRequiredUser') return { operation, ...answer };
+            const result = { operation, data: { user: { __typename: 'User', id: '1', likes: 1 } } };
+            return gate ? gate.then(() => result) : result;
+          },
+        });
+        const [other, setOther] = createSignal('a');
+        const page = openPage(
+          client,
+          () => {
+            const parent = createQuery(GetUserLikes, () => ({ id: other() }));
+            return createQuery(GetRequiredUser, () => ({ id: parent.data.user!.id }));
+          },
+          // With `?.`, as a view that fails on its own would hide that the error is lost.
+          (data) => (data as typeof data | undefined)?.user?.name,
+          isLoadingOutside,
+        );
+        // Only `dedupExchange` holds the answers back.
+        if (exchanges === withDedup) for (let i = 0; i < 4; i += 1) await tick();
+        expect(page.root.textContent).toBe('failed');
+
+        for (const id of ['b', 'c']) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          gate = promise;
+          setOther(id);
+          for (let i = 0; i < 2; i += 1) await tick();
+          expect(page.root.textContent).toBe('failed');
+
+          resolve();
+          for (let i = 0; i < 2; i += 1) await tick();
+          expect(page.root.textContent).toBe('failed');
+        }
+        expect(page.error).toBeInstanceOf(AggregatedError);
+        expect(requests.filter((request) => request.startsWith('GetRequiredUser'))).toHaveLength(1);
+
+        page.reset();
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+
+        answer = { data: alice };
+        await page.query.refetch();
+        await tick();
+        expect(page.root.textContent).toBe('Alice');
+      },
+    );
   });
 });
 

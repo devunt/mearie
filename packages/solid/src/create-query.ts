@@ -263,12 +263,14 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
       if (!emission) return new Promise<never>(() => {});
 
       if (shouldThrow(emission)) {
-        // Thrown here, the error would be gone once something this depends on has loaded again and turns out the same, as
-        // Solid does not run this again then. So a memo that depends on nothing throws it. The data stays as it is.
+        // Solid drops an error once something its computation depends on has loaded again and turns out the same, and does
+        // not run the computation again then. This memo depends on nothing, so it keeps the error.
         draft.failure = createMemo((): never => {
           throw emission.error!;
         });
-        return;
+        // The memo alone is not enough. What reads the data depends on the variables, too, through this store, and so
+        // loses the error in the same way. If the store has failed as well, it runs again after that, and finds the memo.
+        throw emission.error!;
       }
 
       keepScalars(emission.data);
@@ -335,6 +337,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
   return {
     get data() {
+      // The store alone is not enough, as it loses its error in the way described above.
       store.failure?.();
       return store.data;
     },

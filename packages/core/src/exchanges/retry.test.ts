@@ -577,6 +577,20 @@ describe('retryExchange', () => {
       expect(callCount).toBe(1);
     });
 
+    it('should pass the teardown on', async () => {
+      const forwarded: string[] = [];
+      const forward = makeTestForward((op) => {
+        forwarded.push(op.variant);
+        return { operation: op };
+      });
+      const operation = makeTestOperation({ kind: 'query', key: 'test-op' });
+      const teardown = makeTestOperation({ variant: 'teardown', key: 'test-op' });
+
+      await testExchange(retryExchange(), forward, [operation, teardown]);
+
+      expect(forwarded).toEqual(['request', 'teardown']);
+    });
+
     it('should not retry after teardown', async () => {
       let callCount = 0;
       const exchange = retryExchange({ maxAttempts: 3, backoff: () => 0 });

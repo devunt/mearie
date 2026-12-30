@@ -4,6 +4,7 @@ import type { VariablesOf, DataOf, Artifact, MutationOptions, OperationResult } 
 import { AggregatedError } from '@mearie/core';
 import { pipe, take, collect } from '@mearie/core/stream';
 import { useClient } from './client-provider.ts';
+import { copyPlain } from './emission.ts';
 
 export type MutationResult<T extends Artifact<'mutation'>> =
   | {
@@ -102,9 +103,13 @@ export const createMutation = <T extends Artifact<'mutation'>>(mutation: T): Mut
   };
 
   const send = async (variables?: VariablesOf<T>, options?: CreateMutationOptions<T>): Promise<Outcome<T>> => {
+    // Copied, as an exchange may read them only after the app has reset its form.
+    const sent = copyPlain(variables);
+    const sentOptions = options && { ...options, metadata: copyPlain(options.metadata) };
+
     const { data, errors, metadata } = await pipe(
       // @ts-expect-error - conditional signature makes this hard to type correctly
-      client.executeMutation(mutation, variables, options),
+      client.executeMutation(mutation, sent, sentOptions),
       take(1),
       collect,
     );

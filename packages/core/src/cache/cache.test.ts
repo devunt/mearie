@@ -7219,6 +7219,47 @@ describe('Cache', () => {
       expect(observed.data).toEqual({ posts: [post('2', { title: '2' })] });
     });
 
+    describe('lists with items that are not entities', () => {
+      const user = (id: string, name = `Name ${id}`) => ({ __typename: 'User', id, name });
+      const note = (text: string) => ({ __typename: 'Note', text });
+      const items = createArtifact('query', 'GetItems', [
+        field(
+          'items',
+          [
+            field('__typename'),
+            { kind: 'InlineFragment', on: 'User', selections: [field('id'), field('name')] },
+            { kind: 'InlineFragment', on: 'Note', selections: [field('text')] },
+          ],
+          'Item',
+        ),
+      ]);
+
+      it.each<[string, unknown[], unknown[]]>([
+        ['an object without a key next to an entity', [user('1'), note('a')], [user('1'), note('b')]],
+        ['an object without a key before an entity', [note('a'), user('1')], [note('b'), user('1')]],
+        ['a new object without a key', [user('1')], [user('1'), note('a')]],
+        ['a removed object without a key', [user('1'), note('a'), note('b')], [user('1'), note('b')]],
+        ['objects without a key that become an entity', [note('a'), note('b')], [user('1'), note('b')]],
+        ['the order', [user('1'), note('a'), user('2')], [user('2'), note('b'), user('1')]],
+        ['another entity in a list of lists', [[user('1')]], [[user('2')]]],
+        ['a new entity in a list of lists', [[user('1')], [user('2')]], [[user('1')], [user('2'), user('3')]]],
+        ['a removed null', [null, user('1')], [user('1')]],
+        ['a new null', [user('1'), user('2')], [user('1'), null, user('2')]],
+        ['a null that becomes an entity', [null, user('1')], [user('2'), user('1')]],
+      ])('shows %s', (_, before, after) => {
+        const cache = new Cache(schema);
+        cache.writeQuery(items, {}, { items: before });
+        const observed = observe(cache, items);
+
+        cache.writeQuery(items, {}, { items: after });
+        expect(observed.data).toEqual({ items: after });
+
+        const rename = createArtifact('mutation', 'Rename', [entity('user', 'User', field('name'))]);
+        for (const id of ['1', '2', '3']) cache.writeQuery(rename, {}, { user: user(id, 'Renamed') });
+        expect(observed.data).toEqual(cache.readQuery(items, {}).data);
+      });
+    });
+
     it('sends only the new item of a list that the query shows', () => {
       const cache = new Cache(schema);
       cache.writeQuery(posts, {}, { posts: [post('1', { title: '1' })] });

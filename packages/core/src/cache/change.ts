@@ -1,5 +1,5 @@
 import type { CursorEntry, DependencyKey, FieldChange, Patch, Storage, Subscription, StalledInfo } from './types.ts';
-import { isEntityLink, isEntityLinkArray, isEntityLinkArrayEqual } from './utils.ts';
+import { isEntityLink, isEntityLinkArray } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
 import type { CursorRegistry } from './cursor.ts';
 import { isShown, replaceCursors, traceSelections } from './cursor.ts';
@@ -22,14 +22,6 @@ export const classifyChanges = (
     const { oldValue, newValue } = change;
 
     if (isEntityLink(oldValue) && isEntityLink(newValue) && oldValue[EntityLinkKey] === newValue[EntityLinkKey]) {
-      continue;
-    }
-
-    if (
-      isEntityLinkArray(oldValue) &&
-      isEntityLinkArray(newValue) &&
-      isEntityLinkArrayEqual(oldValue as unknown[], newValue as unknown[])
-    ) {
       continue;
     }
 
@@ -139,6 +131,15 @@ export const buildEntityArrayContext = (
 
   for (const change of changes) {
     if (!isEntityLinkArray(change.oldValue) && !isEntityLinkArray(change.newValue)) continue;
+
+    // List patches find items by their entity key. A list with other items, which have none, is replaced as a whole.
+    if (
+      ![change.oldValue, change.newValue].every(
+        (value) => !Array.isArray(value) || value.every((item) => isEntityLink(item)),
+      )
+    ) {
+      continue;
+    }
 
     for (const { depKey, entry } of cursors) {
       if (depKey === change.depKey) {

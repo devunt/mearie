@@ -7,7 +7,6 @@ import {
   isEntityLink,
   isFragmentRefArray,
   isEntityLinkArray,
-  isEntityLinkArrayEqual,
   markNormalized,
   mergeFields,
 } from './utils.ts';
@@ -434,57 +433,6 @@ describe('isEntityLinkArray', () => {
 
   it('should return true for mixed array when first non-null item is entity link', () => {
     expect(isEntityLinkArray([{ [EntityLinkKey]: 'User:1' }, 'string', 42])).toBe(true);
-  });
-});
-
-describe('isEntityLinkArrayEqual', () => {
-  it('should return true for same keys in same order', () => {
-    expect(
-      isEntityLinkArrayEqual(
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-      ),
-    ).toBe(true);
-  });
-
-  it('should return false for different keys', () => {
-    expect(isEntityLinkArrayEqual([{ [EntityLinkKey]: 'User:1' }], [{ [EntityLinkKey]: 'User:2' }])).toBe(false);
-  });
-
-  it('should return false for different lengths', () => {
-    expect(
-      isEntityLinkArrayEqual(
-        [{ [EntityLinkKey]: 'User:1' }],
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-      ),
-    ).toBe(false);
-  });
-
-  it('should return true for both empty', () => {
-    expect(isEntityLinkArrayEqual([], [])).toBe(true);
-  });
-
-  it('should return true for same null slots', () => {
-    expect(isEntityLinkArrayEqual([null, { [EntityLinkKey]: 'User:1' }], [null, { [EntityLinkKey]: 'User:1' }])).toBe(
-      true,
-    );
-  });
-
-  it('should return false for null vs non-null', () => {
-    expect(isEntityLinkArrayEqual([null], [{ [EntityLinkKey]: 'User:1' }])).toBe(false);
-  });
-
-  it('should return false for different order', () => {
-    expect(
-      isEntityLinkArrayEqual(
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }],
-        [{ [EntityLinkKey]: 'User:2' }, { [EntityLinkKey]: 'User:1' }],
-      ),
-    ).toBe(false);
-  });
-
-  it('should return false for one empty one not', () => {
-    expect(isEntityLinkArrayEqual([], [{ [EntityLinkKey]: 'User:1' }])).toBe(false);
   });
 });
 

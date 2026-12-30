@@ -144,17 +144,17 @@ describe('classifyChanges', () => {
     expect(result.scalar).toHaveLength(0);
   });
 
-  it('same entity link array is skipped', () => {
+  it('a list with the same entity links and another change is structural', () => {
     const changes = [
       makeChange(
         RootFieldKey,
-        'users',
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }] as FieldValue,
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }] as FieldValue,
+        'items',
+        [{ [EntityLinkKey]: 'User:1' }, { 'text@{}': 'a' }] as FieldValue,
+        [{ [EntityLinkKey]: 'User:1' }, { 'text@{}': 'b' }] as FieldValue,
       ),
     ];
     const result = classifyChanges(changes);
-    expect(result.structural).toHaveLength(0);
+    expect(result.structural).toEqual(changes);
     expect(result.scalar).toHaveLength(0);
   });
 });

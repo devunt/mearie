@@ -287,25 +287,6 @@ export const isEntityLinkArray = (value: unknown): boolean => {
 };
 
 /**
- * Compares two entity link arrays by their entity keys.
- * @internal
- * @param a - First entity link array.
- * @param b - Second entity link array.
- * @returns True if both arrays have the same entity keys at each position.
- */
-export const isEntityLinkArrayEqual = (a: unknown[], b: unknown[]): boolean => {
-  if (a.length !== b.length) return false;
-
-  for (const [i, element] of a.entries()) {
-    const aKey = (element as EntityLink | null)?.[EntityLinkKey] ?? null;
-    const bKey = (b[i] as EntityLink | null)?.[EntityLinkKey] ?? null;
-    if (aKey !== bKey) return false;
-  }
-
-  return true;
-};
-
-/**
  * Parses a dependency key into its storage key and field key components.
  * @internal
  * @param depKey - The dependency key to parse.

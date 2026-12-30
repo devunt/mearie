@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flush } from 'solid-js';
 import type { Client, Exchange, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
@@ -823,12 +822,33 @@ describe('mutations', () => {
     expect(requests).toEqual([]);
 
     const promise = controls.like();
-    flush();
+    await Promise.resolve();
     expect(root.textContent).toBe('Name of x likes: 7 liking');
 
     await promise;
     await tick();
     expect(root.textContent).toBe('Name of x likes: 8');
+    expect(requests).toEqual(['LikeUser:{"id":"x"}']);
+  });
+
+  it('hydrates a component whose body calls a mutation', async () => {
+    const page = await open('mutation on creation');
+    await page.feedAll();
+    const serverNode = document.querySelector('p');
+    expect(serverNode!.textContent).toBe('Name of x likes: 7');
+
+    const answer = Promise.withResolvers<void>();
+    const { client, requests } = createBrowserClient({
+      resolve: (operation) => answer.promise.then(() => answerUser(operation, { likes: 8 })),
+    });
+    const root = page.hydrate(client);
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 7 liking');
+
+    answer.resolve();
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 8');
+    expect(root.querySelector('p')).toBe(serverNode);
     expect(requests).toEqual(['LikeUser:{"id":"x"}']);
   });
 });

@@ -1,4 +1,5 @@
-import { action, createMemo, createOptimistic, createSignal } from 'solid-js';
+import { createSignal, flush, latest } from 'solid-js';
+import { isServer } from '@solidjs/web';
 import type { VariablesOf, DataOf, Artifact, MutationOptions, OperationResult } from '@mearie/core';
 import { AggregatedError } from '@mearie/core';
 import { pipe, take, collect } from '@mearie/core/stream';
@@ -48,46 +49,57 @@ type Outcome<T extends Artifact<'mutation'>> = Partial<Omit<State<T>, 'loading'>
 export const createMutation = <T extends Artifact<'mutation'>>(mutation: T): Mutation<T> => {
   const client = useClient();
 
-  let state: State<T> = { data: undefined, loading: false, error: undefined, metadata: undefined };
+  // Read with `latest`, as Solid keeps the previous value for a plain read while something that depends on it is loading.
+  const [data, setData] = createSignal<DataOf<T> | undefined>();
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal<AggregatedError | undefined>();
+  const [metadata, setMetadata] = createSignal<OperationResult['metadata']>();
 
-  // Within an action, Solid holds back a write to a signal until the action ends. An optimistic write shows at once, but
-  // is undone by then. So the state goes into both.
-  const [settled, setSettled] = createSignal(state);
-  const [visible, setVisible] = createOptimistic<State<T> | undefined>();
-  const current = () => visible() ?? settled();
-
-  // Whoever reads one of these runs again only if that one changes.
-  const data = createMemo(() => current().data);
-  const loading = createMemo(() => current().loading);
-  const error = createMemo(() => current().error);
-  const metadata = createMemo(() => current().metadata);
-
-  const show = (change: Partial<State<T>>): void => {
-    state = { ...state, ...change };
-    setSettled(state);
-    setVisible(state);
+  /**
+   * Writes to the state apart from everything else that is written in the same tick. Solid applies the writes of a tick
+   * together, and an action holds back all of them until it ends. That would tie the state to the action, and with it
+   * every other action that calls this mutation.
+   */
+  const writeApart = (write: () => void): void => {
+    flush();
+    write();
+    flush();
   };
 
   let pending = 0;
   let last: Promise<Outcome<T>> | undefined;
 
-  // On the server, `action` returns the function as it is, so calling this does nothing there.
-  const track = action(function* (call: Promise<Outcome<T>>): Generator<Promise<Outcome<T>>, void, Outcome<T>> {
+  const track = async (call: Promise<Outcome<T>>): Promise<void> => {
     last = call;
     pending += 1;
-    show({ loading: true, error: undefined, metadata: undefined });
+
+    // Solid refuses to flush while the body of an action runs, and to write while a component is created.
+    await Promise.resolve();
+    writeApart(() => {
+      setLoading(true);
+      setError(undefined);
+      setMetadata(undefined);
+    });
 
     let outcome: Outcome<T> = {};
     try {
-      outcome = yield call;
+      outcome = await call;
     } catch (err) {
       if (err instanceof AggregatedError) outcome = { error: err };
     }
 
     pending -= 1;
     // The result is the one of the call that was started last, whichever settles last.
-    show({ ...(last === call && outcome), loading: pending > 0 });
-  });
+    if (last === call) {
+      writeApart(() => {
+        setError(outcome.error);
+        setMetadata(outcome.metadata);
+        if ('data' in outcome) setData(() => outcome.data);
+      });
+    }
+    // Not together with the result, which Solid shows only once the queries that depend on it have loaded.
+    writeApart(() => setLoading(pending > 0));
+  };
 
   const send = async (variables?: VariablesOf<T>, options?: CreateMutationOptions<T>): Promise<Outcome<T>> => {
     const { data, errors, metadata } = await pipe(
@@ -102,10 +114,10 @@ export const createMutation = <T extends Artifact<'mutation'>>(mutation: T): Mut
       : { data: data as DataOf<T>, metadata };
   };
 
-  // Not an action itself, as it has to return a promise on the server, too.
   const execute = async (variables?: VariablesOf<T>, options?: CreateMutationOptions<T>): Promise<DataOf<T>> => {
     const call = send(variables, options);
-    void track(call);
+    // The server renders once, so it has no use for the state. Solid reports writes there.
+    if (!isServer) void track(call);
 
     const outcome = await call;
     if (outcome.error) throw outcome.error;
@@ -116,16 +128,16 @@ export const createMutation = <T extends Artifact<'mutation'>>(mutation: T): Mut
     execute,
     {
       get data() {
-        return data();
+        return latest(data);
       },
       get loading() {
-        return loading();
+        return latest(loading);
       },
       get error() {
-        return error();
+        return latest(error);
       },
       get metadata() {
-        return metadata();
+        return latest(metadata);
       },
     },
   ] as Mutation<T>;

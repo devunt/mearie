@@ -2,7 +2,7 @@ import type { CursorEntry, DependencyKey, FieldChange, Patch, Storage, Subscript
 import { isEntityLink, isEntityLinkArray, isEntityLinkArrayEqual } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
 import type { CursorRegistry } from './cursor.ts';
-import { replaceCursors, traceSelections } from './cursor.ts';
+import { isShown, replaceCursors, traceSelections } from './cursor.ts';
 import { denormalize } from './denormalize.ts';
 import { diffSnapshots, extractEntityKey, pathToKeyFn, type EntityArrayChange } from './diff.ts';
 
@@ -169,6 +169,7 @@ export const processStructuralChanges = (
 ): Map<number, Patch[]> => {
   const result = new Map<number, Patch[]>();
   const processedSubs = new Set<number>();
+  const changedDeps = new Set(changes.map((change) => change.depKey));
 
   for (const change of changes) {
     const entries = registry.get(change.depKey);
@@ -200,12 +201,20 @@ export const processStructuralChanges = (
         sub.id,
       );
 
+      // List patches start from the previous value of the field, so the subscription has to show that value. It does not
+      // if the list is that of another entity, or if the subscription missed changes while it was waiting.
+      const shownLists = stalled.has(subId)
+        ? []
+        : traceResult.cursors.filter(
+            ({ depKey, entry }) => changedDeps.has(depKey) && isShown(registry, sub, depKey, entry.path),
+          );
+
       replaceCursors(registry, sub, traceResult);
 
       if (traceResult.complete) {
         stalled.delete(subId);
 
-        const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
+        const entityArrayChanges = buildEntityArrayContext(changes, shownLists);
         const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
         sub.data = traceResult.data;
         if (patches.length > 0) {

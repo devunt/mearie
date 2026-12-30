@@ -27,7 +27,7 @@ import type {
   EntityKey,
 } from './types.ts';
 import { CursorRegistry, replaceCursors, traceSelections } from './cursor.ts';
-import { classifyChanges, processScalarChanges, processStructuralChanges, buildEntityArrayContext } from './change.ts';
+import { classifyChanges, processScalarChanges, processStructuralChanges } from './change.ts';
 import { diffSnapshots } from './diff.ts';
 import { OptimisticStack } from './optimistic.ts';
 import { applyPatchesImmutable } from './patch.ts';
@@ -629,8 +629,7 @@ export class Cache {
       if (traceResult.complete) {
         this.#stalled.delete(subId);
 
-        const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
-        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
+        const patches = diffSnapshots(sub.data, traceResult.data, undefined, sub.artifact.selections);
         if (patches.length > 0) {
           sub.data = traceResult.data;
           result.set(subId, patches);

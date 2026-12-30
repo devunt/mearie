@@ -237,21 +237,30 @@ export const traceSelections = (
 };
 
 /**
+ * Checks if a subscription shows the value of a field at a path of its data.
+ * @internal
+ */
+export const isShown = (
+  registry: CursorRegistry,
+  sub: Subscription,
+  depKey: DependencyKey,
+  path: PropertyPath,
+): boolean => {
+  for (const entry of registry.get(depKey) ?? []) {
+    if (entry.dependency === 'direct' && sub.cursors.has(entry) && isEqual(entry.path, path)) return true;
+  }
+  return false;
+};
+
+/**
  * Replaces the cursors of a subscription with those of a new trace.
  * If the trace is incomplete, the subscription keeps showing its previous data. A field that is not a part of that data
  * must not send patches, so its cursor is only used to find the subscription.
  * @internal
  */
 export const replaceCursors = (registry: CursorRegistry, sub: Subscription, trace: TraceResult): void => {
-  const isShown = (depKey: DependencyKey, path: PropertyPath): boolean => {
-    for (const entry of registry.get(depKey) ?? []) {
-      if (entry.dependency === 'direct' && sub.cursors.has(entry) && isEqual(entry.path, path)) return true;
-    }
-    return false;
-  };
-
   const cursors = trace.cursors.map(({ depKey, entry }) =>
-    trace.complete || entry.dependency === 'transitive' || isShown(depKey, entry.path)
+    trace.complete || entry.dependency === 'transitive' || isShown(registry, sub, depKey, entry.path)
       ? { depKey, entry }
       : { depKey, entry: { ...entry, dependency: 'transitive' as const } },
   );

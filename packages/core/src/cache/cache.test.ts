@@ -7144,6 +7144,94 @@ describe('Cache', () => {
     });
   });
 
+  describe('list patches', () => {
+    const field = (name: string, selections?: Selection[], type = 'String'): Selection => ({
+      kind: 'Field',
+      name,
+      type,
+      ...(selections && { selections }),
+    });
+    const entity = (name: string, type: string, ...selections: Selection[]) =>
+      field(name, [field('__typename'), field('id'), ...selections], type);
+    const post = (id: string, data?: object) => ({ __typename: 'Post', id, ...data });
+    const posts = createArtifact('query', 'GetPosts', [entity('posts', 'Post', field('title'))]);
+
+    const observe = (cache: Cache, artifact: Artifact<'query'>) => {
+      const patches: Patch[] = [];
+      const { data } = cache.subscribeQuery(artifact, {}, (notification) => {
+        if (notification.type !== 'patch') return;
+        patches.push(...notification.patches);
+        observed.data = applyPatchesImmutable(observed.data, notification.patches);
+      });
+      const observed: { data: unknown; patches: Patch[] } = { data, patches };
+      return observed;
+    };
+
+    it('replaces the list of another entity', () => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetViewer', [
+        entity('viewer', 'User', field('name'), entity('posts', 'Post', field('title'))),
+      ]);
+      const viewer = (id: string, ...ids: string[]) => ({
+        viewer: { __typename: 'User', id, name: id, posts: ids.map((postId) => post(postId, { title: postId })) },
+      });
+      cache.writeQuery(query, {}, viewer('1', '1', '2'));
+      const observed = observe(cache, query);
+
+      cache.writeQuery(query, {}, viewer('2', '3'));
+
+      expect(observed.data).toEqual(viewer('2', '3'));
+    });
+
+    it.each([
+      ['its refetch adds another item', posts, ['1', '2', '3']],
+      [
+        'the missing field arrives with another list',
+        createArtifact('query', 'GetTitles', posts.selections),
+        ['3', '2'],
+      ],
+    ])('replaces a list with an incomplete item when %s', (_, artifact, ids) => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, { posts: [post('1', { title: '1' })] });
+      const observed = observe(cache, posts);
+      cache.writeQuery(
+        createArtifact('mutation', 'AddPost', [entity('posts', 'Post')]),
+        {},
+        { posts: [post('1'), post('2')] },
+      );
+      expect(observed.patches).toEqual([]);
+
+      const data = { posts: ids.map((id) => post(id, { title: id })) };
+      cache.writeQuery(artifact, {}, data);
+
+      expect(observed.data).toEqual(data);
+    });
+
+    it('replaces a list that changes again while its query waits', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, { posts: [post('1', { title: '1' }), post('2', { title: '2' })] });
+      const observed = observe(cache, posts);
+      const setPosts = createArtifact('mutation', 'SetPosts', [entity('posts', 'Post')]);
+      cache.writeQuery(setPosts, {}, { posts: [post('9')] });
+
+      cache.writeQuery(setPosts, {}, { posts: [post('2')] });
+
+      expect(observed.data).toEqual({ posts: [post('2', { title: '2' })] });
+    });
+
+    it('sends only the new item of a list that the query shows', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, { posts: [post('1', { title: '1' })] });
+      const observed = observe(cache, posts);
+
+      cache.writeQuery(posts, {}, { posts: [post('1', { title: '1' }), post('2', { title: '2' })] });
+
+      expect(observed.patches).toEqual([
+        { type: 'splice', path: ['posts'], index: 1, deleteCount: 0, items: [post('2', { title: '2' })] },
+      ]);
+    });
+  });
+
   describe('several changes to an object without a key', () => {
     const field = (
       name: string,

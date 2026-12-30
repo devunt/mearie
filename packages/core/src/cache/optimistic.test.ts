@@ -204,4 +204,17 @@ describe('OptimisticStack', () => {
 
     expect(stack.has('empty-op')).toBe(false);
   });
+
+  it('forgets results that no layer is below', () => {
+    const stack = new OptimisticStack();
+    const name = dk('User:1', 'name');
+
+    stack.push('A', new Map([[name, { old: 'Alice', new: 'Bob' }]] satisfies ChangeEntry[]));
+    stack.pushResult(new Map([[name, { old: 'Bob', new: 'Carol' }]] satisfies ChangeEntry[]));
+    stack.push('B', new Map());
+    expect(stack.hasWritten(name)).toBe(true);
+
+    expect(stack.rollback('A')).toEqual([]);
+    expect(stack.hasWritten(name)).toBe(false);
+  });
 });

@@ -124,12 +124,18 @@ export type StalledInfo = {
 };
 
 /**
- * An entry in the optimistic stack tracking CoW field changes.
+ * The writes of an operation: the value of each field before the write, and the value that was merged into it.
+ * @internal
+ */
+export type FieldWrites = Map<DependencyKey, { old: FieldValue; new: FieldValue }>;
+
+/**
+ * An entry in the optimistic stack: an optimistic layer, or a result without a key.
  * @internal
  */
 export type OptimisticEntry = {
-  key: string;
-  changes: Map<DependencyKey, { old: FieldValue; new: FieldValue }>;
+  key: string | null;
+  writes: FieldWrites;
 };
 
 /**

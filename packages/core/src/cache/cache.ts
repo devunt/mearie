@@ -18,6 +18,7 @@ import type {
   FieldChange,
   FieldKey,
   FieldValue,
+  FieldWrites,
   InvalidateTarget,
   Patch,
   StalledInfo,
@@ -29,7 +30,7 @@ import type {
 import { CursorRegistry, traceSelections } from './cursor.ts';
 import { classifyChanges, processScalarChanges, processStructuralChanges, buildEntityArrayContext } from './change.ts';
 import { diffSnapshots } from './diff.ts';
-import { OptimisticStack } from './optimistic.ts';
+import { OptimisticStack, recordWrite } from './optimistic.ts';
 import { applyPatchesImmutable } from './patch.ts';
 
 /**
@@ -60,6 +61,7 @@ export class Cache {
     const changes: FieldChange[] = [];
     const staleClearedKeys = new Set<DependencyKey>();
     const entityStaleCleared = new Set<StorageKey>();
+    const writes: FieldWrites = new Map();
 
     normalize(
       this.#schemaMeta,
@@ -78,6 +80,10 @@ export class Cache {
           entityStaleCleared.add(storageKey);
         }
 
+        if (this.#optimistic.hasWritten(depKey)) {
+          recordWrite(writes, depKey, oldValue as FieldValue, newValue as FieldValue);
+        }
+
         if (!isEqual(oldValue, newValue)) {
           changes.push({
             depKey,
@@ -90,6 +96,7 @@ export class Cache {
       },
     );
 
+    this.#optimistic.pushResult(writes);
     this.#notifySubscribers(changes);
 
     this.#notifyStaleCleared(staleClearedKeys, entityStaleCleared, changes);
@@ -383,7 +390,7 @@ export class Cache {
    */
   writeOptimistic<T extends Artifact>(key: string, artifact: T, variables: VariablesOf<T>, data: DataOf<T>): void {
     const changes: FieldChange[] = [];
-    const optimisticChanges = new Map<DependencyKey, { old: FieldValue; new: FieldValue }>();
+    const writes: FieldWrites = new Map();
 
     normalize(
       this.#schemaMeta,
@@ -393,6 +400,8 @@ export class Cache {
       variables as Record<string, unknown>,
       (storageKey, fieldKey, oldValue, newValue) => {
         const depKey = makeDependencyKey(storageKey, fieldKey);
+        recordWrite(writes, depKey, oldValue as FieldValue, newValue as FieldValue);
+
         if (!isEqual(oldValue, newValue)) {
           changes.push({
             depKey,
@@ -401,12 +410,11 @@ export class Cache {
             oldValue: oldValue as FieldValue,
             newValue: newValue as FieldValue,
           });
-          optimisticChanges.set(depKey, { old: oldValue as FieldValue, new: newValue as FieldValue });
         }
       },
     );
 
-    this.#optimistic.push(key, optimisticChanges);
+    this.#optimistic.push(key, writes);
     this.#notifySubscribers(changes);
   }
 
@@ -547,6 +555,7 @@ export class Cache {
     this.#registry.clear();
     this.#subscriptions.clear();
     this.#stalled.clear();
+    this.#optimistic.clear();
     this.#stale.clear();
   }
 

@@ -261,21 +261,47 @@ export const isShown = (
 };
 
 /**
+ * Checks if the new entries of a subscription have all the selections that it shows for a field at a path. An object that
+ * the query selects twice, directly and in a fragment on a type, loses the selections of the fragment with the type.
+ */
+const keepsSelections = (
+  registry: CursorRegistry,
+  sub: Subscription,
+  depKey: DependencyKey,
+  { path }: CursorEntry,
+): boolean => {
+  const entries = [...(registry.get(depKey) ?? [])].filter(
+    (entry) => entry.subscriptionId === sub.id && entry.dependency === 'direct' && isEqual(entry.path, path),
+  );
+  const traced = entries.filter((entry) => !sub.cursors.has(entry));
+  return entries.every(
+    (entry) => !sub.cursors.has(entry) || traced.some(({ selections }) => selections === entry.selections),
+  );
+};
+
+/**
  * Replaces the cursors of a subscription with those of a new trace.
  * If the trace is incomplete, the subscription keeps showing its previous data. A field that is not a part of that data
  * must not send patches, so its cursor is only used to find the subscription.
  * @internal
  */
 export const replaceCursors = (registry: CursorRegistry, sub: Subscription, trace: TraceResult): void => {
-  const cursors = trace.cursors.map(({ depKey, entry }) =>
-    trace.complete || entry.dependency === 'transitive' || isShown(registry, sub, depKey, entry)
-      ? { depKey, entry }
-      : { depKey, entry: { ...entry, dependency: 'transitive' as const } },
-  );
-
-  registry.removeAll(sub.cursors);
-  sub.cursors = new Set(cursors.map((c) => c.entry));
-  for (const { depKey, entry } of cursors) {
+  // The previous entries are removed last, so that both can be found by their field while they are compared.
+  for (const { depKey, entry } of trace.cursors) {
     registry.add(depKey, entry);
   }
+
+  if (!trace.complete) {
+    const hidden = trace.cursors.filter(
+      ({ depKey, entry }) =>
+        entry.dependency === 'direct' &&
+        !(isShown(registry, sub, depKey, entry) && keepsSelections(registry, sub, depKey, entry)),
+    );
+    for (const { entry } of hidden) {
+      entry.dependency = 'transitive';
+    }
+  }
+
+  registry.removeAll(sub.cursors);
+  sub.cursors = new Set(trace.cursors.map(({ entry }) => entry));
 };

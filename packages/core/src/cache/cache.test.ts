@@ -7650,21 +7650,33 @@ describe('Cache', () => {
       expect(observed.copied).toEqual(cache.readQuery(query, {}).data);
     });
 
-    it('keeps the fields of an object whose type changes while the query waits', () => {
-      const cache = new Cache(schema);
-      const badge = (...selections: Selection[]) => user('owner', field('badge', selections));
-      const query = createArtifact('query', 'GetTheme', [
-        field('theme', [
-          field('__typename'),
+    const badge = (...selections: Selection[]) => user('owner', field('badge', selections));
+
+    it.each([
+      [
+        'each type selects',
+        [
           inline([badge(field('label'), field('level'))], 'Light'),
           inline([badge(field('label')), field('contrast')], 'Dark'),
-        ]),
-      ]);
+        ],
+      ],
+      [
+        'is selected directly and in the previous type',
+        [badge(field('label')), inline([badge(field('level'))], 'Light'), inline([field('contrast')], 'Dark')],
+      ],
+      [
+        'is selected in the previous type and directly',
+        [inline([badge(field('level'))], 'Light'), inline([field('contrast')], 'Dark'), badge(field('label'))],
+      ],
+    ])('keeps the fields of an object that %s while the type changes and the query waits', (_, selections) => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetTheme', [field('theme', [field('__typename'), ...selections])]);
       const light = {
         theme: { __typename: 'Light', owner: userData('8', { badge: { label: 'Old', level: 1 } }) },
       };
       cache.writeQuery(query, {}, light);
-      const observed = observe(cache, query);
+      // Two components with the same query, which share its selections.
+      const observers = [observe(cache, query), observe(cache, query)];
       cache.writeQuery(
         createArtifact('mutation', 'SetTheme', [field('theme', [field('__typename')])]),
         {},
@@ -7678,8 +7690,10 @@ describe('Cache', () => {
       );
 
       expect(cache.readQuery(query, {}).data).toBeNull();
-      expect(observed.copied).toEqual(light);
-      expect(observed.changed).toEqual(light);
+      for (const observed of observers) {
+        expect(observed.copied).toEqual(light);
+        expect(observed.changed).toEqual(light);
+      }
     });
 
     it('tracks an entity that came into a list of lists', () => {

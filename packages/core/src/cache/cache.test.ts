@@ -4791,6 +4791,50 @@ describe('Cache', () => {
   });
 
   describe('entity pointer swap', () => {
+    it.each([
+      [
+        'an entity with a fragment',
+        [
+          { kind: 'Field', name: '__typename', type: 'String' },
+          { kind: 'Field', name: 'id', type: 'ID' },
+          { kind: 'FragmentSpread', name: 'UserName', selections: [{ kind: 'Field', name: 'name', type: 'String' }] },
+        ],
+        { __typename: 'User', id: '1', name: 'Alice' },
+        { __typename: 'User', id: '2', name: 'Bob' },
+        { __typename: 'User', id: '2', [FragmentRefKey]: 'User:2', [FragmentVarsKey]: { UserName: {} } },
+      ],
+      [
+        'an entity of another type',
+        [
+          { kind: 'Field', name: '__typename', type: 'String' },
+          { kind: 'Field', name: 'id', type: 'ID' },
+          { kind: 'InlineFragment', on: 'User', selections: [{ kind: 'Field', name: 'name', type: 'String' }] },
+          { kind: 'InlineFragment', on: 'Post', selections: [{ kind: 'Field', name: 'title', type: 'String' }] },
+        ],
+        { __typename: 'User', id: '1', name: 'Alice' },
+        { __typename: 'Post', id: '1', title: 'Hello' },
+        { __typename: 'Post', id: '1', title: 'Hello' },
+      ],
+    ] satisfies [string, Selection[], object, object, object][])(
+      'should replace the data of %s',
+      (_, selections, before, after, expected) => {
+        const cache = new Cache(schema);
+        const artifact = createArtifact('query', 'GetNode', [
+          { kind: 'Field', name: 'node', type: 'Node', selections },
+        ]);
+        cache.writeQuery(artifact, {}, { node: before });
+
+        let data: unknown;
+        data = cache.subscribeQuery(artifact, {}, (notification) => {
+          if (notification.type === 'patch') data = applyPatchesImmutable(data, notification.patches);
+        }).data;
+        cache.writeQuery(artifact, {}, { node: after });
+
+        expect(data).toEqual({ node: expected });
+        expect(data).toEqual(cache.readQuery(artifact, {}).data);
+      },
+    );
+
     it('should update storage when entity link pointer changes to different entity', () => {
       const cache = new Cache(schema);
       const artifact = createArtifact('query', 'GetUser', [

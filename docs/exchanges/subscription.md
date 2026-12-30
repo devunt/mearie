@@ -127,9 +127,14 @@ export const client = createClient({
 
 ## Reconnection
 
-When the subscription client reports an error, the error is passed on to `onError` and the operation is subscribed again after a delay. The delay starts at 1 second, doubles with each error in a row, and stops growing at 30 seconds. The next event from the server resets it. There is no limit on the number of attempts: they continue until the subscription is closed, for example when its component unmounts.
+When the subscription client reports an error, the error is passed on to `onError` and the operation is subscribed again after a delay. The delay is 1 second at first and doubles with each further error in a row, up to 30 seconds. After a longer outage, it can therefore take up to 30 seconds to recover once the server is back. The next event from the server resets the delay. The number of attempts is not limited. Closing the subscription, for example by unmounting its component, stops them.
 
-`graphql-sse` and `graphql-ws` first retry a lost connection on their own, 5 times by default, and only report an error when that fails. Set their `retryAttempts` to change this. Other errors, such as a rejected subscription, are reported at once.
+The clients can also retry on their own before they report an error:
+
+- `graphql-sse` retries a failed request 5 times by default, even if the server answered with a status like 401.
+- `graphql-ws` retries 5 times by default when an open connection is closed. It reports a connection that can't be opened and a subscription that the server rejects at once. With `shouldRetry: () => true`, as above, it also retries connections that can't be opened, with delays of its own that can grow far beyond 30 seconds in a long outage.
+
+With `retryAttempts: 0`, both report every error at once.
 
 ## Exchange Chain Placement
 

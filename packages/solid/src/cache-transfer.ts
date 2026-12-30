@@ -180,6 +180,36 @@ export const drainTransfer = (client: Client): void => {
  */
 export const getReplica = (client: Client): Client | undefined => inboxes.get(client)?.replica;
 
+// FNV-1a. The key itself grows with the list, and for a ref without identity it consists of parsed data.
+const digest = (key: string | null): number => {
+  let hash = 0x81_1c_9d_c5;
+  for (const char of key ?? '') hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01_00_01_93);
+  return hash >>> 0;
+};
+
+/**
+ * Tells the browser which fragment the server renders. Must be called under the owner of the fragment.
+ * @internal
+ * @param id - The hydration id of the fragment.
+ * @param key - The key of the fragment, or `null` if there is no ref.
+ */
+export const sendRendered = (id: string, key: string | null): void => {
+  if (isHydratable()) getHydrationWriter()?.write(`mearie:${id}`, digest(key));
+};
+
+/**
+ * Tells whether the server rendered this fragment with the same key. Only the first call can tell, as what the browser
+ * renders after that is not hydrated.
+ * @internal
+ * @param id - The hydration id of the fragment.
+ * @param key - The key of the fragment, or `null` if there is no ref.
+ * @returns Whether the key is the same, or `undefined` if there is nothing to hydrate.
+ */
+export const matchRendered = (id: string, key: string | null): boolean | undefined => {
+  const rendered = takeHydrationValue<number>(`mearie:${id}`);
+  return rendered?.status === 'resolved' ? rendered.value === digest(key) : undefined;
+};
+
 /**
  * Reads what the server rendered for a query, which is what the browser has to hydrate it with. Unlike a request to the
  * client, this always answers at once, even if an exchange in front of the cache, such as `dedupExchange`, does not.

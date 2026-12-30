@@ -12,7 +12,7 @@ import {
   isPending,
   type Accessor,
 } from 'solid-js';
-import { render, type JSX } from '@solidjs/web';
+import { isSafeError, render, type JSX } from '@solidjs/web';
 import { fromValue, makeSubject, pipe, tap, type Sink, type Subscription } from '@mearie/core/stream';
 import type { Artifact, Client, DataOf, Exchange, FragmentRefs, OperationResult, VariablesOf } from '@mearie/core';
 import { cacheExchange } from '@mearie/core';
@@ -812,6 +812,8 @@ describe('createFragment with a real cache', () => {
     const page = openPage(client, () => <Card user={ref()} />);
     expect(page.root.textContent).toBe('failed');
     expect(page.error).toMatchObject({ message: 'Fragment data not found' });
+    // Otherwise, Solid would replace it with a generic one on the server in production.
+    expect(isSafeError(page.error)).toBe(true);
     expect(page.fallbacks).toBe(0);
 
     setRef(createCardRef('1'));

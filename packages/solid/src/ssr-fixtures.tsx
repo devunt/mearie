@@ -1,4 +1,4 @@
-import { Errored, Loading, createSignal } from 'solid-js';
+import { Errored, Loading, NoHydration, createSignal } from 'solid-js';
 import { generateHydrationScript, renderToStream, renderToString, type JSX } from '@solidjs/web';
 import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
@@ -13,7 +13,7 @@ import { pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createFragment } from './create-fragment.ts';
 import { createQuery } from './create-query.ts';
-import { GetUser, GetUserCard, GetUserLikes, Money, UserCard } from './test-schema.ts';
+import { GetUser, GetUserCard, GetUserCards, GetUserLikes, Money, UserCard } from './test-schema.ts';
 import { createTestClient } from './test-utils.tsx';
 
 type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
@@ -37,9 +37,15 @@ export const caught: { error: unknown } = { error: undefined };
 export const balances: unknown[] = [];
 
 /** What the component of the page that was created last can do. */
-export const controls: { refetch: () => Promise<void>; reset: () => void; setSkip: (skip: boolean) => void } = {
+export const controls: {
+  refetch: () => Promise<void>;
+  reset: () => void;
+  setId: (id: string) => void;
+  setSkip: (skip: boolean) => void;
+} = {
   refetch: () => Promise.reject(new Error('No component was created')),
   reset: () => {},
+  setId: () => {},
   setSkip: () => {},
 };
 
@@ -146,6 +152,63 @@ const CardOwner = (props: { id: string }) => {
   return <Card user={query.data.user} />;
 };
 
+const Cards = (props: { users: FragmentRefs<'UserCard'>[] }) => {
+  const cards = createFragment(UserCard, () => props.users);
+
+  return <p>{cards.data.map((card) => `${card.name} likes: ${card.likes}`).join(', ')}</p>;
+};
+
+const GroupOwner = (props: { id: string }) => {
+  const query = createQuery(GetUserCards, () => ({ id: props.id }));
+
+  return <Cards users={query.data.users} />;
+};
+
+/** Shows a card once another query of the same boundary has its data, and the id of its user before that. */
+const LateCard = () => {
+  const [id, setId] = createSignal('x');
+  controls.setId = setId;
+  const query = createQuery(GetUserCard, () => ({ id: id() }));
+
+  return (
+    <>
+      <h2>{query.data.user?.id}</h2>
+      <Boundary name="b">
+        <Card user={query.data.user} />
+        <Likes id="slow" />
+      </Boundary>
+    </>
+  );
+};
+
+const LateCards = () => {
+  const [id, setId] = createSignal('x');
+  controls.setId = setId;
+  const query = createQuery(GetUserCards, () => ({ id: id() }));
+
+  return (
+    <>
+      <h2>{query.data.users[0]?.id}</h2>
+      <Boundary name="b">
+        <Cards users={query.data.users} />
+        <Likes id="slow" />
+      </Boundary>
+    </>
+  );
+};
+
+/** Creates the fragment before the server has its data, outside of the boundary that shows it. */
+const OuterCard = (props: { id: string }) => {
+  const query = createQuery(GetUserCard, () => ({ id: props.id }));
+  const card = createFragment(UserCard, () => query.data.user);
+
+  return (
+    <Boundary name="a">
+      <p>{`${card.data?.name} likes: ${card.data?.likes}`}</p>
+    </Boundary>
+  );
+};
+
 const Boundary = (props: { name: string; children: JSX.Element }) => (
   <Loading fallback={<i>{`[${props.name}]`}</i>}>{props.children}</Loading>
 );
@@ -170,12 +233,24 @@ const Failing = (props: { client: Client } & Policy) => (
   </ClientProvider>
 );
 
-/** Answers with the user that has the requested id. */
+/** Answers with the user that has the requested id. A group consists of the user with its id and another one. */
 export const answerUser = (
   operation: RequestOperation,
   user: { name?: string; likes?: number } = {},
 ): OperationResult => {
   const { id } = operation.variables as { id: string };
+  if (operation.artifact.name === 'GetUserCards') {
+    const users = [id, `${id}-next`].map((member) => ({
+      __typename: 'User',
+      id: member,
+      name: `Name of ${member}`,
+      likes: 7,
+      balance: 100,
+      ...user,
+    }));
+    return { operation, data: { users } };
+  }
+
   const { name = `Name of ${id}`, likes = 7 } = user;
   const field = operation.artifact.name === 'LikeUser' ? 'likeUser' : 'user';
 
@@ -314,6 +389,54 @@ export const fixtures = {
     ),
     steps: [['GetUser:x']],
   },
+  // The card is hydrated with the last chunk. The user y is on the page as well, so that the server sends it.
+  'late card': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LateCard />
+        </Boundary>
+        <Boundary name="c">
+          <CardOwner id="y" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x'], ['GetUserCard:y'], ['GetUserLikes:slow']],
+  },
+  'late cards': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LateCards />
+        </Boundary>
+        <Boundary name="c">
+          <GroupOwner id="y" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCards:x'], ['GetUserCards:y'], ['GetUserLikes:slow']],
+  },
+  // There is no user x.
+  'late empty card': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LateCard />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x'], ['GetUserLikes:slow']],
+    answer: (operation) =>
+      operation.artifact.name === 'GetUserCard' ? { operation, data: { user: null } } : answerUser(operation),
+  },
+  'outer fragment': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <OuterCard id="x" />
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x']],
+  },
   // As in `late`, with a fragment in the second piece. The stream goes on after it.
   'late fragment': {
     App: (props) => (
@@ -448,6 +571,34 @@ export const fixtures = {
       </ClientProvider>
     ),
     steps: [['GetUserLikes:x']],
+    exchanges: withoutCache,
+  },
+  'static fragment': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <NoHydration>
+          <Boundary name="a">
+            <CardOwner id="x" />
+          </Boundary>
+        </NoHydration>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x']],
+  },
+  // The ref holds the data itself.
+  'fragment without cache': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <CardOwner id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x']],
+    answer: (operation) => ({
+      operation,
+      data: { user: { __typename: 'User', id: 'x', name: 'Name of x', likes: 7, balance: null } },
+    }),
     exchanges: withoutCache,
   },
   'two clients': {

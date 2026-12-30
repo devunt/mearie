@@ -1,5 +1,5 @@
-import { createMemo, createProjection, from, isHydrating, untrack, type Accessor } from 'solid-js';
-import { isServer } from '@solidjs/web';
+import { createMemo, createProjection, createUniqueId, from, untrack, type Accessor } from 'solid-js';
+import { isServer, markSafeError } from '@solidjs/web';
 import type { Artifact, Client, DataOf, FragmentOptions, FragmentRefs, OperationResult } from '@mearie/core';
 import {
   acceptResult,
@@ -10,7 +10,7 @@ import {
   reduceFragmentResult,
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
-import { getReplica } from './cache-transfer.ts';
+import { getReplica, matchRendered, sendRendered } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
 import { itemKey, keepScalars, type Emission } from './emission.ts';
 
@@ -55,6 +55,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   options?: Accessor<CreateFragmentOptions>,
 ) => {
   const client = useClient();
+  const id = createUniqueId();
 
   // Identity, not content: the parent may hand down a new ref object on every change, but only the storage key and the
   // fragment's own arguments select which fragment this is. Refs without a storage key (keyless or non-normalized) have
@@ -68,9 +69,8 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     return ref == null ? null : computeObserverKey(fragment, readRefIdentity(ref, fragment.name) ?? ref);
   });
 
-  const result = createMemo<Pick<Emission<unknown>, 'data' | 'metadata'>>(() => {
+  const result = createMemo<Emission<unknown>>(() => {
     const key = currentKey();
-    if (key === null) return { data: null, metadata: undefined };
 
     // Nothing else that the ref or the options read may run this again, as that would replace a subscription that is
     // still right. The client reads the ref itself, too.
@@ -89,34 +89,53 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
       });
 
     // The cache does not answer at all for a single ref whose data is missing, and waiting for it would never end. The
-    // error of this memo reaches every reader, and resetting the error boundary runs it again.
+    // error of this memo reaches every reader, and resetting the error boundary runs it again. Solid would replace the
+    // message in production.
     const read = (source: Client): Emission<unknown> => {
+      if (key === null) return { key: '', data: null, error: undefined, metadata: undefined };
+
       let answer: Partial<OperationResult> = {};
       execute(source, (value) => {
         answer = value;
       })();
-      if (answer.data === undefined) throw new Error('Fragment data not found');
+      if (answer.data === undefined) throw markSafeError(new Error('Fragment data not found'));
       return { key, data: answer.data, error: undefined, metadata: answer.metadata };
     };
 
-    // Solid serializes what comes from a source, but not a plain value.
-    if (isServer) return read(client);
+    if (isServer) {
+      sendRendered(id, key);
+      // Solid serializes what comes from a source, but not a plain value.
+      return read(client);
+    }
 
-    // As with a query, this has to hydrate with what the server rendered, and see what the browser holds as a change.
-    const replica = isHydrating() ? getReplica(client) : undefined;
+    // Solid does not compare the markup with the data, so only a change after hydration updates it. Thus what the server
+    // rendered hydrates with what the server sent, and anything else arrives after that: what the browser holds by
+    // now, and all of it if the ref has changed.
+    const isSame = matchRendered(id, key);
+    const replica = isSame ? getReplica(client) : undefined;
     const first = read(replica ?? client);
 
     return from<Emission<unknown>>((next) => {
-      next(first);
       let state = acceptResult(initObserverState<unknown>(), first);
+      let isHeld = isSame === false;
+      const pass = () => {
+        if (!isHeld) next(state.emission!);
+      };
+
+      pass();
+      if (isSame !== undefined) {
+        isHeld = true;
+        queueMicrotask(() => {
+          isHeld = false;
+          pass();
+        });
+      }
+
+      if (key === null) return () => {};
 
       return execute(client, (operationResult) => {
         state = reduceFragmentResult(state, key, operationResult, { applyPatches: applyPatchesImmutable });
-        const emission = state.emission!;
-
-        // The cache answers at once, which would replace the first value before it is read.
-        if (replica) queueMicrotask(() => next(emission));
-        else next(emission);
+        pass();
       });
     });
   });

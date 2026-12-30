@@ -380,6 +380,122 @@ describe('after hydration', () => {
     expect(requests).toEqual(['LikeUser:{"id":"1"}', 'LikeUser:{"id":"1"}']);
   });
 
+  it.each([
+    ['a user that the server sent as well', 'late card', 'y'],
+    ['a user that only the browser has', 'late card', 'z'],
+    ['a list that the server sent as well', 'late cards', 'y'],
+    ['a list that only the browser has', 'late cards', 'z'],
+  ] as const)('follows a ref that changed before the fragment was hydrated: %s', async (_name, fixture, id) => {
+    const page = await open(fixture);
+    const { client } = createBrowserClient({
+      resolve: (operation) => answerUser(operation, operation.artifact.name === 'LikeUser' ? { likes: 8 } : {}),
+    });
+    const root = page.hydrate(client);
+    while (root.textContent.includes('[c]') && (await page.feedNext()));
+    expect(root.querySelector('h2')!.textContent).toBe('x');
+    expect(root.textContent).toContain('[b]');
+
+    controls.setId(id);
+    await tick();
+    await tick();
+    expect(root.querySelector('h2')!.textContent).toBe(id);
+    expect(root.textContent).toContain('[b]');
+
+    // Solid renders the card anew, as its markup is of no use.
+    await expectReports([/^Hydration key miss/], async () => {
+      await page.feedAll();
+      await tick();
+    });
+    const card = () => root.querySelector('h2 ~ p')!.textContent;
+    const next = fixture === 'late cards' ? `, Name of ${id}-next likes: 7` : ' balance: 100';
+    expect(card()).toBe(`Name of ${id} likes: 7${next}`);
+    expect(root.textContent).toContain('slow likes: 7');
+
+    await client.mutation(LikeUser, { id });
+    await tick();
+    expect(card()).toBe(`Name of ${id} likes: 8${next}`);
+  });
+
+  it.each([
+    ['from none to a user', 'late empty card', 'y', 'Name of y likes: 7 balance: 100'],
+    ['from a user to none', 'late card', 'none', 'undefined likes: undefined balance: undefined'],
+  ] as const)('follows a ref that changed %s before the fragment was hydrated', async (_name, fixture, id, text) => {
+    const page = await open(fixture);
+    const { client } = createBrowserClient({
+      resolve: (operation) => (id === 'none' ? { operation, data: { user: null } } : answerUser(operation)),
+    });
+    const root = page.hydrate(client);
+    while (!root.querySelector('h2') && (await page.feedNext()));
+
+    controls.setId(id);
+    await tick();
+    await tick();
+    expect(root.querySelector('h2')!.textContent).toBe(id === 'none' ? '' : id);
+    expect(root.textContent).toContain('[b]');
+
+    await expectReports([/^Hydration key miss/], async () => {
+      await page.feedAll();
+      await tick();
+    });
+    expect(root.querySelector('h2 ~ p')!.textContent).toBe(text);
+  });
+
+  it('shows what the browser holds in a fragment that was created before its data arrived', async () => {
+    const page = await open('outer fragment');
+    const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes: 8 }) });
+    await client.query(GetUserCard, { id: 'x' });
+    const root = page.hydrate(client);
+    await tick();
+    expect(root.textContent).toBe('[a]');
+
+    await page.feedAll();
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 8');
+    expect(requests).toEqual(['GetUserCard:{"id":"x"}']);
+  });
+
+  it('sends nothing for a fragment that is not hydrated', async () => {
+    const { chunks, errors } = await renderOnServer('static fragment');
+
+    expect(chunks.join('')).toContain('Name of x likes: 7 balance: 100');
+    expect(chunks.join('')).not.toContain('mearie:');
+    expect(errors).toEqual([]);
+  });
+
+  it('hydrates a fragment without cacheExchange in place, and sends its data only with the query', async () => {
+    const page = await open('fragment without cache');
+    await page.feedAll();
+    const serverNode = document.querySelector('p');
+    const { client } = createBrowserClient({ exchanges: withoutCache, resolve: () => new Promise(() => {}) });
+    const root = page.hydrate(client);
+    await tick();
+    await tick();
+
+    expect(root.textContent).toBe('Name of x likes: 7 balance: undefined');
+    expect(root.querySelector('p')).toBe(serverNode);
+    expect(page.render.chunks.join('').match(/Name of x/g)).toHaveLength(2);
+  });
+
+  it.each(['late card', 'late cards'] as const)('hydrates a late fragment in place: %s', async (fixture) => {
+    const page = await open(fixture);
+    await page.feedAll();
+    const serverNodes = [...document.querySelectorAll('p')];
+    const serverText = document.body.textContent;
+    const { client, requests } = createBrowserClient();
+    const root = page.hydrate(client);
+    await tick();
+    await tick();
+
+    expect(root.textContent).toBe(serverText);
+    expect([...root.querySelectorAll('p')]).toEqual(serverNodes);
+    expect(requests).toEqual([]);
+
+    // What a fragment sends does not grow with the list.
+    const sent = [...page.render.chunks.join('').matchAll(/"(mearie:\w+)":(\w+)|\["(mearie:\w+)"\]=(\w+)/g)];
+    expect(sent.length).toBe(2);
+    for (const [entry] of sent) expect(entry.length).toBeLessThan(40);
+  });
+
   it('shows what the browser held before hydration in place of what a fragment was rendered with', async () => {
     const page = await open('fragment');
     await page.feedAll();

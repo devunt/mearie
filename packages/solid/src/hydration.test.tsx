@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flush } from 'solid-js';
 import type { Exchange } from '@mearie/core';
 import {
   AggregatedError,
@@ -737,6 +738,31 @@ describe('refetch after a server error', () => {
       await refetched;
       expect(root.textContent).toBe('Name of x');
     }
+  });
+});
+
+describe('mutations', () => {
+  it('hydrates the queries created after a mutation, and lets it be called on both sides', async () => {
+    const { render, serverText, root, requests } = await openFinished('mutation', {
+      resolve: (operation) => Promise.resolve(answerUser(operation, { likes: 8 })),
+    });
+    expect(render.requests.toSorted()).toEqual([GET_X, 'LikeUser:{"id":"x"}']);
+    expect(render.errors).toEqual([]);
+    expect(render.activeOperations).toBe(0);
+    expect(render.chunks.join('')).not.toContain('liking');
+
+    expect(root.textContent).toBe(serverText);
+    expect(root.textContent).toBe('Name of x likes: 7');
+    expect(requests).toEqual([]);
+
+    const promise = controls.like();
+    flush();
+    expect(root.textContent).toBe('Name of x likes: 7 liking');
+
+    await promise;
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 8');
+    expect(requests).toEqual(['LikeUser:{"id":"x"}']);
   });
 });
 

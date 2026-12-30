@@ -1,5 +1,5 @@
 import { Errored, Loading, NoHydration, createSignal } from 'solid-js';
-import { generateHydrationScript, renderToStream, renderToString, type JSX } from '@solidjs/web';
+import { generateHydrationScript, isServer, renderToStream, renderToString, type JSX } from '@solidjs/web';
 import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
@@ -12,8 +12,18 @@ import {
 import { pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createFragment } from './create-fragment.ts';
+import { createMutation } from './create-mutation.ts';
 import { createQuery } from './create-query.ts';
-import { GetUser, GetUserCard, GetUserCards, GetUserLikes, Money, RequiredCard, UserCard } from './test-schema.ts';
+import {
+  GetUser,
+  GetUserCard,
+  GetUserCards,
+  GetUserLikes,
+  LikeUser,
+  Money,
+  RequiredCard,
+  UserCard,
+} from './test-schema.ts';
 import { createTestClient } from './test-utils.tsx';
 
 type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
@@ -38,12 +48,14 @@ export const balances: unknown[] = [];
 
 /** What the component of the page that was created last can do. */
 export const controls: {
+  like: () => Promise<unknown>;
   refetch: () => Promise<void>;
   reset: () => void;
   setFetchPolicy: (fetchPolicy: FetchPolicy) => void;
   setId: (id: string) => void;
   setSkip: (skip: boolean) => void;
 } = {
+  like: () => Promise.reject(new Error('No component was created')),
   refetch: () => Promise.reject(new Error('No component was created')),
   reset: () => {},
   setFetchPolicy: () => {},
@@ -120,6 +132,16 @@ const NextUser = (props: { id: string }) => {
   const next = createQuery(GetUserLikes, () => ({ id: `${query.data.user?.id}-next` }));
 
   return <p>{`${query.data.user?.name}, ${next.data.user?.id} likes: ${next.data.user?.likes}`}</p>;
+};
+
+/** Creates a mutation before its query, and calls it while the server renders. */
+const LikedUser = (props: { id: string }) => {
+  const [likeUser, state] = createMutation(LikeUser);
+  const query = createQuery(GetUser, () => ({ id: props.id }));
+  controls.like = () => likeUser({ id: props.id });
+  if (isServer) void controls.like().then(() => {});
+
+  return <p>{`${query.data.user?.name} likes: ${query.data.user?.likes}${state.loading ? ' liking' : ''}`}</p>;
 };
 
 const CachedLikes = (props: { id: string }) => {
@@ -504,6 +526,16 @@ export const fixtures = {
       </ClientProvider>
     ),
     steps: [['GetUser:x'], ['GetUserLikes:x-next']],
+  },
+  mutation: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LikedUser id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x', 'LikeUser:x']],
   },
   // The shell waits for a query that is not inside <Loading>.
   blocking: {

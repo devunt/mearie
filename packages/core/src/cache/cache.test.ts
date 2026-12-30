@@ -1320,7 +1320,7 @@ describe('Cache', () => {
       expect(listener).not.toHaveBeenCalled();
     });
 
-    it('should not emit patches when fragment data is partial', () => {
+    it('should emit all data once the missing fields of a partial fragment are written', () => {
       const cache = new Cache(schema);
 
       const basicQueryArtifact = createArtifact('query', 'GetUser', [
@@ -1372,8 +1372,8 @@ describe('Cache', () => {
         },
       );
 
-      const patchCalls = listener.mock.calls.filter((call) => (call[0] as CacheNotification).type === 'patch');
-      expect(patchCalls).toHaveLength(0);
+      const value = { __typename: 'User', id: '1', name: 'Alice', email: 'alice@example.com' };
+      expect(listener.mock.calls).toEqual([[{ type: 'patch', patches: [{ type: 'set', path: [], value }] }]]);
 
       unsubscribe();
     });
@@ -5224,8 +5224,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('subscribeFragment incomplete trace not stalled', () => {
-    it('should not be called when missing fields are filled because fragment does not use stalled tracking', () => {
+  describe('subscribeFragment incomplete trace', () => {
+    it('should be called once when the missing fields are filled', () => {
       const cache = new Cache(schema);
       const basicQueryArtifact = createArtifact('query', 'GetUser', [
         {
@@ -5274,7 +5274,7 @@ describe('Cache', () => {
         { user: { __typename: 'User', id: '1', name: 'Alice', email: 'alice@example.com' } },
       );
 
-      expect(listener).not.toHaveBeenCalled();
+      expect(listener).toHaveBeenCalledTimes(1);
 
       const readResult = cache.readFragment(fragmentArtifact, fragmentRef);
       expect(readResult.data).toEqual({
@@ -7736,6 +7736,486 @@ describe('Cache', () => {
       setUser('8', 'Bob')(cache);
 
       expect(observed.copied).toEqual({ grid: [[], [userData('8', { name: 'Bob' })]] });
+    });
+  });
+
+  describe('changes made by a listener', () => {
+    const user = (...names: string[]): Selection => ({
+      kind: 'Field',
+      name: 'user',
+      type: 'User',
+      selections: ['__typename', 'id', ...names].map((name) => ({ kind: 'Field', name, type: 'String' })),
+    });
+    const unread = createArtifact('query', 'GetUnread', [user('unread')]);
+    const userData = (data: Record<string, unknown>) => ({ user: { __typename: 'User', id: '1', ...data } });
+    const setUnread = (cache: Cache, count: number) => cache.writeQuery(unread, {}, userData({ unread: count }));
+
+    const posts = createArtifact('query', 'GetPosts', [
+      {
+        kind: 'Field',
+        name: 'posts',
+        type: 'Post',
+        selections: ['__typename', 'id'].map((name) => ({ kind: 'Field', name, type: 'String' })),
+      },
+    ]);
+    const list = (...ids: string[]) => ({ posts: ids.map((id) => ({ __typename: 'Post', id })) });
+
+    /** Keeps the data of a query as a client does: patches change it, and a stale notification reads it again. */
+    const observe = (cache: Cache, artifact: Artifact<'query'>, onChange?: (data: unknown) => void) => {
+      const { data, unsubscribe } = cache.subscribeQuery(artifact, {}, (notification) => {
+        observed.data =
+          notification.type === 'patch'
+            ? applyPatchesImmutable(observed.data, notification.patches)
+            : cache.readQuery(artifact, {}).data;
+        observed.seen.push(observed.data);
+        onChange?.(observed.data);
+      });
+      const observed: { data: unknown; seen: unknown[]; unsubscribe: () => void } = { data, seen: [], unsubscribe };
+      return observed;
+    };
+
+    /** Calls `change` the first time that a query changes. */
+    const onFirstChange = (cache: Cache, artifact: Artifact<'query'>, change: () => void) => {
+      let changed = false;
+      return observe(cache, artifact, () => {
+        if (changed) return;
+        changed = true;
+        change();
+      });
+    };
+
+    it('reach another query after the change that caused them', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      let duringWrite: unknown;
+      const first = onFirstChange(cache, unread, () => {
+        setUnread(cache, 0);
+        duringWrite = second.data;
+      });
+      const second = observe(cache, unread);
+
+      setUnread(cache, 5);
+
+      expect(first.data).toEqual(userData({ unread: 0 }));
+      expect(second.seen).toEqual([userData({ unread: 5 }), userData({ unread: 0 })]);
+      expect(duringWrite).toEqual(userData({ unread: 0 }));
+    });
+
+    it('reach another query in order if they are optimistic, and when they are rolled back', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => cache.writeOptimistic('read', unread, {}, userData({ unread: 0 })));
+      const second = observe(cache, unread);
+
+      setUnread(cache, 5);
+      expect(second.seen).toEqual([userData({ unread: 5 }), userData({ unread: 0 })]);
+
+      onFirstChange(cache, unread, () => setUnread(cache, 7));
+      const last = observe(cache, unread);
+      cache.removeOptimistic('read');
+      expect(last.seen).toEqual([userData({ unread: 5 }), userData({ unread: 7 })]);
+    });
+
+    it('reach a query once each if it makes one while it waits for others', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      onFirstChange(cache, posts, () => cache.writeQuery(posts, {}, list('1', '2', '3')));
+      const second = onFirstChange(cache, posts, () => cache.writeQuery(posts, {}, list('1', '2', '3', '4')));
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3'), list('1', '2', '3', '4')]);
+    });
+
+    it('do not apply a change twice to a query that they mark as stale', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      onFirstChange(cache, posts, () => cache.invalidate({ __typename: 'Query' }));
+      const second = observe(cache, posts);
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.data).toEqual(list('1', '2'));
+    });
+
+    it('do not apply a change twice to a query whose stale data they refresh', () => {
+      const cache = new Cache(schema);
+      const both = createArtifact('query', 'GetBoth', [...posts.selections, ...unread.selections]);
+      cache.writeQuery(both, {}, { ...list('1'), ...userData({ unread: 0 }) });
+      onFirstChange(cache, posts, () => setUnread(cache, 0));
+      const second = observe(cache, both);
+      cache.invalidate({ __typename: 'User', id: '1' });
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.data).toEqual({ ...list('1', '2'), ...userData({ unread: 0 }) });
+    });
+
+    it('notify a query once when they mark it as stale or fresh before its turn', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => setUnread(cache, 0));
+      const second = observe(cache, unread);
+
+      cache.invalidate({ __typename: 'User', id: '1' });
+
+      expect(second.seen).toHaveLength(1);
+      expect(cache.readQuery(unread, {}).stale).toBe(false);
+    });
+
+    it('do not notify a query that they unsubscribe', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => second.unsubscribe());
+      const second = observe(cache, unread);
+
+      setUnread(cache, 5);
+      setUnread(cache, 6);
+
+      expect(second.seen).toEqual([]);
+    });
+
+    it('do not notify a query again after it unsubscribed itself', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => setUnread(cache, 6));
+      const second = observe(cache, unread, () => second.unsubscribe());
+
+      setUnread(cache, 5);
+
+      expect(second.seen).toEqual([userData({ unread: 5 })]);
+    });
+
+    it('do not send the change that caused them to a query that they subscribe', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      let added: ReturnType<typeof observe> | undefined;
+      onFirstChange(cache, posts, () => {
+        added = observe(cache, posts);
+      });
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+      expect(added).toMatchObject({ data: list('1', '2'), seen: [] });
+
+      cache.writeQuery(posts, {}, list('1', '2', '3'));
+      expect(added?.data).toEqual(list('1', '2', '3'));
+    });
+
+    it('reach a query in order after a listener threw before its turn', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      onFirstChange(cache, posts, () => {
+        throw new Error('listener');
+      });
+      const second = observe(cache, posts);
+
+      expect(() => cache.writeQuery(posts, {}, list('1', '2'))).toThrow('listener');
+      expect(second.seen).toEqual([]);
+
+      cache.writeQuery(posts, {}, list('1', '2', '3'));
+      expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3')]);
+    });
+
+    it('reach a query that makes one and catches the error of another listener', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      observe(cache, posts, (data) => {
+        if (isEqual(data, list('1', '2', '3'))) throw new Error('listener');
+      });
+      const second = onFirstChange(cache, posts, () => {
+        expect(() => cache.writeQuery(posts, {}, list('1', '2', '3'))).toThrow('listener');
+      });
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3')]);
+    });
+
+    describe('with an optimistic layer', () => {
+      const both = createArtifact('query', 'GetBoth', [user('unread', 'seen')]);
+      const seen = createArtifact('mutation', 'SetSeen', [user('seen')]);
+
+      it('reach a query before it hears that a rollback took a field away', () => {
+        const cache = new Cache(schema);
+        setUnread(cache, 0);
+        cache.writeOptimistic('seen', seen, {}, userData({ seen: true }));
+        onFirstChange(cache, unread, () => cache.removeOptimistic('seen'));
+        const notifications: CacheNotification[] = [];
+        cache.subscribeQuery(both, {}, (notification) => notifications.push(notification));
+
+        setUnread(cache, 5);
+
+        expect(notifications).toEqual([
+          { type: 'patch', patches: [{ type: 'set', path: ['user', 'unread'], value: 5 }] },
+          { type: 'lost' },
+        ]);
+      });
+
+      it('do not separate the rollback from the result that replaces the layer', () => {
+        const cache = new Cache(schema);
+        cache.writeQuery(both, {}, userData({ unread: 0, seen: 0 }));
+        cache.writeOptimistic('layer', both, {}, userData({ unread: 1, seen: 1 }));
+        onFirstChange(cache, both, () => setUnread(cache, 9));
+        const second = observe(cache, both);
+
+        cache.writeQuery(both, {}, userData({ unread: 2, seen: 2 }), 'layer');
+
+        expect(second.seen).toEqual([userData({ unread: 2, seen: 2 }), userData({ unread: 9, seen: 2 })]);
+      });
+
+      it('come after the first data of a query if they replace a layer', () => {
+        const cache = new Cache(schema);
+        setUnread(cache, 0);
+        onFirstChange(cache, unread, () => cache.writeQuery(both, {}, userData({ unread: 2, seen: 2 }), 'layer'));
+        const second = observe(cache, both);
+
+        cache.writeOptimistic('layer', both, {}, userData({ unread: 1, seen: 1 }));
+
+        expect(second.seen).toEqual([userData({ unread: 1, seen: 1 }), userData({ unread: 2, seen: 2 })]);
+      });
+    });
+
+    it('work for many queries that each make one', () => {
+      const cache = new Cache(schema);
+      const fields = Array.from({ length: 3000 }, (_, i) => `seen${i}`);
+      const write = (...names: [string, unknown][]) =>
+        cache.writeQuery(
+          createArtifact('mutation', 'Write', [user(...names.map(([name]) => name))]),
+          {},
+          userData(Object.fromEntries(names)),
+        );
+      write(['unread', 0], ...fields.map((name): [string, unknown] => [name, false]));
+      const queries = fields.map((name) =>
+        onFirstChange(cache, createArtifact('query', name, [user('unread', name)]), () => write([name, true])),
+      );
+
+      setUnread(cache, 5);
+
+      const wrong = queries.filter(({ data }, i) => !isEqual(data, userData({ unread: 5, [fields[i]!]: true })));
+      expect(wrong).toEqual([]);
+    });
+  });
+
+  describe('rollback of an optimistic layer', () => {
+    const field = (name: string, selections?: Selection[], type = 'String'): Selection => ({
+      kind: 'Field',
+      name,
+      type,
+      ...(selections && { selections }),
+    });
+    const user = (...selections: Selection[]) =>
+      createArtifact('query', 'GetUser', [field('user', [field('__typename'), field('id'), ...selections], 'User')]);
+    const userData = (data: Record<string, unknown>) => ({ user: { __typename: 'User', id: '1', ...data } });
+    const theme = (...selections: Selection[]) => field('theme', selections);
+
+    const owner = field('owner', [field('__typename'), field('id'), field('name')], 'User');
+    const everything = user(
+      field('name'),
+      theme(field('color'), field('size'), field('accent', [field('color'), field('size')]), owner),
+      field('shades', [field('color'), field('size')]),
+    );
+    const everythingData = userData({
+      name: 'Alice',
+      theme: {
+        color: 'red',
+        size: 0,
+        accent: { color: 'pink', size: 0 },
+        owner: { __typename: 'User', id: '8', name: 'Owner' },
+      },
+      shades: [
+        { color: 'light red', size: 0 },
+        { color: 'dark red', size: 0 },
+      ],
+    });
+
+    const colorOnly = user(theme(field('color')));
+    const sizeOnly = user(theme(field('size')));
+
+    // Each write gets a number, so that its values differ from those of the other writes.
+    const writes: Record<string, [Artifact<'query'>, (n: number) => Record<string, unknown>]> = {
+      name: [user(field('name')), (n) => userData({ name: `Name ${n}` })],
+      'the same name': [user(field('name')), () => userData({ name: 'Bob' })],
+      color: [colorOnly, (n) => userData({ theme: { color: `color ${n}` } })],
+      'color and size': [
+        user(
+          { kind: 'FragmentSpread', name: 'ThemeColor', selections: [theme(field('color'))] },
+          { kind: 'FragmentSpread', name: 'ThemeSize', selections: [theme(field('size'))] },
+        ),
+        (n) => userData({ theme: { size: n, color: `color ${n}` } }),
+      ],
+      'no theme': [colorOnly, () => userData({ theme: null })],
+      accent: [
+        user(theme(field('accent', [field('color')]))),
+        (n) => userData({ theme: { accent: { color: `${n}` } } }),
+      ],
+      owner: [
+        user(theme(owner)),
+        (n) => userData({ theme: { owner: { __typename: 'User', id: `9${n}`, name: `Owner ${n}` } } }),
+      ],
+      shades: [
+        user(field('shades', [field('color')])),
+        (n) => userData({ shades: Array.from({ length: n + 1 }, (_, i) => ({ color: `shade ${n} ${i}` })) }),
+      ],
+    };
+
+    const bases: Record<string, () => Cache> = {
+      'an empty cache': () => new Cache(schema),
+      'a written cache': () => {
+        const cache = new Cache(schema);
+        cache.writeQuery(everything, {}, everythingData);
+        return cache;
+      },
+      'a hydrated cache': () => {
+        const cache = new Cache(schema);
+        cache.hydrate(bases['a written cache']!().extract());
+        return cache;
+      },
+    };
+
+    // A rollback leaves fields without a value and records without fields, which reads treat as missing.
+    const contents = (cache: Cache): Record<string, unknown> => {
+      const { storage } = cache.extract() as unknown as { storage: Record<string, Record<string, unknown>> };
+      const records = Object.entries(storage).map(([key, record]) => [
+        key,
+        Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)),
+      ]);
+      return Object.fromEntries(records.filter(([, record]) => Object.keys(record as object).length > 0)) as Record<
+        string,
+        unknown
+      >;
+    };
+
+    const permutations = (items: number[]): number[][] =>
+      items.length === 0
+        ? [[]]
+        : items.flatMap((item) => permutations(items.filter((other) => other !== item)).map((rest) => [item, ...rest]));
+
+    // One test for each base and first write, so that none of them gets near the time limit.
+    const cases = Object.keys(bases).flatMap((base) => Object.keys(writes).map((first) => [base, first] as const));
+
+    it.each(cases)('leaves %s as if the layer had never been written, starting with %s', (base, first) => {
+      const names = Object.keys(writes);
+      const run = (cache: Cache, sequence: string[], isLayer: (n: number) => boolean, skipped: Set<number>) => {
+        for (const [n, name] of sequence.entries()) {
+          if (skipped.has(n)) continue;
+          const [artifact, data] = writes[name]!;
+          if (isLayer(n)) cache.writeOptimistic(`${n}`, artifact, {}, data(n));
+          else cache.writeQuery(artifact, {}, data(n));
+        }
+        return cache;
+      };
+
+      // The same writes are left in many cases, so each expected result is computed once.
+      const expected = new Map<string, Record<string, unknown>>();
+      const contentsWithout = (sequence: string[], removed: Set<number>) => {
+        const key = sequence.map((name, n) => (removed.has(n) ? '' : name)).join(',');
+        let result = expected.get(key);
+        if (!result) {
+          result = contents(run(bases[base]!(), sequence, () => false, removed));
+          expected.set(key, result);
+        }
+        return result;
+      };
+
+      const failures: string[] = [];
+      for (const sequence of names.flatMap((second) => names.map((third) => [first, second, third]))) {
+        for (const layers of [[0], [1], [0, 1], [0, 2], [0, 1, 2]]) {
+          for (const order of permutations(layers)) {
+            const cache = run(bases[base]!(), sequence, (n) => layers.includes(n), new Set());
+            const removed = new Set<number>();
+            for (const layer of order) {
+              cache.removeOptimistic(`${layer}`);
+              removed.add(layer);
+              if (!isEqual(contents(cache), contentsWithout(sequence, removed))) {
+                failures.push(`${sequence.join(', ')}; layers ${layers.join(',')}; removed ${[...removed].join(',')}`);
+              }
+            }
+          }
+        }
+      }
+
+      expect(failures).toEqual([]);
+    });
+
+    it('restores an object without a key for a subscribed query', () => {
+      const cache = bases['a written cache']!();
+      const listener = vi.fn();
+      const { data } = cache.subscribeQuery(colorOnly, {}, listener);
+
+      cache.writeOptimistic('layer', colorOnly, {}, userData({ theme: { color: 'blue' } }));
+      cache.removeOptimistic('layer');
+
+      expect(data).toEqual(userData({ theme: { color: 'red' } }));
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [{ type: 'set', path: ['user', 'theme'], value: { color: 'blue' } }] }],
+        [{ type: 'patch', patches: [{ type: 'set', path: ['user', 'theme'], value: { color: 'red' } }] }],
+      ]);
+    });
+
+    it.each([
+      ['an object', (value: unknown) => value],
+      ['a list', (value: unknown) => [value]],
+      ['a list of lists', (value: unknown) => [[value]]],
+    ])('gives a query of a hydrated cache the data of %s, not the stored form', (_, wrap) => {
+      const server = new Cache(schema);
+      server.writeQuery(colorOnly, {}, userData({ theme: wrap({ color: 'red' }) }));
+      const cache = new Cache(schema);
+      cache.hydrate(server.extract());
+      const listener = vi.fn();
+      cache.subscribeQuery(colorOnly, {}, listener);
+
+      cache.writeOptimistic('layer', colorOnly, {}, userData({ theme: wrap({ color: 'blue' }) }));
+      cache.removeOptimistic('layer');
+
+      const patch = (color: string) => ({ type: 'set', path: ['user', 'theme'], value: wrap({ color }) });
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [patch('blue')] }],
+        [{ type: 'patch', patches: [patch('red')] }],
+      ]);
+    });
+
+    it('keeps what a later layer wrote to another field of the object', () => {
+      const cache = bases['a written cache']!();
+      const both = user(theme(field('color'), field('size')));
+
+      cache.writeOptimistic('color', colorOnly, {}, userData({ theme: { color: 'blue' } }));
+      cache.writeOptimistic('size', sizeOnly, {}, userData({ theme: { size: 5 } }));
+
+      cache.removeOptimistic('color');
+      expect(cache.readQuery(both, {}).data).toEqual(userData({ theme: { color: 'red', size: 5 } }));
+
+      cache.removeOptimistic('size');
+      expect(cache.readQuery(both, {}).data).toEqual(userData({ theme: { color: 'red', size: 0 } }));
+    });
+
+    it('keeps a list that the server sent while the layer was open', () => {
+      const users = createArtifact('query', 'GetUsers', [field('users', [field('__typename'), field('id')], '[User]')]);
+      const list = (...ids: string[]) => ({ users: ids.map((id) => ({ __typename: 'User', id })) });
+      const cache = new Cache(schema);
+      cache.writeQuery(users, {}, list('1'));
+      let data: unknown;
+      ({ data } = cache.subscribeQuery(users, {}, (notification) => {
+        if (notification.type === 'patch') data = applyPatchesImmutable(data, notification.patches);
+      }));
+
+      cache.writeOptimistic('layer', users, {}, list('1', '2'));
+      expect(data).toEqual(list('1', '2'));
+
+      cache.writeQuery(users, {}, list('1', '2', '3'));
+      cache.removeOptimistic('layer');
+
+      expect(data).toEqual(list('1', '2', '3'));
+      expect(cache.readQuery(users, {}).data).toEqual(list('1', '2', '3'));
+    });
+
+    it('does not bring back data that was cleared', () => {
+      const cache = bases['a written cache']!();
+      cache.writeOptimistic('layer', user(), {}, { user: { __typename: 'User', id: '2' } });
+
+      cache.clear();
+      cache.removeOptimistic('layer');
+
+      expect(contents(cache)).toEqual({});
     });
   });
 });

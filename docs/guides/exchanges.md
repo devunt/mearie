@@ -82,7 +82,7 @@ export const client = createClient({
     dedupExchange(), // 1. Deduplication (outermost)
     retryExchange(), // 2. Retry logic
     cacheExchange(), // 3. Cache layer
-    httpExchange(), // 4. Network request (innermost)
+    httpExchange({ url: 'https://api.example.com/graphql' }), // 4. Network request (innermost)
   ],
 });
 ```
@@ -206,6 +206,7 @@ export const client = createClient({
 ### Retry on Network Errors
 
 ```typescript
+import { isExchangeError } from '@mearie/react';
 import { schema } from '$mearie/schema';
 
 export const client = createClient({
@@ -213,12 +214,14 @@ export const client = createClient({
   exchanges: [
     retryExchange({
       maxAttempts: 3,
-      retryIf: (error) => error.networkError,
+      shouldRetry: (error) => isExchangeError(error, 'http') && error.extensions?.statusCode === undefined,
     }),
     httpExchange({ url: 'https://api.example.com/graphql' }),
   ],
 });
 ```
+
+This also retries when the `headers` function fails or the response is not valid JSON, as these errors have no status code either.
 
 ## Creating Custom Exchanges
 
@@ -230,16 +233,17 @@ import { type Exchange } from '@mearie/react';
 import { schema } from '$mearie/schema';
 
 const loggingExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'logging',
+    io: (ops$) => {
       return pipe(
         ops$,
         tap((op) => console.log('Operation:', op)),
         forward,
         tap((result) => console.log('Result:', result)),
       );
-    };
-  };
+    },
+  });
 };
 
 export const client = createClient({
@@ -261,11 +265,16 @@ The exchange:
 ## Exchange Interface
 
 ```typescript
-type Exchange = (input: ExchangeInput) => ExchangeIO;
+type Exchange = (input: ExchangeInput) => ExchangeResult;
 
 type ExchangeInput = {
   forward: ExchangeIO;
   client: Client;
+};
+
+type ExchangeResult = {
+  name: string;
+  io: ExchangeIO;
 };
 
 type ExchangeIO = (operations: Source<Operation>) => Source<OperationResult>;
@@ -274,12 +283,12 @@ type ExchangeIO = (operations: Source<Operation>) => Source<OperationResult>;
 An exchange:
 
 - Takes `forward` (next exchange) and `client` as input
-- Returns a function that transforms operation streams to result streams
+- Returns its `name` and `io`, the function that transforms operation streams to result streams
 - Uses stream operators to transform operations and results
 
 ## Best Practices
 
-- Order exchanges from outermost (retry, dedup) to innermost (HTTP)
+- Order exchanges from outermost (dedup, retry) to innermost (HTTP)
 - Always end the chain with a terminating exchange (e.g., `httpExchange`)
 - Keep custom exchanges simple and focused on a single concern
 

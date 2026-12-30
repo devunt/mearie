@@ -405,7 +405,7 @@ What else to expect:
 
 ## Refetching
 
-`refetch()` always sends a request, also if the data is in the cache. It returns a promise that resolves once you can read the new result from `query.data`, and rejects with an `AggregatedError` if the request fails. You can also ignore the promise.
+`refetch()` always sends a request, also if the data is in the cache. It returns a promise that resolves once you can read the new result from `query.data`, and rejects with an `AggregatedError` if the request fails. If you abort the `signal` of the query, it rejects with the reason, by default an `AbortError`. You can also ignore the promise.
 
 The page stays as it is meanwhile, and `isPending` does not cover a refetch. Use the promise to show it:
 
@@ -494,24 +494,37 @@ Queries run on the server, and the page brings the cache along. The browser cont
 
 Set `solid({ start: true, ssr: true })` in your Vite config. The [Solid plugin](https://github.com/solidjs/solid-vite-plugin#readme) then renders the default export of `src/App.tsx` on the server, in development and in the build. With `ssr: true` alone, it only compiles your components for the server, and you write the server and both entry files yourself.
 
-Create the client in a function instead of a module variable, and call it in your root component. The server renders that component once for each request, so users never share a cache:
+Create the client in a function instead of a module variable, and call it in your root component. The server renders that component once for each request, so users never share a cache. If users sign in with a cookie, pass the cookie of the request on, too:
 
 ::: code-group
 
 ```typescript [src/lib/graphql-client.ts]
-export const createGraphQLClient = () =>
+import { createClient, httpExchange, cacheExchange, dedupExchange } from '@mearie/solid';
+import { schema } from '$mearie/schema';
+
+export const createGraphQLClient = (cookie?: string | null) =>
   createClient({
-    // The same options as before
+    schema,
+    exchanges: [
+      dedupExchange(),
+      cacheExchange(),
+      httpExchange({
+        url: 'https://api.example.com/graphql',
+        headers: cookie ? { Cookie: cookie } : {},
+        credentials: 'include',
+      }),
+    ],
   });
 ```
 
 ```tsx [src/App.tsx]
+import { getRequestEvent } from '@solidjs/web';
 import { ClientProvider } from '@mearie/solid';
 import { createGraphQLClient } from './lib/graphql-client';
 import { UserProfile } from './components/UserProfile';
 
 export default function App() {
-  const client = createGraphQLClient();
+  const client = createGraphQLClient(getRequestEvent()?.request.headers.get('Cookie'));
 
   return (
     <ClientProvider client={client}>
@@ -521,6 +534,12 @@ export default function App() {
 }
 ```
 
+:::
+
+`getRequestEvent()` is `undefined` in the browser, which sends its cookies by itself with `credentials`. If the API is on another origin, it must also allow credentials in CORS and name the origin of your page, as `*` does not work with them. Without the cookie, the server renders the signed-out page or an error, and `cache-first` queries do not ask again in the browser. You can pass on an `Authorization` header in the same way, but the browser does not add that one by itself. The `url` has to be absolute, as the server cannot resolve one like `/graphql`.
+
+::: warning
+Pass on only the headers that your API needs, and only to your own API. Do not let a shared cache, such as a CDN, store a page with the data of a user: the plugin sets no `Cache-Control` header, so send `private, no-store` yourself.
 :::
 
 The plugin renders the page with `renderToStream`, which sends the fallback of a `<Loading>` first and its content as soon as the data is there. With `renderToString`, the page contains only the fallback, and the browser requests the data.

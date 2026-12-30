@@ -10,7 +10,10 @@ import { stringify } from '../utils.ts';
 import { fromValue } from '../stream/index.ts';
 
 const makeDedupKey = (op: RequestOperation): string => {
-  return `${op.artifact.name}:${stringify(op.variables)}`;
+  // The cache decides by the policy where the results of a query come from, and whether it gets later updates.
+  const fetchPolicy = op.artifact.kind === 'query' ? op.metadata.cache?.fetchPolicy : undefined;
+
+  return `${op.artifact.name}:${fetchPolicy ?? ''}:${stringify(op.variables)}`;
 };
 
 declare module '@mearie/core' {
@@ -29,9 +32,11 @@ type SharedRequest = {
 };
 
 /**
- * Prevents duplicate in-flight operations by deduplicating requests with identical artifact names and variables.
+ * Prevents duplicate in-flight operations by deduplicating identical requests.
  *
- * Operations are considered identical if they have the same artifact name and serialized variables.
+ * Operations are considered identical if they have the same artifact name and serialized variables, and queries also
+ * need the same fetch policy. A query without one differs from a query that sets the default of the cache, which is not
+ * known here.
  * Mutations are never deduplicated. An operation is "in-flight" from when it's first seen until its first result.
  * An identical operation that arrives in that time joins it, and gets all of its results until it is torn down.
  * One that arrives later is forwarded on its own. An operation with `dedup.skip` never joins another one, and is not

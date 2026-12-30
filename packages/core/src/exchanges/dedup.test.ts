@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import type { Artifact } from '@mearie/shared';
 import { dedupExchange } from './dedup.ts';
 import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
 import type { Operation, OperationResult } from '../exchange.ts';
@@ -8,7 +9,7 @@ import { subscribe } from '../stream/sinks/subscribe.ts';
 import { filter } from '../stream/operators/filter.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromPromise } from '../stream/sources/from-promise.ts';
-import { createClient } from '../client.ts';
+import { createClient, type FetchPolicy } from '../client.ts';
 import { applyPatchesImmutable } from '../cache/patch.ts';
 import { cacheExchange } from './cache.ts';
 
@@ -176,6 +177,37 @@ describe('dedupExchange', () => {
       await testExchange(exchange, forward, [op1, op2]);
 
       expect(forwardedOps).toHaveLength(1);
+    });
+  });
+
+  describe('fetch policy', () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    const withPolicy = (key: string, fetchPolicy?: string) => getUser(key, { cache: { fetchPolicy } });
+
+    it('should only join queries with the same fetch policy', async () => {
+      const run = runExchange();
+
+      await run.send(
+        withPolicy('a', 'network-only'),
+        withPolicy('b', 'cache-first'),
+        withPolicy('c', 'network-only'),
+        withPolicy('d'),
+        getUser('e'),
+      );
+
+      expect(run.forwarded).toEqual(['request a', 'request b', 'request d']);
+    });
+
+    it('should join subscriptions whatever their metadata says about the cache', async () => {
+      const run = runExchange();
+      const subscription = (key: string, fetchPolicy?: string) =>
+        makeTestOperation({ kind: 'subscription', name: 'OnUser', key, metadata: { cache: { fetchPolicy } } });
+
+      await run.send(subscription('a', 'network-only'), subscription('b'));
+
+      expect(run.forwarded).toEqual(['request a']);
     });
   });
 
@@ -686,7 +718,14 @@ describe('dedupExchange', () => {
         };
       };
 
-      return { mount, addPost: () => client.mutation(AddPost as never) };
+      return {
+        mount,
+        mountWith: (fetchPolicy: FetchPolicy) =>
+          mount(client.executeQuery(FeedQuery as Artifact<'query'>, {}, { fetchPolicy })),
+        addPost: () => client.mutation(AddPost as never),
+        /** Adds a post that the client does not know of. */
+        addPostElsewhere: () => void (ids = [...ids, String(ids.length + 1)]),
+      };
     };
 
     const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
@@ -736,6 +775,40 @@ describe('dedupExchange', () => {
       await addPost();
 
       expect(first.posts).toEqual(['1', '2']);
+    });
+
+    it('should keep updating a cached query that starts together with a network-only one', async () => {
+      const { mountWith, addPost } = setup();
+
+      mountWith('network-only');
+      const cached = mountWith('cache-first');
+      await settle();
+      await addPost();
+
+      expect(cached.posts).toEqual(['1', '2']);
+    });
+
+    it('should fetch a query that starts together with a cache-only one', async () => {
+      const { mountWith } = setup();
+
+      mountWith('cache-only');
+      const fetched = mountWith('cache-first');
+      await settle();
+
+      expect(fetched.posts).toEqual(['1']);
+    });
+
+    it('should not answer a network-only query from the cache', async () => {
+      const { mountWith, addPostElsewhere } = setup();
+
+      mountWith('cache-first');
+      await settle();
+      addPostElsewhere();
+      mountWith('cache-first');
+      const fresh = mountWith('network-only');
+      await settle();
+
+      expect(fresh.posts).toEqual(['1', '2']);
     });
   });
 

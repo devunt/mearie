@@ -159,6 +159,8 @@ export const UserProfile = ({ userId }: { userId: string }) => {
 
 Re-execution depends on the observer key (the document and its variables), `skip`, and the `fetchPolicy` value, each compared by value — so passing a fresh object literal for the same variables does not re-trigger the query, and changing any other option does not either. The client is a dependency too: unlike the other integrations, which capture it once at setup, `useQuery` re-executes if the `ClientProvider` value changes.
 
+A `Date` counts as a value too, down to the millisecond. Don't create one while rendering, as in `{ now: new Date() }`: every render would then have new variables and run the query again, without end. Keep it in a state or a memo, such as `useMemo(() => new Date(), [])`. The same applies to `useSubscription`.
+
 A variables change resolves within the same render — `previousData` and the `initialData` reseed are both computed during render — so there is no intermediate render in which the new variables read as unresolved.
 
 ### useMutation

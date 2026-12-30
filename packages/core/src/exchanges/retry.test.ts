@@ -1,8 +1,29 @@
-import { describe, it, expect } from 'vitest';
+import type { Artifact, FieldSelection, SchemaMeta } from '@mearie/shared';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { applyPatchesImmutable } from '../cache/patch.ts';
+import { createClient, type FetchPolicy } from '../client.ts';
+import { cacheExchange } from './cache.ts';
+import { httpExchange } from './http.ts';
 import { retryExchange } from './retry.ts';
-import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
+import { subscriptionExchange, type SubscriptionClient } from './subscription.ts';
+import { makeTestOperation, makeTestForward as makeForward, testExchange, type ForwardHandler } from './test-utils.ts';
 import { ExchangeError } from '../errors.ts';
-import type { Operation } from '../exchange.ts';
+import type { Exchange, ExchangeIO, Operation, OperationResult } from '../exchange.ts';
+import { filter } from '../stream/operators/filter.ts';
+import { pipe } from '../stream/pipe.ts';
+import { subscribe } from '../stream/sinks/subscribe.ts';
+import { makeSubject } from '../stream/sources/make-subject.ts';
+import type { Source } from '../stream/types.ts';
+
+/** Answers requests only, as the exchanges do. */
+const makeTestForward = (handler: ForwardHandler): ExchangeIO => {
+  return (ops$) =>
+    pipe(
+      ops$,
+      filter((op) => op.variant === 'request'),
+      makeForward(handler),
+    );
+};
 
 describe('retryExchange', () => {
   describe('basic retry', () => {
@@ -556,6 +577,20 @@ describe('retryExchange', () => {
       expect(callCount).toBe(1);
     });
 
+    it('should pass the teardown on', async () => {
+      const forwarded: string[] = [];
+      const forward = makeForward((op) => {
+        forwarded.push(op.variant);
+        return { operation: op };
+      });
+      const operation = makeTestOperation({ kind: 'query', key: 'test-op' });
+      const teardown = makeTestOperation({ variant: 'teardown', key: 'test-op' });
+
+      await testExchange(retryExchange(), forward, [operation, teardown]);
+
+      expect(forwarded).toEqual(['request', 'teardown']);
+    });
+
     it('should not retry after teardown', async () => {
       let callCount = 0;
       const exchange = retryExchange({ maxAttempts: 3, backoff: () => 0 });
@@ -621,6 +656,235 @@ describe('retryExchange', () => {
       expect(attempt1Count).toBe(1);
       expect(attempt2Count).toBe(1);
       expect(attempt3Count).toBe(1);
+    });
+
+    it('should not retry a failure that arrives after teardown', async () => {
+      vi.useFakeTimers();
+      const requests: Operation[] = [];
+      const results$ = makeSubject<OperationResult>();
+      const ops$ = makeSubject<Operation>();
+      const forward: ExchangeIO = (ops$) => (sink) => {
+        ops$({ next: (op) => op.variant === 'request' && requests.push(op), complete: () => {} });
+        return results$.source(sink);
+      };
+      const operation = makeTestOperation({ kind: 'query', key: 'test-op' });
+      const exchange = retryExchange({ backoff: () => 0 });
+
+      pipe(ops$.source, exchange({ forward, client: null as never }).io, subscribe({}));
+      ops$.next(operation);
+      ops$.next(makeTestOperation({ variant: 'teardown', key: 'test-op' }));
+      results$.next({
+        operation,
+        errors: [new ExchangeError('HTTP 500', { exchangeName: 'http', extensions: { statusCode: 500 } })],
+      });
+      await vi.runAllTimersAsync();
+      vi.useRealTimers();
+
+      expect(requests).toHaveLength(1);
+    });
+  });
+
+  describe('in a client', () => {
+    type Feed = { feed: { posts: { id: string }[] } };
+
+    const field = (name: string, type: string, options: Partial<FieldSelection> = {}): FieldSelection => ({
+      kind: 'Field',
+      name,
+      type,
+      ...options,
+    });
+    const typename = field('__typename', 'String');
+    const id = field('id', 'ID');
+    const posts = field('posts', 'Post', { array: true, selections: [typename, id] });
+    const feed = field('feed', 'Feed', { selections: [typename, id, posts] });
+
+    const artifact = <K extends 'query' | 'mutation' | 'subscription'>(kind: K, name: string) =>
+      ({ kind, name, body: name, selections: [feed], variableDefs: [] }) as Artifact<K, string, object, object>;
+
+    const FeedQuery = artifact('query', 'Feed');
+    const AddPost = artifact('mutation', 'AddPost');
+    const FeedChanged = artifact('subscription', 'FeedChanged');
+
+    const schema: SchemaMeta = {
+      entities: { Feed: { keyFields: ['id'] }, Post: { keyFields: ['id'] } },
+      inputs: {},
+      scalars: {},
+    };
+
+    const feedOf = (ids: string[]) => ({
+      feed: { __typename: 'Feed', id: 'feed', posts: ids.map((id) => ({ __typename: 'Post', id })) },
+    });
+
+    /** A server with a feed. It answers the next `failures` queries with a 500. */
+    const makeServer = (...ids: string[]) => {
+      const server = {
+        ids,
+        failures: 0,
+        queries: 0,
+        fetch: (_: unknown, init?: RequestInit) => {
+          const { query } = JSON.parse(init!.body as string) as { query: string };
+
+          if (query === 'AddPost') {
+            server.ids = [...server.ids, String(server.ids.length + 1)];
+          } else {
+            server.queries++;
+            if (server.failures > 0) {
+              server.failures--;
+              return Promise.resolve(new Response(null, { status: 500 }));
+            }
+          }
+
+          return Promise.resolve(Response.json({ data: feedOf(server.ids) }));
+        },
+      };
+      return server;
+    };
+
+    const makeClient = (server: ReturnType<typeof makeServer>, ...exchanges: Exchange[]) =>
+      createClient({ schema, exchanges: [...exchanges, httpExchange({ url: '/', fetch: server.fetch })] } as never);
+
+    /** Keeps the data of an operation as the framework packages do. */
+    const watch = (source: Source<OperationResult>) => {
+      const state = {
+        data: undefined as Feed | undefined,
+        errors: undefined as OperationResult['errors'],
+        stop: () => {},
+      };
+
+      state.stop = pipe(
+        source,
+        subscribe({
+          next: ({ data, errors, metadata }) => {
+            const patches = metadata?.cache?.patches;
+            state.errors = errors;
+            if (patches) {
+              state.data = applyPatchesImmutable(state.data, patches)!;
+            } else if (data !== undefined) {
+              state.data = data as Feed;
+            }
+          },
+        }),
+      );
+
+      return {
+        get ids() {
+          return state.data?.feed.posts.map((post) => post.id);
+        },
+        get errors() {
+          return state.errors;
+        },
+        stop: () => state.stop(),
+      };
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      ['cache-first', 1],
+      ['cache-first', 2],
+      ['cache-and-network', 1],
+      ['cache-and-network', 2],
+      ['network-only', 2],
+    ] as [FetchPolicy, number][])(
+      'should apply a cache update once to a %s query after %i failures',
+      async (fetchPolicy, failures) => {
+        const server = makeServer('1');
+        const client = makeClient(server, retryExchange({ backoff: () => 100 }), cacheExchange({ fetchPolicy }));
+        server.failures = failures;
+
+        const query = watch(client.executeQuery(FeedQuery, {}));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(query.ids).toEqual(['1']);
+        expect(server.queries).toBe(failures + 1);
+
+        await client.mutation(AddPost, {});
+
+        // A network-only query does not follow the cache.
+        expect(query.ids).toEqual(fetchPolicy === 'network-only' ? ['1'] : ['1', '2']);
+      },
+    );
+
+    it('should keep and update the cached data while a retry waits', async () => {
+      const server = makeServer('1');
+      const client = makeClient(server, retryExchange({ backoff: () => 100 }), cacheExchange());
+      await client.query(FeedQuery, {});
+      server.failures = 1;
+
+      const query = watch(client.executeQuery(FeedQuery, {}, { fetchPolicy: 'cache-and-network' }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(query.ids).toEqual(['1']);
+
+      await client.mutation(AddPost, {});
+      expect(query.ids).toEqual(['1', '2']);
+
+      // The answer to the retry brings a new post itself.
+      server.ids = ['1', '2', '3'];
+      await vi.advanceTimersByTimeAsync(100);
+      expect(server.queries).toBe(3);
+      expect(query.ids).toEqual(['1', '2', '3']);
+    });
+
+    it('should not send a query again that is torn down while its retry waits', async () => {
+      const server = makeServer('1');
+      const client = makeClient(server, retryExchange({ backoff: () => 100 }), cacheExchange());
+      server.failures = 1;
+
+      const query = watch(client.executeQuery(FeedQuery, {}));
+      await vi.advanceTimersByTimeAsync(50);
+      query.stop();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(server.queries).toBe(1);
+    });
+
+    it('should receive the events of a retried subscription once', async () => {
+      const sinks = new Set<Parameters<SubscriptionClient['subscribe']>[1]>();
+      const transport: SubscriptionClient = {
+        subscribe: (_, sink) => {
+          sinks.add(sink);
+          return () => sinks.delete(sink);
+        },
+      };
+      const client = makeClient(
+        makeServer(),
+        retryExchange({ backoff: () => 100, shouldRetry: () => true }),
+        subscriptionExchange({ client: transport }),
+      );
+      const events: unknown[] = [];
+
+      pipe(client.executeSubscription(FeedChanged, {}), subscribe({ next: (result) => events.push(result.data) }));
+      await vi.advanceTimersByTimeAsync(0);
+      for (const sink of sinks) sink.next({ errors: [{ message: 'Unavailable' }] });
+      await vi.advanceTimersByTimeAsync(1000);
+      for (const sink of sinks) sink.next({ data: feedOf(['1']) });
+
+      expect(events).toEqual([feedOf(['1'])]);
+    });
+
+    it('should retry a query that is subscribed to again', async () => {
+      const server = makeServer('1');
+      const client = makeClient(server, retryExchange({ backoff: () => 100 }));
+      const source = client.executeQuery(FeedQuery, {});
+
+      watch(source).stop();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      server.failures = 2;
+      const query = watch(source);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(query.ids).toEqual(['1']);
+      query.stop();
+
+      server.failures = 3;
+      const failed = watch(source);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(failed.errors).toHaveLength(1);
     });
   });
 });

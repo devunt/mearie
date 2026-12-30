@@ -5,6 +5,7 @@ import { mergeMap } from '../stream/operators/merge-map.ts';
 import { filter } from '../stream/operators/filter.ts';
 import { takeUntil } from '../stream/operators/take-until.ts';
 import { delay } from '../stream/operators/delay.ts';
+import { fromArray } from '../stream/sources/from-array.ts';
 import { fromValue } from '../stream/sources/from-value.ts';
 import { merge } from '../stream/operators/merge.ts';
 import { makeSubject } from '../stream/sources/make-subject.ts';
@@ -39,31 +40,40 @@ export const retryExchange = (options: RetryOptions = {}): Exchange => {
     name: 'retry',
     io: (ops$) => {
       const { source: retries$, next } = makeSubject<Operation>();
-      const tornDown = new Set<string>();
+      const active = new Set<string>();
 
       const teardown$ = pipe(
         ops$,
         filter((op) => op.variant === 'teardown'),
         tap((op) => {
-          tornDown.add(op.key);
+          active.delete(op.key);
         }),
       );
 
       const requests$ = pipe(
         ops$,
         filter((op) => op.variant === 'request'),
+        tap((op) => {
+          active.add(op.key);
+        }),
       );
 
       const retriesDelayed$ = pipe(
         retries$,
-        filter((op) => !tornDown.has(op.key)),
+        filter((op) => active.has(op.key)),
         mergeMap((op) => {
           const teardown$ = pipe(
             ops$,
             filter((operation) => operation.variant === 'teardown' && operation.key === op.key),
           );
 
-          return pipe(fromValue(op), delay(op.metadata.retry!.delay), takeUntil(teardown$));
+          return pipe(
+            fromValue(op),
+            delay(op.metadata.retry!.delay),
+            takeUntil(teardown$),
+            // Ends the failed attempt, as the exchanges below may still hold a subscription for it.
+            mergeMap((op) => fromArray<Operation>([{ variant: 'teardown', key: op.key, metadata: {} }, op])),
+          );
         }),
       );
 

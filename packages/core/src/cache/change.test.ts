@@ -54,6 +54,7 @@ const makeSub = (
   listener: vi.fn(),
   data,
   stale: false,
+  pending: [],
   cursors: new Set(),
   ...(entityKey && { entityKey }),
 });

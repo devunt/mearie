@@ -7794,19 +7794,17 @@ describe('Cache', () => {
       expect(second.data).toEqual(list('1', '2'));
     });
 
-    it('keep a query stale that they mark as stale', () => {
+    it('do not apply a change twice to a query whose stale data they refresh', () => {
       const cache = new Cache(schema);
-      cache.writeQuery(posts, {}, list('1'));
-      setUnread(cache, 0);
-      const { subId } = cache.subscribeQuery(posts, {}, () => {});
-      onFirstChange(cache, unread, () => cache.invalidate({ __typename: 'Query', $field: 'posts' }));
-      cache.invalidate({ __typename: 'Query', $field: 'posts' });
-
       const both = createArtifact('query', 'GetBoth', [...posts.selections, ...unread.selections]);
-      cache.writeQuery(both, {}, { ...list('1'), ...userData({ unread: 5 }) });
+      cache.writeQuery(both, {}, { ...list('1'), ...userData({ unread: 0 }) });
+      onFirstChange(cache, posts, () => setUnread(cache, 0));
+      const second = observe(cache, both);
+      cache.invalidate({ __typename: 'User', id: '1' });
 
-      expect(cache.readQuery(posts, {}).stale).toBe(true);
-      expect(cache.isStale(subId)).toBe(true);
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.data).toEqual({ ...list('1', '2'), ...userData({ unread: 0 }) });
     });
 
     it('notify a query once when they mark it as stale or fresh before its turn', () => {
@@ -7833,6 +7831,17 @@ describe('Cache', () => {
       expect(second.seen).toEqual([]);
     });
 
+    it('do not notify a query again after it unsubscribed itself', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => setUnread(cache, 6));
+      const second = observe(cache, unread, () => second.unsubscribe());
+
+      setUnread(cache, 5);
+
+      expect(second.seen).toEqual([userData({ unread: 5 })]);
+    });
+
     it('do not send the change that caused them to a query that they subscribe', () => {
       const cache = new Cache(schema);
       cache.writeQuery(posts, {}, list('1'));
@@ -7848,7 +7857,7 @@ describe('Cache', () => {
       expect(added?.data).toEqual(list('1', '2', '3'));
     });
 
-    it('reach every query if a listener throws', () => {
+    it('reach a query in order after a listener threw before its turn', () => {
       const cache = new Cache(schema);
       cache.writeQuery(posts, {}, list('1'));
       onFirstChange(cache, posts, () => {
@@ -7857,9 +7866,24 @@ describe('Cache', () => {
       const second = observe(cache, posts);
 
       expect(() => cache.writeQuery(posts, {}, list('1', '2'))).toThrow('listener');
-      expect(second.data).toEqual(list('1', '2'));
+      expect(second.seen).toEqual([]);
 
       cache.writeQuery(posts, {}, list('1', '2', '3'));
+      expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3')]);
+    });
+
+    it('reach a query that makes one and catches the error of another listener', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      observe(cache, posts, (data) => {
+        if (isEqual(data, list('1', '2', '3'))) throw new Error('listener');
+      });
+      const second = onFirstChange(cache, posts, () => {
+        expect(() => cache.writeQuery(posts, {}, list('1', '2', '3'))).toThrow('listener');
+      });
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
       expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3')]);
     });
 

@@ -264,35 +264,21 @@ export class Cache {
     const fragmentVars = getFragmentVars(fragmentRef, artifact.name);
     const id = this.#nextId++;
 
-    const value = storageKey === RootFieldKey ? this.#storage[RootFieldKey] : this.#storage[storageKey];
-    if (!value) {
-      const subscription: Subscription = {
-        id,
-        kind: 'fragment',
-        artifact,
-        variables: fragmentVars,
-        listener,
-        entityKey: storageKey,
-        data: null,
-        stale: false,
-        cursors: new Set(),
-      };
-      this.#subscriptions.set(id, subscription);
-      return { data: null, stale: false, subId: id, unsubscribe: () => this.#subscriptions.delete(id) };
-    }
-
+    const value = this.#storage[storageKey] as Record<string, unknown> | undefined;
     let stale = false;
 
-    const denormalizeValue = storageKey === RootFieldKey ? value : value;
+    // Without a record all fields are missing, and the subscription waits for them like for a single one.
     const traceResult = traceSelections(
       artifact.selections,
       this.#storage,
-      denormalizeValue as Record<string, unknown>,
+      value ?? {},
       fragmentVars,
       storageKey,
       [],
       id,
     );
+
+    const data = value && traceResult.complete ? traceResult.data : null;
 
     for (const { depKey } of traceResult.cursors) {
       const { storageKey: sk, fieldKey } = parseDependencyKey(depKey);
@@ -302,22 +288,6 @@ export class Cache {
       }
     }
 
-    if (!traceResult.complete) {
-      const subscription: Subscription = {
-        id,
-        kind: 'fragment',
-        artifact,
-        variables: fragmentVars,
-        listener,
-        entityKey: storageKey,
-        data: null,
-        stale: false,
-        cursors: new Set(),
-      };
-      this.#subscriptions.set(id, subscription);
-      return { data: null, stale: false, subId: id, unsubscribe: () => this.#subscriptions.delete(id) };
-    }
-
     const subscription: Subscription = {
       id,
       kind: 'fragment',
@@ -325,7 +295,7 @@ export class Cache {
       variables: fragmentVars,
       listener,
       entityKey: storageKey,
-      data: traceResult.data,
+      data,
       stale,
       cursors: new Set(traceResult.cursors.map((c) => c.entry)),
     };
@@ -336,6 +306,10 @@ export class Cache {
       this.#registry.add(depKey, entry);
     }
 
+    if (!traceResult.complete) {
+      this.#stalled.set(id, { subscription, missingDeps: traceResult.missingDeps });
+    }
+
     const unsubscribe = () => {
       this.#registry.removeAll(subscription.cursors);
       this.#subscriptions.delete(id);
@@ -343,7 +317,7 @@ export class Cache {
     };
 
     return {
-      data: traceResult.data as DataOf<T>,
+      data: data as DataOf<T> | null,
       stale,
       subId: id,
       unsubscribe,

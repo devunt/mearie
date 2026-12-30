@@ -43,7 +43,7 @@ await Promise.all([promise1, promise2, promise3]);
 
 Requests are considered identical if they have:
 
-- Same query (by hash)
+- Same query (by name)
 - Same variables (deep equality)
 - Same `fetchPolicy`, for queries
 

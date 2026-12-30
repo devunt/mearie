@@ -1,11 +1,17 @@
+const hasToJSON = (value: unknown): value is { toJSON: () => unknown } =>
+  typeof (value as { toJSON?: unknown } | null | undefined)?.toJSON === 'function';
+
 /**
  * Stable JSON serialization with sorted keys.
  * Used for both variables and field arguments.
+ * Values with a `toJSON` method, such as dates, are replaced by its result, as `JSON.stringify` does.
  * @internal
- * @param value - The value to stringify.
+ * @param input - The value to stringify.
  * @returns The stable JSON string.
  */
-export const stringify = (value: unknown): string => {
+export const stringify = (input: unknown): string => {
+  const value = hasToJSON(input) ? input.toJSON() : input;
+
   if (value === null) return 'null';
   if (value === undefined) return 'undefined';
 

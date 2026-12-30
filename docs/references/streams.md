@@ -76,7 +76,7 @@ const result$ = pipe(
 
 ### compose
 
-Composes operators right-to-left (function composition).
+Composes operators left-to-right into a single operator.
 
 ```typescript
 compose<T, R>(...operators: Operator[]): Operator<T, R>
@@ -86,9 +86,9 @@ compose<T, R>(...operators: Operator[]): Operator<T, R>
 
 ```typescript
 const transform = compose(
-  take(5),
+  filter((x: number) => x > 0),
   map((x) => x * 2),
-  filter((x) => x > 0),
+  take(5),
 );
 
 const result$ = transform(source$);
@@ -115,7 +115,7 @@ const source$ = fromValue(42);
 Creates a source that emits each array element then completes.
 
 ```typescript
-fromArray<T>(array: readonly T[]): Source<T>
+fromArray<T>(array: T[]): Source<T>
 ```
 
 **Example:**
@@ -129,10 +129,10 @@ const source$ = fromArray([1, 2, 3, 4, 5]);
 Converts a promise to a source.
 
 ```typescript
-fromPromise<T>(promise: Promise<T>): Source<T | null>
+fromPromise<T>(promise: Promise<T>): Source<T>
 ```
 
-Emits the resolved value or `null` if rejected, then completes.
+Emits the resolved value, then completes. If the promise rejects, it completes without a value.
 
 **Example:**
 
@@ -159,7 +159,7 @@ type Subject<T> = {
 ```typescript
 const subject = makeSubject<number>();
 
-subscribe((value) => console.log(value))(subject.source);
+subscribe({ next: (value) => console.log(value) })(subject.source);
 
 subject.next(1);
 subject.next(2);
@@ -172,9 +172,12 @@ Wraps an external subscription as a source.
 
 ```typescript
 fromSubscription<T>(
-  subscribe: (sink: Sink<T>) => { unsubscribe(): void }
+  pull: () => T,
+  poke: (signal: () => void) => () => void
 ): Source<T>
 ```
+
+Emits the value of `pull` when subscribed, and again each time `signal` is called. `poke` starts the external subscription and returns a function that ends it.
 
 ### make
 
@@ -182,16 +185,18 @@ Create a custom source.
 
 ```typescript
 make<T>(
-  onSubscribe: (sink: Sink<T>) => Subscription | void
+  subscriber: (observer: { next: (value: T) => void; complete: () => void }) => () => void
 ): Source<T>
 ```
+
+The function returned by `subscriber` is called when the source completes or is unsubscribed.
 
 **Example:**
 
 ```typescript
-const ticker$ = make((sink) => {
-  const id = setInterval(() => sink.next(Date.now()), 1000);
-  return { unsubscribe: () => clearInterval(id) };
+const ticker$ = make<number>(({ next }) => {
+  const id = setInterval(() => next(Date.now()), 1000);
+  return () => clearInterval(id);
 });
 ```
 
@@ -272,7 +277,7 @@ pipe(
 Emit values until another source emits.
 
 ```typescript
-takeUntil<T>(notifier: Source<any>): Operator<T>
+takeUntil<T>(notifier: Source<unknown>): Operator<T>
 ```
 
 **Example:**
@@ -314,8 +319,8 @@ Without `share`, each subscriber creates a new subscription. With `share`, subsc
 const shared$ = pipe(source$, share());
 
 // Both use the same subscription
-subscribe(handleA)(shared$);
-subscribe(handleB)(shared$);
+subscribe({ next: handleA })(shared$);
+subscribe({ next: handleB })(shared$);
 ```
 
 ### tap
@@ -338,7 +343,7 @@ pipe(
 
 ### initialize
 
-Run a function when the stream is first subscribed to.
+Run a function each time the stream is subscribed to, after the source has started.
 
 ```typescript
 initialize<T>(effect: () => void): Operator<T>
@@ -377,29 +382,31 @@ pipe(
 Subscribe to a source with an observer.
 
 ```typescript
-subscribe<T>(observer: Observer<T>): (source: Source<T>) => Subscription
+subscribe<T>(observer: Observer<T>): (source: Source<T>) => () => void
 
 type Observer<T> = {
   next?: (value: T) => void;
   complete?: () => void;
-} | ((value: T) => void);
+};
 ```
+
+Returns a function that unsubscribes.
 
 **Example:**
 
 ```typescript
-const subscription = subscribe({
+const unsubscribe = subscribe({
   next: (value) => console.log(value),
   complete: () => console.log('Done'),
 })(source$);
 
 // Later...
-subscription.unsubscribe();
+unsubscribe();
 ```
 
 ### collect
 
-Collect the first value from a source.
+Collect the last value from a source. Resolves when the source completes, and rejects if it completes without a value.
 
 ```typescript
 collect<T>(source: Source<T>): Promise<T>
@@ -408,7 +415,7 @@ collect<T>(source: Source<T>): Promise<T>
 **Example:**
 
 ```typescript
-const firstValue = await collect(source$);
+const lastValue = await collect(source$);
 ```
 
 ### collectAll
@@ -427,18 +434,18 @@ const allValues = await collectAll(source$);
 
 ### publish
 
-Share a source among multiple subscribers, starting it immediately.
+Start a source and ignore its values.
 
 ```typescript
-publish<T>(source: Source<T>): Source<T>
+publish<T>(source: Source<T>): void
 ```
 
 ### peek
 
-Subscribe to a source for side effects without holding a reference.
+Read the first value of a source synchronously, then unsubscribe. Throws if the source does not emit a value synchronously.
 
 ```typescript
-peek<T>(observer: Observer<T>): (source: Source<T>) => void
+peek<T>(source: Source<T>): T
 ```
 
 ## Exchange Pattern
@@ -447,15 +454,16 @@ Exchanges use these APIs to transform operation and result streams:
 
 ```typescript
 const myExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'my',
+    io: (ops$) => {
       // Transform operations
       const transformed$ = pipe(ops$, filter(shouldHandle), map(transformOperation));
 
       // Forward and transform results
       return pipe(transformed$, forward, map(transformResult));
-    };
-  };
+    },
+  });
 };
 ```
 

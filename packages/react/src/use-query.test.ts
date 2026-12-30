@@ -14,6 +14,7 @@ import {
 } from './test-utils.ts';
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
+type MockQueryWithDate = Artifact<'query', string, unknown, { from: Date }>;
 type MockQueryWithIds = Artifact<'query', string, unknown, { ids: string[] }>;
 type MockNamedQuery = Artifact<'query', string, { id: string; name: string }, { id: string }>;
 
@@ -225,6 +226,25 @@ describe('useQuery data ownership', () => {
 
     expect(result.current.data).toEqual({ echo: stringify({ id: 'b' }) });
     expect(result.current.loading).toBe(false);
+    unmount();
+  });
+
+  it('runs again when only a date in the variables changes', () => {
+    const executeQuery = vi.fn((_q: unknown, variables: { from: Date }) =>
+      fromValue(makeResult({ since: variables.from.toISOString() })),
+    );
+    const client = { executeQuery } as unknown as Client;
+    const { result, rerender, unmount } = renderHookWithProps(
+      (props: { from: string }) => useQuery(mockQuery as MockQueryWithDate, { from: new Date(props.from) }),
+      { from: '2026-01-01' },
+      client,
+    );
+
+    rerender({ from: '2026-01-01' });
+    expect(executeQuery).toHaveBeenCalledTimes(1);
+
+    rerender({ from: '2026-02-01' });
+    expect(result.current.data).toEqual({ since: '2026-02-01T00:00:00.000Z' });
     unmount();
   });
 

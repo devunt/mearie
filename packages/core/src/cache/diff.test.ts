@@ -488,11 +488,16 @@ describe('diffSnapshots', () => {
     expect(patches).toEqual([{ type: 'set', path: ['tags'], value: ['c', 'd'] }]);
   });
 
-  it('patches new keys only and silently ignores old-only keys', () => {
-    const oldData = { name: 'Alice', age: 30 };
-    const newData = { name: 'Alice', email: 'alice@test.com' };
-    const patches = diffSnapshots(oldData, newData);
-    expect(patches).toEqual([{ type: 'set', path: ['email'], value: 'alice@test.com' }]);
+  it('patches a new key on its own', () => {
+    expect(diffSnapshots({ user: { a: 1 } }, { user: { a: 1, b: 2 } })).toEqual([
+      { type: 'set', path: ['user', 'b'], value: 2 },
+    ]);
+  });
+
+  it('replaces an object that lost a key, because no patch removes one', () => {
+    expect(diffSnapshots({ node: { type: 'A', a: 1 } }, { node: { type: 'B', b: 2 } })).toEqual([
+      { type: 'set', path: ['node'], value: { type: 'B', b: 2 } },
+    ]);
   });
 });
 

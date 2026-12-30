@@ -144,17 +144,17 @@ describe('classifyChanges', () => {
     expect(result.scalar).toHaveLength(0);
   });
 
-  it('same entity link array is skipped', () => {
+  it('a list with the same entity links and another change is structural', () => {
     const changes = [
       makeChange(
         RootFieldKey,
-        'users',
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }] as FieldValue,
-        [{ [EntityLinkKey]: 'User:1' }, { [EntityLinkKey]: 'User:2' }] as FieldValue,
+        'items',
+        [{ [EntityLinkKey]: 'User:1' }, { 'text@{}': 'a' }] as FieldValue,
+        [{ [EntityLinkKey]: 'User:1' }, { 'text@{}': 'b' }] as FieldValue,
       ),
     ];
     const result = classifyChanges(changes);
-    expect(result.structural).toHaveLength(0);
+    expect(result.structural).toEqual(changes);
     expect(result.scalar).toHaveLength(0);
   });
 });
@@ -170,7 +170,7 @@ describe('processScalarChanges', () => {
 
     const changes: FieldChange[] = [makeChange('User:1', 'name', 'Alice', 'Bob')];
 
-    const result = processScalarChanges(changes, registry, subscriptions, {} as Storage);
+    const { patches: result } = processScalarChanges(changes, registry, subscriptions, {} as Storage);
 
     expect(result.get(1)).toEqual([{ type: 'set', path: ['user', 'name'], value: 'Bob' }]);
   });
@@ -190,7 +190,7 @@ describe('processScalarChanges', () => {
 
     const changes: FieldChange[] = [makeChange('User:1', 'name', 'Alice', 'Bob')];
 
-    const result = processScalarChanges(changes, registry, subscriptions, {} as Storage);
+    const { patches: result } = processScalarChanges(changes, registry, subscriptions, {} as Storage);
 
     expect(result.get(1)).toEqual([{ type: 'set', path: ['user', 'name'], value: 'Bob' }]);
     expect(result.get(2)).toEqual([{ type: 'set', path: ['author', 'name'], value: 'Bob' }]);
@@ -215,7 +215,7 @@ describe('processScalarChanges', () => {
 
     const changes: FieldChange[] = [makeChange('User:1', 'name', 'Alice', 'Bob')];
 
-    const result = processScalarChanges(changes, registry, subscriptions, {} as Storage);
+    const { patches: result } = processScalarChanges(changes, registry, subscriptions, {} as Storage);
 
     expect(result.get(1)).toEqual([{ type: 'set', path: ['user', 'name'], value: 'Bob' }]);
     expect(result.has(2)).toBe(false);
@@ -227,7 +227,7 @@ describe('processScalarChanges', () => {
 
     const changes: FieldChange[] = [makeChange('User:1', 'name', 'Alice', 'Bob')];
 
-    const result = processScalarChanges(changes, registry, subscriptions, {} as Storage);
+    const { patches: result } = processScalarChanges(changes, registry, subscriptions, {} as Storage);
 
     expect(result.size).toBe(0);
   });
@@ -263,7 +263,7 @@ describe('processScalarChanges', () => {
       },
     ];
 
-    const result = processScalarChanges(changes, registry, subscriptions, {} as Storage);
+    const { patches: result } = processScalarChanges(changes, registry, subscriptions, {} as Storage);
 
     expect(result.get(1)).toEqual([{ type: 'set', path: ['user', 'address'], value: { city: 'Seoul', zip: '12345' } }]);
   });

@@ -1,8 +1,8 @@
 import type { CursorEntry, DependencyKey, FieldChange, Patch, Storage, Subscription, StalledInfo } from './types.ts';
-import { isEntityLink, isEntityLinkArray, isEntityLinkArrayEqual } from './utils.ts';
+import { isEntityLink, isEntityLinkArray } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
 import type { CursorRegistry } from './cursor.ts';
-import { traceSelections } from './cursor.ts';
+import { isShown, replaceCursors, traceSelections } from './cursor.ts';
 import { denormalize } from './denormalize.ts';
 import { diffSnapshots, extractEntityKey, pathToKeyFn, type EntityArrayChange } from './diff.ts';
 
@@ -26,14 +26,6 @@ export const classifyChanges = (
     }
 
     if (
-      isEntityLinkArray(oldValue) &&
-      isEntityLinkArray(newValue) &&
-      isEntityLinkArrayEqual(oldValue as unknown[], newValue as unknown[])
-    ) {
-      continue;
-    }
-
-    if (
       isEntityLink(oldValue) ||
       isEntityLink(newValue) ||
       isEntityLinkArray(oldValue) ||
@@ -49,6 +41,35 @@ export const classifyChanges = (
 };
 
 /**
+ * Joins the entries of a field that is selected several times in the same place, for example directly and in an inline
+ * fragment. Its value has the fields of all of them.
+ */
+const joinEntries = (entries: Set<CursorEntry>): Iterable<CursorEntry> => {
+  if (entries.size === 1) return entries;
+
+  const joined = new Map<string, CursorEntry>();
+  for (const entry of entries) {
+    const key = `${entry.subscriptionId}\0${entry.dependency}\0${pathToKeyFn(entry.path)}`;
+    const existing = joined.get(key);
+    joined.set(
+      key,
+      existing?.selections && entry.selections
+        ? {
+            ...existing,
+            selections: [...existing.selections, ...entry.selections],
+            hasEntities: existing.hasEntities ?? entry.hasEntities,
+          }
+        : entry,
+    );
+  }
+  return joined.values();
+};
+
+/**
+ * Creates the patches for changed scalars and objects without a key, which are replaced as a whole.
+ * An incomplete object has no patch, so a subscription keeps its previous data until the missing fields arrive.
+ * The change of an object that has or had entities inside also changes what a subscription depends on, and is returned
+ * in `structural`.
  * @internal
  */
 export const processScalarChanges = (
@@ -56,15 +77,16 @@ export const processScalarChanges = (
   registry: CursorRegistry,
   subscriptions: Map<number, Subscription>,
   storage: Storage,
-): Map<number, Patch[]> => {
+): { patches: Map<number, Patch[]>; structural: FieldChange[] } => {
   const result = new Map<number, Patch[]>();
+  const structural = new Set<FieldChange>();
 
   for (const change of changes) {
     const entries = registry.get(change.depKey);
     if (!entries) continue;
 
-    for (const entry of entries) {
-      if (entry.dependency === 'transitive') continue;
+    for (const entry of joinEntries(entries)) {
+      if (entry.dependency === 'transitive' && !entry.selections) continue;
 
       const sub = subscriptions.get(entry.subscriptionId);
       if (!sub) continue;
@@ -72,9 +94,15 @@ export const processScalarChanges = (
       let patchValue: unknown = change.newValue;
       if (entry.selections) {
         const mergedValue = storage[change.storageKey]?.[change.fieldKey] ?? change.newValue;
-        const { data } = denormalize(entry.selections, storage, mergedValue, sub.variables, undefined, {
+        let { hasEntities } = entry;
+        const onEntity = () => {
+          hasEntities = true;
+        };
+        const { data, partial } = denormalize(entry.selections, storage, mergedValue, sub.variables, onEntity, {
           storageKey: null,
         });
+        if (hasEntities) structural.add(change);
+        if (partial || entry.dependency === 'transitive') continue;
         patchValue = data;
       }
 
@@ -84,10 +112,24 @@ export const processScalarChanges = (
     }
   }
 
-  return result;
+  // An object can be replaced together with a change inside it. The inner patch goes first, while its path still exists.
+  for (const patches of result.values()) {
+    patches.sort((a, b) => b.path.length - a.path.length);
+  }
+
+  return { patches: result, structural: [...structural] };
 };
 
 /**
+ * Checks if a list can be patched. List patches find an item by its entity key, so each item needs a key of its own.
+ */
+const hasUniqueKeys = (value: unknown): boolean =>
+  !Array.isArray(value) ||
+  (value.every((item) => isEntityLink(item)) &&
+    new Set(value.map((item) => extractEntityKey(item))).size === value.length);
+
+/**
+ * Creates the context for list patches. A list that is not in it is replaced as a whole.
  * @internal
  */
 export const buildEntityArrayContext = (
@@ -98,6 +140,7 @@ export const buildEntityArrayContext = (
 
   for (const change of changes) {
     if (!isEntityLinkArray(change.oldValue) && !isEntityLinkArray(change.newValue)) continue;
+    if (!hasUniqueKeys(change.oldValue) || !hasUniqueKeys(change.newValue)) continue;
 
     for (const { depKey, entry } of cursors) {
       if (depKey === change.depKey) {
@@ -128,6 +171,7 @@ export const processStructuralChanges = (
 ): Map<number, Patch[]> => {
   const result = new Map<number, Patch[]>();
   const processedSubs = new Set<number>();
+  const changedDeps = new Set(changes.map((change) => change.depKey));
 
   for (const change of changes) {
     const entries = registry.get(change.depKey);
@@ -142,11 +186,12 @@ export const processStructuralChanges = (
 
       processedSubs.add(subId);
 
-      registry.removeAll(sub.cursors);
-
       const rootStorageKey = sub.entityKey ?? ('__root' as typeof import('./constants.ts').RootFieldKey);
       const rootValue = storage[rootStorageKey];
-      if (!rootValue) continue;
+      if (!rootValue) {
+        registry.removeAll(sub.cursors);
+        continue;
+      }
 
       const traceResult = traceSelections(
         sub.artifact.selections,
@@ -158,15 +203,20 @@ export const processStructuralChanges = (
         sub.id,
       );
 
-      sub.cursors = new Set(traceResult.cursors.map((c) => c.entry));
-      for (const { depKey, entry: cursorEntry } of traceResult.cursors) {
-        registry.add(depKey, cursorEntry);
-      }
+      // List patches start from the previous value of the field, so the subscription has to show that value. It does not
+      // if the list is that of another entity, or if the subscription missed changes while it was waiting.
+      const shownLists = stalled.has(subId)
+        ? []
+        : traceResult.cursors.filter(
+            ({ depKey, entry }) => changedDeps.has(depKey) && isShown(registry, sub, depKey, entry),
+          );
+
+      replaceCursors(registry, sub, traceResult);
 
       if (traceResult.complete) {
         stalled.delete(subId);
 
-        const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
+        const entityArrayChanges = buildEntityArrayContext(changes, shownLists);
         const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
         sub.data = traceResult.data;
         if (patches.length > 0) {

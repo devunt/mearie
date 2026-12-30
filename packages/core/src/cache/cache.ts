@@ -26,8 +26,8 @@ import type {
   Subscription,
   EntityKey,
 } from './types.ts';
-import { CursorRegistry, traceSelections } from './cursor.ts';
-import { classifyChanges, processScalarChanges, processStructuralChanges, buildEntityArrayContext } from './change.ts';
+import { CursorRegistry, replaceCursors, traceSelections } from './cursor.ts';
+import { classifyChanges, processScalarChanges, processStructuralChanges } from './change.ts';
 import { diffSnapshots } from './diff.ts';
 import { OptimisticStack } from './optimistic.ts';
 import { applyPatchesImmutable } from './patch.ts';
@@ -559,10 +559,23 @@ export class Cache {
 
     const { scalar, structural } = classifyChanges(changes);
 
-    const scalarPatches = processScalarChanges(scalar, this.#registry, this.#subscriptions, this.#storage);
+    const { patches: scalarPatches, structural: nestedStructural } = processScalarChanges(
+      scalar,
+      this.#registry,
+      this.#subscriptions,
+      this.#storage,
+    );
+
+    // The structural patches come after the scalar ones, so they are computed from data that has those.
+    for (const [subId, patches] of scalarPatches) {
+      const sub = this.#subscriptions.get(subId);
+      if (sub) {
+        sub.data = applyPatchesImmutable(sub.data, patches);
+      }
+    }
 
     const structuralPatches = processStructuralChanges(
-      structural,
+      [...structural, ...nestedStructural],
       this.#registry,
       this.#subscriptions,
       this.#storage,
@@ -585,9 +598,6 @@ export class Cache {
     for (const [subId, patches] of allPatches) {
       const sub = this.#subscriptions.get(subId);
       if (sub && patches.length > 0) {
-        if (!structuralPatches.has(subId) && !unstalledPatches.has(subId)) {
-          sub.data = applyPatchesImmutable(sub.data, patches);
-        }
         sub.listener({ type: 'patch', patches });
       }
     }
@@ -616,17 +626,12 @@ export class Cache {
         sub.id,
       );
 
-      this.#registry.removeAll(sub.cursors);
-      sub.cursors = new Set(traceResult.cursors.map((c) => c.entry));
-      for (const { depKey, entry } of traceResult.cursors) {
-        this.#registry.add(depKey, entry);
-      }
+      replaceCursors(this.#registry, sub, traceResult);
 
       if (traceResult.complete) {
         this.#stalled.delete(subId);
 
-        const entityArrayChanges = buildEntityArrayContext(changes, traceResult.cursors);
-        const patches = diffSnapshots(sub.data, traceResult.data, entityArrayChanges, sub.artifact.selections);
+        const patches = diffSnapshots(sub.data, traceResult.data, undefined, sub.artifact.selections);
         if (patches.length > 0) {
           sub.data = traceResult.data;
           result.set(subId, patches);

@@ -2,7 +2,7 @@ import type { Selection } from '@mearie/shared';
 import { collectFields } from '../selections.ts';
 import type { Patch, PropertyPath } from './types.ts';
 import { isEqual } from './utils.ts';
-import { EntityLinkKey } from './constants.ts';
+import { EntityLinkKey, FragmentRefKey, FragmentVarsKey } from './constants.ts';
 
 /**
  * Finds the common prefix and suffix boundaries between two key arrays.
@@ -160,6 +160,18 @@ export const diffSnapshots = (
 
     const oldObj = old as Record<string, unknown>;
     const curObj = cur as Record<string, unknown>;
+
+    // Another entity, other fragments on it, or an object of another type. Patches can neither change the fragments of
+    // the old object nor remove a field, so the object is replaced.
+    if (
+      oldObj[FragmentRefKey] !== curObj[FragmentRefKey] ||
+      !isEqual(oldObj[FragmentVarsKey], curObj[FragmentVarsKey]) ||
+      Object.keys(oldObj).some((key) => !(key in curObj))
+    ) {
+      patches.push({ type: 'set', path, value: cur });
+      return;
+    }
+
     const fields = selections && collectFields(selections);
 
     for (const key of Object.keys(curObj)) {

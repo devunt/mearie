@@ -1568,6 +1568,7 @@ describe('refetch', () => {
 
   it.each([
     ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
     ['dedupExchange', withDedup],
   ])('keeps the screen when a violation of @required comes with a GraphQL error: %s', async (_name, exchanges) => {
     const server = createServer(exchanges);
@@ -1733,6 +1734,89 @@ describe('refetch', () => {
     expect(server.requests).toEqual(['GetUser:{"id":"5"}', 'GetUser:{"id":"5"}']);
   });
 
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+    ['dedupExchange', withDedup],
+  ])('requests at once while the data of changed variables is loading: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    const [id, setId] = createSignal('1');
+    const page = openUser(server.client, undefined, id);
+    await server.respond();
+
+    setId('2');
+    await server.next();
+    const refetched = page.query.refetch();
+    server.waiting.push(await server.next());
+    expect(server.requests.slice(1)).toEqual(['GetUser:{"id":"2"}', 'GetUser:{"id":"2"}']);
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+
+    // The load itself never ends.
+    await server.respond();
+    expect(await settledState(refetched)).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 2 likes: 1');
+  });
+
+  it('requests the variables on the screen while the next ones are still loading themselves', async () => {
+    const server = createServer();
+    await server.query(GetUser, { id: '6' });
+    const next = Promise.withResolvers<string>();
+    const [isNext, setIsNext] = createSignal(false);
+    const id = createRoot(() => createMemo(() => (isNext() ? next.promise : Promise.resolve('5'))));
+    const page = openUser(server.client, undefined, id);
+    await tick();
+    await server.respond();
+    expect(page.root.textContent).toBe('Name of 5 likes: 1');
+    server.requests.length = 0;
+
+    setIsNext(true);
+    await tick();
+    const refetched = page.query.refetch();
+    await server.respond();
+    expect(server.requests).toEqual(['GetUser:{"id":"5"}']);
+    expect(await settledState(refetched)).toBe('waiting');
+
+    // The cache has the next ones, so nobody requests them.
+    next.resolve('6');
+    await tick();
+    expect(await settledState(refetched)).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 6 likes: 1');
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('requests at once while another query is loading with the same variables', async () => {
+    for (const exchanges of [withCache, withoutCache, withDedup]) {
+      const server = createServer(exchanges);
+      const [id, setId] = createSignal('1');
+      const page = openUser(server.client, undefined, id);
+      const other = openPage(
+        server.client,
+        () => createQuery(GetCredits, () => ({ id: id() })),
+        (data) => `credits: ${data.credits.length}`,
+      );
+      await server.respond();
+      await server.respond({ credits: [] });
+
+      setId('2');
+      await server.respond();
+      const load = await server.next();
+      server.user.likes = 9;
+      const refetched = page.query.refetch();
+      await server.respond();
+      expect(server.requests.at(-1)).toBe('GetUser:{"id":"2"}');
+      expect(server.requests).toHaveLength(5);
+
+      // Solid shows the change of the variables everywhere at once, so the answer cannot be read before that.
+      expect(page.root.textContent).toBe('Name of 1 likes: 1');
+      expect(await settledState(refetched)).toBe('waiting');
+      server.waiting.push(load);
+      await server.respond({ credits: [] });
+      expect(await settledState(refetched)).toBe('resolved');
+      expect(page.root.textContent).toBe('Name of 2 likes: 9');
+      expect(other.root.textContent).toBe('credits: 0');
+    }
+  });
+
   it('works in an effect that runs again meanwhile', async () => {
     const server = createServer();
     const [version, setVersion] = createSignal(0);
@@ -1807,6 +1891,70 @@ describe('refetch', () => {
 
     await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
     expect(page.root.textContent).toBe('failed');
+  });
+
+  it.each([
+    ['cacheExchange', [cacheExchange({ fetchPolicy: 'network-only' })]],
+    ['dedupExchange', [dedupExchange(), cacheExchange({ fetchPolicy: 'network-only' })]],
+  ])(
+    'sends a @required violation to the error boundary when only the cache is network-only: %s',
+    async (_name, own) => {
+      const server = createServer((http) => [...own, http]);
+      const page = openPage(
+        server.client,
+        () => createQuery(GetRequiredUser, () => ({ id: '1' })),
+        (data) => data.user?.name,
+      );
+      await server.respond({ user: { __typename: 'User', id: '1', name: 'Alice' } });
+
+      const refetched = page.query.refetch();
+      await server.respond({ user: { __typename: 'User', id: '1', name: null } });
+
+      await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+      expect(page.root.textContent).toBe('failed');
+    },
+  );
+
+  it.each(['failed', 'still out'])(
+    'sends a @required violation to the error boundary over initialData whose load is: %s',
+    async (load) => {
+      const server = createServer();
+      const initialData = { user: { __typename: 'User' as const, id: '1', name: 'Seed' } };
+      const page = openPage(
+        server.client,
+        () =>
+          createQuery(
+            GetRequiredUser,
+            () => ({ id: '1' }),
+            () => ({ initialData }),
+          ),
+        (data) => data.user?.name,
+      );
+      await (load === 'failed' ? server.fail() : server.next());
+      expect(page.root.textContent).toBe('Seed');
+
+      const refetched = page.query.refetch();
+      await server.respond({ user: { __typename: 'User', id: '1', name: null } });
+
+      await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+      expect(page.root.textContent).toBe('failed');
+    },
+  );
+
+  it('replaces the error of a failed first load with a @required violation', async () => {
+    const server = createServer();
+    const page = openPage(
+      server.client,
+      () => createQuery(GetRequiredUser, () => ({ id: '1' })),
+      (data) => data.user?.name,
+    );
+    await server.fail();
+
+    const refetched = page.query.refetch();
+    await server.respond({ user: { __typename: 'User', id: '1', name: null } });
+
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+    expect((page.error as AggregatedError).errors.map((error) => isExchangeError(error, 'required'))).toEqual([true]);
   });
 
   it.each([
@@ -2046,6 +2194,23 @@ describe('refetch', () => {
     await expect(page.query.refetch()).rejects.toBe(reason);
     expect(page.root.textContent).toBe('Name of 1 likes: 1');
     expect(server.requests).toHaveLength(2);
+  });
+
+  it('works in a browser without AbortSignal.any', async () => {
+    const any = vi.spyOn(AbortSignal, 'any').mockImplementation(() => {
+      throw new TypeError('AbortSignal.any is not a function');
+    });
+    try {
+      const { server, page } = await openLoadedUser('cache-first');
+      server.user.likes = 9;
+      const refetched = page.query.refetch();
+      await server.respond();
+
+      expect(await settledState(refetched)).toBe('resolved');
+      expect(page.root.textContent).toBe('Name of 1 likes: 9');
+    } finally {
+      any.mockRestore();
+    }
   });
 
   it('passes the options of the query on, except for the policy', async () => {

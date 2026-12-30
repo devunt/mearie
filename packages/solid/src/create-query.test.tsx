@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import {
   Errored,
   Loading,
@@ -28,7 +28,7 @@ import { fromValue, pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
-import { GetCredits, GetRequiredUser, GetUser, GetUserLikes, LikeUser, Money } from './test-schema.ts';
+import { GetCredits, GetRequiredUser, GetUser, GetUserLikes, LikeUser, Money, SearchCredits } from './test-schema.ts';
 import { createMockClient, createTestClient, makeResult, mockQuery, renderPrimitive, tick } from './test-utils.tsx';
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
@@ -1103,6 +1103,164 @@ describe('createQuery re-execution dependencies', () => {
     expect(client.executeQuery).toHaveBeenCalledTimes(2);
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).toHaveBeenLastCalledWith(mockQuery, undefined, { fetchPolicy: 'network-only' });
+    dispose();
+  });
+});
+
+// Solid keeps the previous state of a store for a plain read while the data for the next one is loading. An exchange that
+// reads the variables late would get the previous ones.
+describe('createQuery with variables that hold a store', () => {
+  type Server = ReturnType<typeof createServer>;
+  type SearchVariables = VariablesOf<typeof SearchCredits>;
+  type Search = { variables: () => SearchVariables; change: (word: string) => void | Promise<void> };
+
+  const createForm = (toVariables: (form: { filter: { word: string } }) => SearchVariables) => (): Search => {
+    const [form, setForm] = createStore({ filter: { word: 'a' } });
+    return {
+      variables: () => toVariables(form),
+      change: (word) => {
+        setForm((draft) => {
+          draft.filter.word = word;
+        });
+      },
+    };
+  };
+
+  /** Searches for what another query has loaded. */
+  const createList = (server: Server): Search => {
+    const [id, setId] = createSignal('a');
+    const list = createQuery(GetCredits, () => ({ id: id() }));
+    return {
+      variables: () => ({ filter: list.data.credits }),
+      change: async (word) => {
+        setId(word);
+        await server.respond({ credits: [{ __typename: 'Cast', id: word, name: word }] });
+      },
+    };
+  };
+
+  const openSearch = (server: Server, createSearch: (server: Server) => Search) => {
+    let search!: Search;
+    const page = openPage(
+      server.client,
+      () => {
+        search = createSearch(server);
+        return createQuery(SearchCredits, search.variables);
+      },
+      (data) => `${stringify(search.variables())} | ${data.credits.map(({ name }) => name).join(', ')}`,
+    );
+
+    return {
+      ...page,
+      search,
+      /** Answers with the variables that an exchange reads only now. */
+      respond: async () => {
+        const { operation, answer } = await server.next();
+        const asked = stringify(operation.variables);
+        const credits = [{ __typename: 'Cast', id: `result for ${asked}`, name: `result for ${asked}` }];
+        answer.resolve({ operation, data: { credits } });
+        await tick();
+      },
+      requests: () => server.requests.filter((request) => request.startsWith('SearchCredits:')),
+    };
+  };
+
+  it.each([
+    ['a store', createForm((form) => form), withDedup, (word: string) => ({ filter: { word } })],
+    [
+      'a store in an object',
+      createForm((form) => ({ filter: { by: form.filter } })),
+      withDedup,
+      (word: string) => ({ filter: { by: { word } } }),
+    ],
+    [
+      'a store in a list',
+      createForm((form) => ({ filter: [form.filter] })),
+      withDedup,
+      (word: string) => ({ filter: [{ word }] }),
+    ],
+    [
+      'a list from the data of another query',
+      createList,
+      withDedup,
+      (word: string) => ({ filter: [{ __typename: 'Cast', id: word, name: word }] }),
+    ],
+    [
+      'a store, without dedup',
+      createForm((form) => ({ filter: { by: form.filter } })),
+      withCache,
+      (word: string) => ({ filter: { by: { word } } }),
+    ],
+    [
+      'a store, without a cache',
+      createForm((form) => ({ filter: { by: form.filter } })),
+      withoutCache,
+      (word: string) => ({ filter: { by: { word } } }),
+    ],
+  ])('shows the result for what the page shows: %s', async (_name, createSearch, exchanges, toVariables) => {
+    const server = createServer(exchanges);
+    const { root, query, search, respond, requests } = openSearch(server, createSearch);
+    const expected: string[] = [];
+    const answer = async (word: string) => {
+      await respond();
+      const asked = stringify(toVariables(word));
+      expected.push(`SearchCredits:${asked}`);
+      expect(root.textContent).toBe(`${asked} | result for ${asked}`);
+    };
+
+    if (createSearch === createList) await search.change('a');
+    await answer('a');
+
+    for (const word of ['b', 'c']) {
+      await search.change(word);
+      await answer(word);
+    }
+
+    const refetched = query.refetch();
+    await answer('c');
+    await refetched;
+
+    expect(requests()).toEqual(expected);
+  });
+
+  it('does not ask again for variables that turn out the same', async () => {
+    const server = createServer();
+    const [form, setForm] = createStore({ filter: { words: ['a'], page: 1 }, note: 'old' });
+    const runs = vi.fn(() => ({ filter: form.filter }));
+    const { respond, requests } = openSearch(server, () => ({ variables: runs, change: () => {} }));
+    await respond();
+    runs.mockClear();
+
+    setForm((draft) => {
+      draft.note = 'new';
+    });
+    flush();
+    expect(runs).not.toHaveBeenCalled();
+
+    setForm((draft) => {
+      draft.filter = { words: ['a'], page: 1 };
+    });
+    await tick();
+    expect(requests()).toHaveLength(1);
+  });
+
+  it('passes class instances on as they are', () => {
+    const { client } = createMockClient();
+    const file = new File(['text'], 'file.txt');
+    const date = new Date(0);
+    const money = new Money(1);
+    const [form] = createStore({ date });
+    const { dispose } = renderPrimitive(
+      () => createQuery(SearchCredits, () => ({ filter: { form, list: [money], file } })),
+      client,
+    );
+
+    const { filter } = (client.executeQuery as unknown as Mock).mock.calls[0]![1] as {
+      filter: { form: typeof form; list: Money[]; file: File };
+    };
+    expect(filter.form.date).toBe(date);
+    expect(filter.file).toBe(file);
+    expect(filter.list[0]).toBe(money);
     dispose();
   });
 });

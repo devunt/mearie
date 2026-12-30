@@ -11,7 +11,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { useClient } from './client-provider.ts';
-import { shouldThrow, type Emission } from './emission.ts';
+import { copyPlain, shouldThrow, type Emission } from './emission.ts';
 
 export type Subscription<T extends Artifact<'subscription'>> = {
   readonly data: DataOf<T> | undefined;
@@ -38,7 +38,7 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
   // read replaces a live subscription.
   const request = createMemo(
     () => {
-      const current = typeof variables === 'function' ? variables() : undefined;
+      const current = copyPlain(typeof variables === 'function' ? variables() : undefined);
       return { key: computeObserverKey(subscription, current), variables: current };
     },
     { equals: (a, b) => a.key === b.key },

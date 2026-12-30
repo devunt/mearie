@@ -39,7 +39,17 @@ import {
 import { pipe, subscribe, type Source } from '@mearie/core/stream';
 import { drainTransfer, openTransfer, readTransfer } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
-import { createTag, isTag, itemKey, keepScalars, readTag, shouldThrow, type Emission, type Tag } from './emission.ts';
+import {
+  copyPlain,
+  createTag,
+  isTag,
+  itemKey,
+  keepScalars,
+  readTag,
+  shouldThrow,
+  type Emission,
+  type Tag,
+} from './emission.ts';
 
 export type CreateQueryOptions<T extends Artifact<'query'> = Artifact<'query'>> = QueryOptions<T> & {
   skip?: boolean;
@@ -111,7 +121,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   // read executes the query again.
   const request = createMemo(
     () => {
-      const current = variables?.();
+      const current = copyPlain(variables?.());
       return { key: computeObserverKey(query, current), variables: current };
     },
     { equals: (a, b) => a.key === b.key },

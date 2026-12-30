@@ -132,6 +132,19 @@ export const isPlainObject = (value: object): boolean => {
   return prototype === Object.prototype || prototype === null;
 };
 
+/**
+ * Copies the objects and lists of what the app has passed, as they may be stores. A store changes later on, and until
+ * the data for a change has loaded, Solid still gives the previous state to whoever reads it outside of a computation.
+ * @internal
+ * @param value - What the app has passed.
+ * @returns The copy. Class instances, such as files and custom scalars, are not copied.
+ */
+export const copyPlain = <T>(value: T): T => {
+  if (Array.isArray(value)) return value.map((item) => copyPlain<unknown>(item)) as T;
+  if (typeof value !== 'object' || value === null || !isPlainObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, copyPlain<unknown>(item)])) as T;
+};
+
 const visited = new WeakSet<object>();
 
 /**

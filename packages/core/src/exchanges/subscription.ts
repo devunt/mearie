@@ -88,12 +88,16 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
 
           const source$ = make<OperationResult>((observer) => {
             let unsubscribe: (() => void) | undefined;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let failures = 0;
             let completed = false;
 
             const doSubscribe = () => {
               if (completed) return;
 
-              unsubscribe = client.subscribe(
+              let failed = false;
+
+              const stop = client.subscribe(
                 {
                   operationName: op.artifact.name,
                   query: op.artifact.body,
@@ -101,6 +105,9 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
                 },
                 {
                   next: (result) => {
+                    // Whatever it contains, an event shows that the subscription works.
+                    failures = 0;
+
                     const response = result as GraphQLResponse;
 
                     try {
@@ -147,18 +154,28 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
                       ],
                     });
 
+                    failed = true;
                     unsubscribe = undefined;
-                    void Promise.resolve().then(doSubscribe);
+
+                    // The error may have made the app close the subscription.
+                    if (completed) return;
+
+                    // The same delays as the default of `retryExchange`.
+                    timer = setTimeout(doSubscribe, Math.min(1000 * 2 ** failures++, 30_000));
                   },
                   complete: observer.complete,
                 },
               );
+
+              // The client can report an error before it returns.
+              if (!failed) unsubscribe = stop;
             };
 
             void Promise.resolve().then(doSubscribe);
 
             return () => {
               completed = true;
+              clearTimeout(timer);
               unsubscribe?.();
             };
           });

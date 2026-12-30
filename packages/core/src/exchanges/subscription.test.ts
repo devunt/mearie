@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { subscriptionExchange } from './subscription.ts';
 import type { SubscriptionClient } from './subscription.ts';
 import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
@@ -336,6 +336,143 @@ describe('subscriptionExchange', () => {
       expect(results[1]!.errors).toBeDefined();
       expect(results[1]!.errors![0]!.message).toBe('downstream error');
       expect(results[2]!.data).toEqual({ count: 2 });
+    });
+  });
+
+  describe('delay before subscribing again', () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    type Attempt = { at: number; sink: Parameters<SubscriptionClientHandler>[1]; unsubscribe: () => void };
+
+    /**
+     * Runs the exchange with one subscription.
+     * @returns The attempts to subscribe with the time of each, and what the app received.
+     */
+    const run = async (
+      onAttempt?: (attempt: Attempt, index: number) => void,
+      onResult?: (result: OperationResult, close: () => void) => void,
+    ) => {
+      const start = Date.now();
+      const attempts: Attempt[] = [];
+      const received: unknown[] = [];
+      const client = makeSubscriptionClient((_payload, sink) => {
+        const attempt = { at: Date.now() - start, sink, unsubscribe: vi.fn() };
+        attempts.push(attempt);
+        onAttempt?.(attempt, attempts.length - 1);
+        return attempt.unsubscribe;
+      });
+
+      const operations = makeSubject<Operation>();
+      const close = () => operations.next(makeTestOperation({ variant: 'teardown', key: 'sub' }));
+
+      pipe(
+        operations.source,
+        subscriptionExchange({ client })({ forward: makeTestForward(), client: null as never }).io,
+        subscribe({
+          next: (result) => {
+            if (result.operation.variant === 'teardown') return;
+            received.push(result.errors?.[0]?.message ?? result.data);
+            onResult?.(result, close);
+          },
+        }),
+      );
+
+      operations.next(makeTestOperation({ kind: 'subscription', key: 'sub' }));
+      await vi.advanceTimersByTimeAsync(0);
+
+      return {
+        received,
+        close,
+        attempt: (index: number) => attempts[index]!,
+        get times() {
+          return attempts.map((attempt) => attempt.at);
+        },
+      };
+    };
+
+    const failAlways = ({ sink }: Attempt) => void Promise.resolve().then(() => sink.error(new Error('rejected')));
+
+    it('should wait longer after each error in a row, up to 30 seconds, without giving up', async () => {
+      const { received, times } = await run(failAlways).then(async (subscription) => {
+        await vi.advanceTimersByTimeAsync(121_000);
+        return subscription;
+      });
+
+      expect(times).toEqual([0, 1000, 3000, 7000, 15_000, 31_000, 61_000, 91_000, 121_000]);
+      expect(received).toEqual(times.map(() => 'rejected'));
+    });
+
+    it.each([
+      ['data', { data: 1 }],
+      ['errors', { errors: [{ message: 'invalid' }] }],
+    ])('should start with the first delay again after an event with %s', async (_name, event) => {
+      const subscription = await run((attempt, index) => {
+        if (index < 2) failAlways(attempt);
+      });
+      await vi.advanceTimersByTimeAsync(3000);
+
+      subscription.attempt(2).sink.next(event);
+      subscription.attempt(2).sink.error(new Error('lost'));
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(subscription.times).toEqual([0, 1000, 3000, 4000]);
+    });
+
+    it('should start with the first delay again after an event the app fails to handle', async () => {
+      const subscription = await run(
+        (attempt, index) => {
+          if (index < 2) failAlways(attempt);
+        },
+        (result) => {
+          if (result.data) throw new Error('broken handler');
+        },
+      );
+      await vi.advanceTimersByTimeAsync(3000);
+
+      subscription.attempt(2).sink.next({ data: 1 });
+      subscription.attempt(2).sink.error(new Error('lost'));
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(subscription.times).toEqual([0, 1000, 3000, 4000]);
+    });
+
+    it('should not subscribe again when it is closed during the delay', async () => {
+      const subscription = await run(failAlways);
+
+      subscription.close();
+
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(subscription.times).toEqual([0]);
+      expect(subscription.attempt(0).unsubscribe).not.toHaveBeenCalled();
+    });
+
+    it('should not wait when the error makes the app close the subscription', async () => {
+      const subscription = await run(failAlways, (_result, close) => close());
+
+      expect(subscription.received).toEqual(['rejected']);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should not unsubscribe from an attempt that failed before the client returned', async () => {
+      const subscription = await run(({ sink }) => sink.error(new Error('rejected')));
+
+      subscription.close();
+
+      expect(subscription.attempt(0).unsubscribe).not.toHaveBeenCalled();
+    });
+
+    it('should unsubscribe from the current attempt after an earlier one failed', async () => {
+      const subscription = await run((attempt, index) => {
+        if (index === 0) failAlways(attempt);
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+
+      subscription.close();
+
+      expect(subscription.attempt(0).unsubscribe).not.toHaveBeenCalled();
+      expect(subscription.attempt(1).unsubscribe).toHaveBeenCalledOnce();
     });
   });
 

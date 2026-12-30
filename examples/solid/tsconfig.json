@@ -2,7 +2,7 @@
   "extends": "../../tsconfig.json",
   "compilerOptions": {
     "jsx": "preserve",
-    "jsxImportSource": "solid-js",
-    "types": ["vinxi/types/client"]
+    "jsxImportSource": "@solidjs/web",
+    "types": ["vite/client"]
   }
 }

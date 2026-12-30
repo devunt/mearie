@@ -7789,7 +7789,10 @@ describe('Cache', () => {
         ? [[]]
         : items.flatMap((item) => permutations(items.filter((other) => other !== item)).map((rest) => [item, ...rest]));
 
-    it.each(Object.keys(bases))('leaves %s as if the layer had never been written', (base) => {
+    // One test for each base and first write, so that none of them gets near the time limit.
+    const cases = Object.keys(bases).flatMap((base) => Object.keys(writes).map((first) => [base, first] as const));
+
+    it.each(cases)('leaves %s as if the layer had never been written, starting with %s', (base, first) => {
       const names = Object.keys(writes);
       const run = (cache: Cache, sequence: string[], isLayer: (n: number) => boolean, skipped: Set<number>) => {
         for (const [n, name] of sequence.entries()) {
@@ -7801,8 +7804,20 @@ describe('Cache', () => {
         return cache;
       };
 
+      // The same writes are left in many cases, so each expected result is computed once.
+      const expected = new Map<string, Record<string, unknown>>();
+      const contentsWithout = (sequence: string[], removed: Set<number>) => {
+        const key = sequence.map((name, n) => (removed.has(n) ? '' : name)).join(',');
+        let result = expected.get(key);
+        if (!result) {
+          result = contents(run(bases[base]!(), sequence, () => false, removed));
+          expected.set(key, result);
+        }
+        return result;
+      };
+
       const failures: string[] = [];
-      for (const sequence of names.flatMap((a) => names.flatMap((b) => names.map((c) => [a, b, c])))) {
+      for (const sequence of names.flatMap((second) => names.map((third) => [first, second, third]))) {
         for (const layers of [[0], [1], [0, 1], [0, 2], [0, 1, 2]]) {
           for (const order of permutations(layers)) {
             const cache = run(bases[base]!(), sequence, (n) => layers.includes(n), new Set());
@@ -7810,8 +7825,7 @@ describe('Cache', () => {
             for (const layer of order) {
               cache.removeOptimistic(`${layer}`);
               removed.add(layer);
-              const expected = run(bases[base]!(), sequence, () => false, removed);
-              if (!isEqual(contents(cache), contents(expected))) {
+              if (!isEqual(contents(cache), contentsWithout(sequence, removed))) {
                 failures.push(`${sequence.join(', ')}; layers ${layers.join(',')}; removed ${[...removed].join(',')}`);
               }
             }

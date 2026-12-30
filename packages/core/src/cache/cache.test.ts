@@ -1320,7 +1320,7 @@ describe('Cache', () => {
       expect(listener).not.toHaveBeenCalled();
     });
 
-    it('should not emit patches when fragment data is partial', () => {
+    it('should emit all data once the missing fields of a partial fragment are written', () => {
       const cache = new Cache(schema);
 
       const basicQueryArtifact = createArtifact('query', 'GetUser', [
@@ -1372,8 +1372,8 @@ describe('Cache', () => {
         },
       );
 
-      const patchCalls = listener.mock.calls.filter((call) => (call[0] as CacheNotification).type === 'patch');
-      expect(patchCalls).toHaveLength(0);
+      const value = { __typename: 'User', id: '1', name: 'Alice', email: 'alice@example.com' };
+      expect(listener.mock.calls).toEqual([[{ type: 'patch', patches: [{ type: 'set', path: [], value }] }]]);
 
       unsubscribe();
     });
@@ -5224,8 +5224,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('subscribeFragment incomplete trace not stalled', () => {
-    it('should not be called when missing fields are filled because fragment does not use stalled tracking', () => {
+  describe('subscribeFragment incomplete trace', () => {
+    it('should be called once when the missing fields are filled', () => {
       const cache = new Cache(schema);
       const basicQueryArtifact = createArtifact('query', 'GetUser', [
         {
@@ -5274,7 +5274,7 @@ describe('Cache', () => {
         { user: { __typename: 'User', id: '1', name: 'Alice', email: 'alice@example.com' } },
       );
 
-      expect(listener).not.toHaveBeenCalled();
+      expect(listener).toHaveBeenCalledTimes(1);
 
       const readResult = cache.readFragment(fragmentArtifact, fragmentRef);
       expect(readResult.data).toEqual({
@@ -7885,6 +7885,26 @@ describe('Cache', () => {
 
       cache.removeOptimistic('size');
       expect(cache.readQuery(both, {}).data).toEqual(userData({ theme: { color: 'red', size: 0 } }));
+    });
+
+    it('keeps a list that the server sent while the layer was open', () => {
+      const users = createArtifact('query', 'GetUsers', [field('users', [field('__typename'), field('id')], '[User]')]);
+      const list = (...ids: string[]) => ({ users: ids.map((id) => ({ __typename: 'User', id })) });
+      const cache = new Cache(schema);
+      cache.writeQuery(users, {}, list('1'));
+      let data: unknown;
+      ({ data } = cache.subscribeQuery(users, {}, (notification) => {
+        if (notification.type === 'patch') data = applyPatchesImmutable(data, notification.patches);
+      }));
+
+      cache.writeOptimistic('layer', users, {}, list('1', '2'));
+      expect(data).toEqual(list('1', '2'));
+
+      cache.writeQuery(users, {}, list('1', '2', '3'));
+      cache.removeOptimistic('layer');
+
+      expect(data).toEqual(list('1', '2', '3'));
+      expect(cache.readQuery(users, {}).data).toEqual(list('1', '2', '3'));
     });
 
     it('does not bring back data that was cleared', () => {

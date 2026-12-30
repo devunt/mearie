@@ -6938,6 +6938,8 @@ describe('Cache', () => {
     });
     const spread = (name: string, selections: Selection[]): Selection => ({ kind: 'FragmentSpread', name, selections });
 
+    const inline = (selections: Selection[]): Selection => ({ kind: 'InlineFragment', selections });
+
     const colorSpread = spread('Color', [field('color')]);
 
     const themes: Record<string, Selection[]> = {
@@ -6985,6 +6987,28 @@ describe('Cache', () => {
       'another object without a key': [
         (theme) => user([field('settings', [field('theme', theme)])]),
         (theme) => userData({ settings: { theme } }),
+      ],
+      'two aliases of a field': [
+        (theme) =>
+          user([field('theme', theme, { alias: 'first' }), field('theme', [field('size')], { alias: 'second' })]),
+        (theme) => userData({ first: theme, second: theme }),
+      ],
+      'a field that an inline fragment selects again': [
+        (theme) => user([field('theme', [field('size')]), inline([field('theme', theme)])]),
+        (theme) => userData({ theme }),
+      ],
+      'an inline fragment that selects a field again': [
+        (theme) => [inline([field('theme', theme)]), field('theme', [field('size')])],
+        (theme) => ({ theme }),
+      ],
+      'a fragment that selects a field again': [
+        (theme) =>
+          user([field('settings', [spread('Look', [field('theme', theme)]), field('theme', [field('size')])])]),
+        (theme) => userData({ settings: { theme } }),
+      ],
+      'a list that is selected twice': [
+        (theme) => user([field('themes', theme, { array: true }), field('themes', [field('size')], { array: true })]),
+        (theme) => userData({ themes: [theme, theme] }),
       ],
     };
 

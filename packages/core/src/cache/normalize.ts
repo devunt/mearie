@@ -123,7 +123,8 @@ export const normalize = (
         const normalized = selection.selections
           ? normalizeField(null, selection.selections, fieldValue, selection.type)
           : fieldValue;
-        fields[fieldKey] = normalized;
+        // An earlier selection of the same field can have written other parts of the value.
+        mergeFields(fields, { [fieldKey]: normalized });
 
         // For nested selections the accessor must observe the normalized value
         // (entity links, not raw response objects) so that link creation is

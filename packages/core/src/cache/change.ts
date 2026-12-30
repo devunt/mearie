@@ -49,6 +49,27 @@ export const classifyChanges = (
 };
 
 /**
+ * Joins the entries of a field that is selected several times in the same place, for example directly and in an inline
+ * fragment. Its value has the fields of all of them.
+ */
+const joinEntries = (entries: Set<CursorEntry>): Iterable<CursorEntry> => {
+  if (entries.size === 1) return entries;
+
+  const joined = new Map<string, CursorEntry>();
+  for (const entry of entries) {
+    const key = `${entry.subscriptionId}\0${entry.dependency}\0${pathToKeyFn(entry.path)}`;
+    const existing = joined.get(key);
+    joined.set(
+      key,
+      existing?.selections && entry.selections
+        ? { ...existing, selections: [...existing.selections, ...entry.selections] }
+        : entry,
+    );
+  }
+  return joined.values();
+};
+
+/**
  * @internal
  */
 export const processScalarChanges = (
@@ -63,7 +84,7 @@ export const processScalarChanges = (
     const entries = registry.get(change.depKey);
     if (!entries) continue;
 
-    for (const entry of entries) {
+    for (const entry of joinEntries(entries)) {
       if (entry.dependency === 'transitive') continue;
 
       const sub = subscriptions.get(entry.subscriptionId);

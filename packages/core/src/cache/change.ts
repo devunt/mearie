@@ -2,7 +2,7 @@ import type { CursorEntry, DependencyKey, FieldChange, Patch, Storage, Subscript
 import { isEntityLink, isEntityLinkArray } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
 import type { CursorRegistry } from './cursor.ts';
-import { isShown, replaceCursors, traceSelections } from './cursor.ts';
+import { findShown, replaceCursors, traceSelections } from './cursor.ts';
 import { denormalize } from './denormalize.ts';
 import { diffSnapshots, extractEntityKey, pathToKeyFn, type EntityArrayChange } from './diff.ts';
 
@@ -207,11 +207,9 @@ export const processStructuralChanges = (
 
       // List patches start from the previous value of the field, so the subscription has to show that value. It does not
       // if the list is that of another entity, or if the subscription missed changes while it was waiting.
-      const shownLists = stalled.has(subId)
-        ? []
-        : traceResult.cursors.filter(
-            ({ depKey, entry }) => changedDeps.has(depKey) && isShown(registry, sub, depKey, entry),
-          );
+      const changed = stalled.has(subId) ? [] : traceResult.cursors.filter(({ depKey }) => changedDeps.has(depKey));
+      const shown = findShown(registry, sub, changed);
+      const shownLists = changed.filter(({ entry }) => shown.has(entry));
 
       replaceCursors(registry, sub, traceResult);
 

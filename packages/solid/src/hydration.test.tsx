@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flush } from 'solid-js';
-import type { Exchange } from '@mearie/core';
+import type { Client, Exchange, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
   cacheExchange,
@@ -9,12 +9,12 @@ import {
   isExchangeError,
   isGraphQLError,
 } from '@mearie/core';
-import { pipe, tap } from '@mearie/core/stream';
+import { fromValue, makeSubject, merge, pipe, tap } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
 import { answerUser, balances, caught, controls, type FixtureName } from './ssr-fixtures.tsx';
 import { openPage, renderOnServer } from './ssr-harness.ts';
 import { GetUser, GetUserCard, LikeUser, Money } from './test-schema.ts';
-import { createTestClient, tick } from './test-utils.tsx';
+import { createTestClient, makeResult, tick } from './test-utils.tsx';
 
 type Options = Parameters<typeof createTestClient>[0];
 
@@ -763,6 +763,62 @@ describe('mutations', () => {
     await tick();
     expect(root.textContent).toBe('Name of x likes: 8');
     expect(requests).toEqual(['LikeUser:{"id":"x"}']);
+  });
+});
+
+describe('subscriptions', () => {
+  const makeEvent = (name: string) => makeResult({ userChanged: { __typename: 'User', id: 'x', name } });
+
+  /** Gives every subscription of a client an event at once, and later the ones from the test. */
+  const mockEvents = (client: Client) => {
+    const events = makeSubject<OperationResult>();
+    const execute = vi
+      .spyOn(client, 'executeSubscription')
+      .mockImplementation(() => merge(fromValue(makeEvent('Current')), events.source));
+
+    return { execute, emit: (name: string) => events.next(makeEvent(name)) };
+  };
+
+  it('does not subscribe on the server and subscribes after hydration', async () => {
+    const page = await open('subscription');
+    await page.feedAll();
+    expect(page.render.subscriptions).toEqual([]);
+    expect(page.render.activeOperations).toBe(0);
+    expect(page.render.chunks.join('')).not.toContain('UserChanged');
+
+    const serverNode = document.querySelector('p');
+    const { client, requests } = createBrowserClient();
+    const { execute, emit } = mockEvents(client);
+
+    const root = page.hydrate(client);
+    expect(root.textContent).toBe('Name of x, event: none');
+    expect(execute).not.toHaveBeenCalled();
+
+    await tick();
+    expect(root.textContent).toBe('Name of x, event: Current');
+    emit('Next');
+    await tick();
+    expect(root.textContent).toBe('Name of x, event: Next');
+    expect(root.querySelector('p')).toBe(serverNode);
+    expect(execute).toHaveBeenCalledTimes(1);
+    // The query was created after the subscription, so it finds its data only if the ids are the same on both sides.
+    expect(requests).toEqual([]);
+  });
+
+  it('shows an event also where the page is hydrated after it', async () => {
+    const page = await open('late subscription');
+    const { client, requests } = createBrowserClient();
+    const { execute } = mockEvents(client);
+
+    const root = page.hydrate(client);
+    await tick();
+    expect(root.textContent).toBe('Current[a]');
+
+    await page.feedAll();
+    await tick();
+    expect([...root.querySelectorAll('p')].map((node) => node.textContent)).toEqual(['Current', 'slow likes: 7']);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(requests).toEqual([]);
   });
 });
 

@@ -14,6 +14,7 @@ import { ClientProvider } from './client-provider.ts';
 import { createFragment } from './create-fragment.ts';
 import { createMutation } from './create-mutation.ts';
 import { createQuery } from './create-query.ts';
+import { createSubscription } from './create-subscription.ts';
 import {
   GetUser,
   GetUserCard,
@@ -23,6 +24,7 @@ import {
   Money,
   RequiredCard,
   UserCard,
+  UserChanged,
 } from './test-schema.ts';
 import { createTestClient } from './test-utils.tsx';
 
@@ -142,6 +144,29 @@ const LikedUser = (props: { id: string }) => {
   if (isServer) void controls.like().then(() => {});
 
   return <p>{`${query.data.user?.name} likes: ${query.data.user?.likes}${state.loading ? ' liking' : ''}`}</p>;
+};
+
+/** Creates a subscription before its query. */
+const LiveUser = (props: { id: string }) => {
+  const subscription = createSubscription(UserChanged, () => ({ id: props.id }));
+  const query = createQuery(GetUser, () => ({ id: props.id }));
+
+  return <p>{`${query.data.user?.name}, event: ${subscription.data?.userChanged.name ?? 'none'}`}</p>;
+};
+
+/** Shows the events of a subscription also in a boundary that is hydrated later. */
+const LateEvent = (props: { id: string }) => {
+  const subscription = createSubscription(UserChanged, () => ({ id: props.id }));
+
+  return (
+    <>
+      <h2>{subscription.data?.userChanged.name ?? 'none'}</h2>
+      <Boundary name="a">
+        <p>{subscription.data?.userChanged.name ?? 'none'}</p>
+        <Likes id="slow" />
+      </Boundary>
+    </>
+  );
 };
 
 const CachedLikes = (props: { id: string }) => {
@@ -537,6 +562,24 @@ export const fixtures = {
     ),
     steps: [['GetUser:x', 'LikeUser:x']],
   },
+  subscription: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LiveUser id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
+  },
+  'late subscription': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <LateEvent id="x" />
+      </ClientProvider>
+    ),
+    steps: [['GetUserLikes:slow']],
+  },
   // The shell waits for a query that is not inside <Loading>.
   blocking: {
     App: (props) => (
@@ -729,6 +772,8 @@ export type ServerRender = {
   head: string;
   chunks: string[];
   requests: string[];
+  /** The names of the subscriptions that were executed. */
+  subscriptions: string[];
   errors: string[];
   activeOperations: number;
 };
@@ -755,6 +800,7 @@ export const renderFixture = async (
   const { App, steps, answer = answerUser, exchanges, clients: clientCount = 1 }: Fixture = fixtures[name];
 
   const active = new Set<string>();
+  const subscriptions: string[] = [];
   const trackOperations: Exchange = ({ forward }) => ({
     name: 'track',
     io: (ops$) =>
@@ -763,6 +809,9 @@ export const renderFixture = async (
         tap((operation: Operation) => {
           if (operation.variant === 'teardown') active.delete(operation.key);
           else active.add(operation.key);
+          if (operation.variant === 'request' && operation.artifact.kind === 'subscription') {
+            subscriptions.push(operation.artifact.name);
+          }
         }),
         forward,
       ),
@@ -798,6 +847,7 @@ export const renderFixture = async (
     head: generateHydrationScript(),
     chunks,
     requests: testClients.flatMap(({ requests }) => requests),
+    subscriptions,
     errors,
     activeOperations: active.size,
   });

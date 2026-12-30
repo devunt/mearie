@@ -189,15 +189,10 @@ export const LikeUser: Artifact<
   variableDefs: idVariableDefs,
 };
 
-export const UserChanged: Artifact<
-  'subscription',
-  'UserChanged',
-  { userChanged: Pick<User, '__typename' | 'id' | 'name' | 'likes'> },
-  UserVariables
-> = {
+export const UserChanged: Artifact<'subscription', 'UserChanged', { userChanged: User }, UserVariables> = {
   kind: 'subscription',
   name: 'UserChanged',
-  body: 'subscription UserChanged($id: ID!) { userChanged(id: $id) { __typename id name likes } }',
-  selections: [userField('userChanged', [typename, id, name, likes])],
+  body: 'subscription UserChanged($id: ID!) { userChanged(id: $id) { __typename id name likes balance } }',
+  selections: [userField('userChanged', [typename, id, name, likes, balance])],
   variableDefs: idVariableDefs,
 };

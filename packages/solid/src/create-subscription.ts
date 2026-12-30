@@ -1,39 +1,22 @@
-import { createComputed, createMemo, createSignal, onCleanup, untrack, type Accessor } from 'solid-js';
+import { createMemo, from, untrack, type Accessor } from 'solid-js';
+import { isServer } from '@solidjs/web';
 import type {
   VariablesOf,
   DataOf,
   Artifact,
   SubscriptionOptions,
   OperationResult,
-  ObserverState,
   AggregatedError,
 } from '@mearie/core';
-import { computeObserverKey, deriveObserverView, initObserverState, reduceObserverResult } from '@mearie/core';
+import { computeObserverKey, initObserverState, reduceObserverResult } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
-import { useClient } from './client-provider.tsx';
+import { useClient } from './client-provider.ts';
+import { shouldThrow, type Emission } from './emission.ts';
 
-export type Subscription<T extends Artifact<'subscription'>> =
-  | {
-      data: undefined;
-      previousData: DataOf<T> | undefined;
-      loading: true;
-      error: undefined;
-      metadata: OperationResult['metadata'];
-    }
-  | {
-      data: DataOf<T> | undefined;
-      previousData: DataOf<T> | undefined;
-      loading: false;
-      error: undefined;
-      metadata: OperationResult['metadata'];
-    }
-  | {
-      data: DataOf<T> | undefined;
-      previousData: DataOf<T> | undefined;
-      loading: false;
-      error: AggregatedError;
-      metadata: OperationResult['metadata'];
-    };
+export type Subscription<T extends Artifact<'subscription'>> = {
+  readonly data: DataOf<T> | undefined;
+  readonly metadata: OperationResult['metadata'];
+};
 
 export type CreateSubscriptionOptions<T extends Artifact<'subscription'>> = SubscriptionOptions & {
   skip?: boolean;
@@ -47,92 +30,94 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
     ? [undefined?, Accessor<CreateSubscriptionOptions<T>>?]
     : [Accessor<VariablesOf<T>>, Accessor<CreateSubscriptionOptions<T>>?]
 ): Subscription<T> => {
+  type Data = DataOf<T>;
+
   const client = useClient();
 
-  const getVariables = () => (typeof variables === 'function' ? variables() : undefined);
-
-  // A subscription event replaces `data` wholesale — an event stream has no leaf-level granularity to save — so
-  // the state is held in a signal of plain objects rather than a reconciled store. Every commit publishes a new
-  // payload reference, which is what a whole-`data` reader needs to re-run, and nothing ever rewrites a payload a
-  // consumer already captured.
-  // `raw` mirrors the signal so the reducer and the emission callbacks read the last committed value without
-  // going through the accessor: those reads sit in callback scopes that do not track today, and keeping them off
-  // `state()` means no later move back into a tracking scope can make an effect depend on its own writes.
-  let raw = initObserverState<DataOf<T>>();
-  const [state, setState] = createSignal<ObserverState<DataOf<T>>>(raw);
-  const commit = (next: ObserverState<DataOf<T>>) => {
-    raw = next;
-    setState(next);
-  };
-
-  const currentKey = createMemo(() => computeObserverKey(subscription, getVariables()));
+  // These are gated by equality, so that neither a new object with the same variables nor anything else the options
+  // read replaces a live subscription.
+  const request = createMemo(
+    () => {
+      const current = typeof variables === 'function' ? variables() : undefined;
+      return { key: computeObserverKey(subscription, current), variables: current };
+    },
+    { equals: (a, b) => a.key === b.key },
+  );
   const skip = createMemo(() => options?.()?.skip ?? false);
-  const view = createMemo(() => deriveObserverView(state(), currentKey(), skip()));
-  // Per-field memos keep each field's equality gate: `view` rebuilds on every commit, but `loading`, `error` and
-  // `metadata` only notify their readers when that field's value actually changes.
-  const data = createMemo(() => view().data);
-  const previousData = createMemo(() => view().previousData);
-  const loading = createMemo(() => view().loading);
-  const error = createMemo(() => view().error);
-  const metadata = createMemo(() => view().metadata);
 
-  let unsubscribe: (() => void) | null = null;
+  const readOptions = () => untrack(() => options?.());
 
-  // The tracked reads are the whole dependency set: everything below is untracked, so a `variables` thunk whose
-  // source was replaced without changing the key must not tear down a live subscription.
-  createComputed(() => {
-    const key = currentKey();
-    const skipped = skip();
+  // Ahead of `result`, which gets an event only after the callbacks, and not at all if one of them ends the
+  // subscription.
+  let state = initObserverState<Data>();
 
-    untrack(() => {
-      unsubscribe?.();
-      unsubscribe = null;
+  const result = createMemo<Emission<Data>>(() => {
+    const { key, variables: current } = request();
+    const isSkipped = skip();
+    const currentOptions = readOptions();
 
-      if (skipped) return;
+    // An error without data is not kept, as it would bring back the error boundary that this change has just closed.
+    const last = state.emission;
+    const shown: Emission<Data> =
+      last?.key === key && last.data !== undefined
+        ? last
+        : { key, data: undefined, error: undefined, metadata: undefined };
 
-      const currentVariables = getVariables();
-      const currentOptions = options?.();
+    // Solid serializes what comes from a source into the page, but not a plain value.
+    if (isServer || isSkipped) return shown;
 
-      unsubscribe = pipe(
-        // @ts-expect-error - conditional signature makes this hard to type correctly
-        client.executeSubscription(subscription, currentVariables, currentOptions),
-        subscribe({
-          next: (result) => {
-            commit(reduceObserverResult<DataOf<T>>(raw, key, result));
+    return from<Emission<Data>>((next, fail) => {
+      let isClosed = false;
+      let unsubscribe: (() => void) | undefined;
 
-            const emitted = raw.emission;
-            const opts = untrack(() => options?.());
-            if (emitted?.error) {
-              opts?.onError?.(emitted.error);
-            } else if (emitted?.key === key) {
-              opts?.onData?.(emitted.data!);
-            }
-          },
-        }),
-      );
+      // The next event may never come, so nothing may wait for it.
+      next(shown);
+
+      const start = (): void => {
+        if (isClosed) return;
+
+        unsubscribe = pipe(
+          // @ts-expect-error - conditional signature makes this hard to type correctly
+          client.executeSubscription(subscription, current, currentOptions),
+          subscribe({
+            next: (operationResult) => {
+              state = reduceObserverResult(state, key, operationResult);
+              const emission = state.emission!;
+              next(emission);
+
+              const callbacks = readOptions();
+              if (emission.error) callbacks?.onError?.(emission.error);
+              else callbacks?.onData?.(emission.data!);
+            },
+          }),
+        );
+      };
+
+      // Not earlier, for two reasons. While this memo runs, Solid forbids the callbacks to write to signals, and events
+      // may arrive at once. And while the page is hydrated, the data has to be what the server rendered.
+      void Promise.resolve().then(start).catch(fail);
+
+      return () => {
+        isClosed = true;
+        unsubscribe?.();
+      };
     });
   });
 
-  onCleanup(() => {
-    unsubscribe?.();
-    unsubscribe = null;
+  // An event replaces the data as a whole, so there is no store, which would rewrite events that the app has kept.
+  const data = createMemo(() => {
+    const emission = result();
+    if (shouldThrow(emission)) throw emission.error!;
+    return emission.data;
   });
+  const metadata = createMemo(() => result().metadata);
 
   return {
     get data() {
       return data();
     },
-    get previousData() {
-      return previousData();
-    },
-    get loading() {
-      return loading();
-    },
-    get error() {
-      return error();
-    },
     get metadata() {
       return metadata();
     },
-  } as Subscription<T>;
+  };
 };

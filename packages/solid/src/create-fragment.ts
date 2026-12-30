@@ -180,8 +180,9 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   const store = createProjection<{ data: unknown }>(
     () => {
       const emission = current().result();
-      // The data stays as it is, and `check` throws.
-      if (shouldThrow(emission)) return;
+      // `check` alone is not enough. What reads the data depends on the ref, too, through this store, and so loses the
+      // error in the same way. If the store has failed as well, it runs again after that, and finds `check`.
+      if (shouldThrow(emission)) throw emission.error!;
 
       const { data } = emission;
       keepScalars(data);
@@ -193,9 +194,10 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
 
   return {
     get data() {
-      // First, as the server discards the part of the page if `check` throws while the store is still pending.
+      // Before `check`, so that whatever reads the data depends on the store even if `check` throws. In the other order,
+      // the server would also discard that part of the page if the store is still pending.
       const { data } = store;
-      // Not in the projection, which would lose the error in the way described above.
+      // The store alone is not enough, as it loses its error in the way described above.
       current().check();
       return data;
     },

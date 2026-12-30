@@ -7573,6 +7573,27 @@ describe('Cache', () => {
       });
     });
 
+    it('replaces an entity that has other fragments in the new type of the object around it', () => {
+      const cache = new Cache(schema);
+      const owner = (fragment: string) => user('owner', spread(fragment, [field('name')]));
+      const theme = field('theme', [
+        field('__typename'),
+        inline([owner('LightOwner')], 'Light'),
+        inline([owner('DarkOwner')], 'Dark'),
+      ]);
+      const query = createArtifact('query', 'GetViewer', [user('viewer', theme)]);
+      const viewer = (id: string, type: string) => ({
+        viewer: userData(id, { theme: { __typename: type, owner: userData('8', { name: 'Name 1' }) } }),
+      });
+      cache.writeQuery(query, {}, viewer('1', 'Light'));
+      const observed = observe(cache, query);
+      cache.writeQuery(createArtifact('mutation', 'SetViewer', [user('viewer')]), {}, { viewer: userData('2') });
+
+      cache.writeQuery(query, {}, viewer('2', 'Dark'));
+
+      expect(observed.copied).toEqual(cache.readQuery(query, {}).data);
+    });
+
     it('tracks an entity that came into a list of lists', () => {
       const cache = new Cache(schema);
       const query = createArtifact('query', 'GetGrid', [user('grid', field('name'))]);

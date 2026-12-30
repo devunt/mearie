@@ -24,7 +24,7 @@ import type {
   VariablesOf,
 } from '@mearie/core';
 import { AggregatedError, GraphQLError, cacheExchange, dedupExchange, isExchangeError, stringify } from '@mearie/core';
-import { fromValue, pipe, tap } from '@mearie/core/stream';
+import { fromValue, pipe, subscribe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
@@ -1627,6 +1627,37 @@ describe('createQuery with optimistic responses', () => {
     await liked;
     await tick();
     expect(root.textContent).toBe('Name of 1 likes: 2');
+  });
+
+  // Not in an effect, as Solid runs effects once every query has the new data.
+  it('shows the latest data when a listener to another query changes the cache', async () => {
+    const server = createServer();
+    await server.query(GetUser, { id: '1' });
+    let isReset = false;
+    cleanups.push(
+      pipe(
+        server.client.executeQuery(GetUserLikes, { id: '1' }),
+        subscribe({
+          next: ({ metadata }) => {
+            if (isReset || !metadata?.cache?.patches) return;
+            isReset = true;
+            const optimisticResponse = { likeUser: { __typename: 'User' as const, id: '1', likes: 0 } };
+            server.client
+              .mutation(LikeUser, { id: '1' }, { metadata: { cache: { optimisticResponse } } })
+              .catch(() => {});
+          },
+        }),
+      ),
+    );
+    const { root } = openUser(server.client);
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    server.user.likes = 5;
+    await server.query(GetUser, { id: '1' });
+
+    expect(isReset).toBe(true);
+    expect(root.textContent).toBe('Name of 1 likes: 0');
   });
 });
 

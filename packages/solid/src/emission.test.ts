@@ -13,7 +13,7 @@ const emit = (data?: unknown, ...errors: OperationError[]): Emission<unknown> =>
 /** Creates the tag for a failed query, and the errors the browser gets from it. */
 const transferErrors = (...errors: OperationError[]) => {
   const tag = createTag(emit(undefined, ...errors), 'error');
-  const revived = readTag(structuredClone(tag));
+  const revived = readTag(structuredClone(tag), () => emit());
   return { tag, revived, errors: revived?.error?.errors ?? [] };
 };
 

@@ -71,25 +71,26 @@ export const createTag = <D>(emission: Emission<D>, from: Tag['from']): Tag => {
  * Finds the emission a tag stands for.
  * @internal
  * @param tag - The tag.
- * @returns The emission, or `undefined` in the browser if its data has to be read from where `from` tells.
+ * @param find - Reads the emission in the browser if its data is not in the tag.
+ * @returns The emission, or `undefined` if `find` has none.
  */
-export const readTag = <D>(tag: Tag): Emission<D> | undefined => {
-  let emission = emissions.get(tag);
+export const readTag = <D>(tag: Tag, find: (tag: Tag) => Emission<D> | undefined): Emission<D> | undefined => {
+  let emission = emissions.get(tag) as Emission<D> | undefined;
+  if (emission) return emission;
 
-  if (!emission && tag.from === 'data') {
-    emission = { key: tag.key, data: tag.data, error: undefined, metadata: undefined };
-    emissions.set(tag, emission);
-  }
-
-  if (!emission && tag.from === 'error') {
+  if (tag.from === 'data') {
+    emission = { key: tag.key, data: tag.data as D, error: undefined, metadata: undefined };
+  } else if (tag.from === 'error') {
     // Solid replaces any other error with a generic one in production, both in the markup and in the page. This one
     // holds nothing but what the tag sends anyway.
     const error = markSafeError(new AggregatedError(tag.errors.map((item) => reviveError(item))));
     emission = { key: tag.key, data: undefined, error, metadata: undefined };
-    emissions.set(tag, emission);
+  } else {
+    emission = find(tag);
   }
 
-  return emission as Emission<D> | undefined;
+  if (emission) emissions.set(tag, emission);
+  return emission;
 };
 
 /**

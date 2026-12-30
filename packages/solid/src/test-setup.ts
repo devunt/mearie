@@ -1,6 +1,7 @@
 import { afterEach, expect } from 'vitest';
 
-const DIAGNOSTIC = /^\[[A-Z_]+\]/;
+// Most of the warnings of Solid start with a code, but the ones on hydration and duplicate copies do not.
+const DIAGNOSTIC = /^(\[[A-Z_]+\]|Hydration |hydrate\(\) |You appear to have multiple instances of Solid)/;
 
 const diagnostics: string[] = [];
 

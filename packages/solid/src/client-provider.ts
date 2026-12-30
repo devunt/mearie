@@ -41,7 +41,9 @@ export const useClient = <TMeta extends SchemaMeta = SchemaMeta>(): Client<TMeta
 };
 
 /**
- * Returns the id that tells the clients of a page apart, which is the same on the server and in the browser.
+ * Returns the id that tells the clients of a page apart. It is the same on the server and in the browser only if the
+ * first provider the client is given to in the browser is created during hydration. Otherwise the client keeps an id
+ * that the server does not know.
  * @internal
  * @param client - The client.
  * @returns The id from the first provider the client was given to, or `undefined` if there was none.

@@ -2,7 +2,7 @@ import { flush } from 'solid-js';
 import { render } from '@solidjs/web';
 import { vi } from 'vitest';
 import type { Artifact, Client, Exchange, Operation, OperationResult } from '@mearie/core';
-import { GraphQLError, cacheExchange, createClient, stringify } from '@mearie/core';
+import { ExchangeError, GraphQLError, cacheExchange, createClient, stringify } from '@mearie/core';
 import { filter, fromPromise, fromValue, makeSubject, merge, mergeMap, pipe, takeUntil } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { scalars, schema } from './test-schema.ts';
@@ -37,8 +37,8 @@ type CreateTestClientOptions = {
 /**
  * Creates a real client whose network is `resolve`.
  * @param options - The options.
- * @param options.resolve - Answers a query or a mutation. As with `httpExchange`, the answer is dropped when the
- * operation is torn down first.
+ * @param options.resolve - Answers a query or a mutation. As with `httpExchange`, a rejection becomes an error result,
+ * and the answer is dropped when the operation is torn down or requested again first.
  * @param options.exchanges - Builds the exchanges around the one that calls `resolve`.
  * @returns The client, and the queries and mutations that reached the network, as `name:variables`.
  */
@@ -61,12 +61,30 @@ export const createTestClient = ({
           requests.push(`${op.artifact.name}:${stringify(op.variables)}`);
 
           const result = resolve(op);
-          const teardown$ = pipe(
+          const answer$ =
+            result instanceof Promise
+              ? fromPromise(
+                  result.catch(
+                    (error: unknown): OperationResult => ({
+                      operation: op,
+                      errors: [
+                        new ExchangeError(error instanceof Error ? error.message : 'Network error', {
+                          exchangeName: 'http',
+                          cause: error,
+                        }),
+                      ],
+                    }),
+                  ),
+                )
+              : fromValue(result);
+
+          // The next operation with the same key is either its teardown or a new request for it.
+          const superseded$ = pipe(
             ops$,
-            filter((other) => other.variant === 'teardown' && other.key === op.key),
+            filter((other) => other.key === op.key),
           );
 
-          return pipe(result instanceof Promise ? fromPromise(result) : fromValue(result), takeUntil(teardown$));
+          return pipe(answer$, takeUntil(superseded$));
         }),
       );
 

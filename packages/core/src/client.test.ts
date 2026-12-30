@@ -241,6 +241,57 @@ describe('variables with dates', () => {
   });
 });
 
+describe('variables with a bigint', () => {
+  const query: Artifact<'query'> = {
+    kind: 'query',
+    name: 'Account',
+    body: '',
+    selections: [{ kind: 'Field', name: 'account', type: 'String', args: { id: { kind: 'variable', name: 'id' } } }],
+    variableDefs: [],
+  };
+
+  const setup = (...exchanges: Exchange[]) =>
+    createClient({
+      schema: { entities: {}, inputs: {}, scalars: {} },
+      exchanges: [
+        ...exchanges,
+        () => ({
+          name: 'server',
+          io: (ops$) =>
+            pipe(
+              ops$,
+              filter((op) => op.variant === 'request'),
+              mergeMap((operation) => {
+                const { id } = operation.variables as { id: unknown };
+                return fromPromise(Promise.resolve({ operation, data: { account: `${typeof id} ${String(id)}` } }));
+              }),
+            ),
+        }),
+      ],
+    });
+
+  it('should cache the data of each value', async () => {
+    const client = setup(cacheExchange());
+
+    expect(await client.query(query, { id: 1n })).toEqual({ account: 'bigint 1' });
+    expect(await client.query(query, { id: 2n })).toEqual({ account: 'bigint 2' });
+    expect(await client.query(query, { id: 1 })).toEqual({ account: 'number 1' });
+    expect(await client.query(query, { id: 1n }, { fetchPolicy: 'cache-only' })).toEqual({ account: 'bigint 1' });
+  });
+
+  it('should not share a request between queries for different values', async () => {
+    const client = setup(dedupExchange());
+
+    const results = await Promise.all([
+      client.query(query, { id: 1n }),
+      client.query(query, { id: 2n }),
+      client.query(query, { id: '1' }),
+    ]);
+
+    expect(results).toEqual([{ account: 'bigint 1' }, { account: 'bigint 2' }, { account: 'string 1' }]);
+  });
+});
+
 describe('Client.mutation()', () => {
   it('should return data on success', async () => {
     const exchange = makeMockExchange(() => ({

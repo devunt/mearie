@@ -15,6 +15,7 @@ import {
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
 type MockQueryWithDate = Artifact<'query', string, unknown, { from: Date }>;
+type MockQueryWithBigInt = Artifact<'query', string, unknown, { id: bigint }>;
 type MockQueryWithIds = Artifact<'query', string, unknown, { ids: string[] }>;
 type MockNamedQuery = Artifact<'query', string, { id: string; name: string }, { id: string }>;
 
@@ -245,6 +246,27 @@ describe('useQuery data ownership', () => {
 
     rerender({ from: '2026-02-01' });
     expect(result.current.data).toEqual({ since: '2026-02-01T00:00:00.000Z' });
+    unmount();
+  });
+
+  it('runs with a bigint in the variables, and again when it changes', () => {
+    const executeQuery = vi.fn((_q: unknown, variables: { id: bigint }) =>
+      fromValue(makeResult({ id: String(variables.id) })),
+    );
+    const client = { executeQuery } as unknown as Client;
+    const { result, rerender, unmount } = renderHookWithProps(
+      (props: { id: bigint }) => useQuery(mockQuery as MockQueryWithBigInt, { id: props.id }),
+      { id: 1n },
+      client,
+    );
+
+    expect(result.current.data).toEqual({ id: '1' });
+
+    rerender({ id: 1n });
+    expect(executeQuery).toHaveBeenCalledTimes(1);
+
+    rerender({ id: 2n });
+    expect(result.current.data).toEqual({ id: '2' });
     unmount();
   });
 

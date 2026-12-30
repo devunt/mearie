@@ -66,6 +66,14 @@ describe('stringify', () => {
   it('should treat a toJSON that is not a function as data', () => {
     expect(stringify({ toJSON: 'a' })).toBe('{"toJSON":"a"}');
   });
+
+  it('should tell a bigint apart from a number and a string', () => {
+    expect(stringify({ ids: [1n, 1, '1', '1n'] })).toBe('{"ids":[1n,1,"1","1n"]}');
+  });
+
+  it('should keep every digit of a bigint', () => {
+    expect(stringify(9_007_199_254_740_993n)).toBe('9007199254740993n');
+  });
 });
 
 describe('deepAssign', () => {

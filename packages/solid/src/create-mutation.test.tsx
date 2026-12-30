@@ -1,9 +1,9 @@
 import { afterEach, describe, it, expect, type Mock } from 'vitest';
-import { Errored, Loading, action, createEffect, createSignal, flush } from 'solid-js';
+import { Errored, Loading, action, createEffect, createMemo, createSignal, flush } from 'solid-js';
 import { render } from '@solidjs/web';
 import type { Artifact, Client, MutationOptions, OperationResult } from '@mearie/core';
 import { AggregatedError, isAggregatedError } from '@mearie/core';
-import { makeSubject } from '@mearie/core/stream';
+import { fromValue, makeSubject } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createMutation, type Mutation } from './create-mutation.ts';
 import { createQuery } from './create-query.ts';
@@ -49,10 +49,11 @@ const describeState = (state: State): string =>
     `error: ${state.error?.errors[0]?.message}`,
   ].join(', ');
 
-/** Shows the state of a mutation on the screen, next to a signal of the app. */
+/** Shows the state of a mutation on the screen, next to a signal and an input of the app. */
 const renderMutation = (client: Client) => {
   const root = document.createElement('div');
   const [note, setNote] = createSignal('old');
+  const [draft, setDraft] = createSignal('');
   let mutation: Mutation<typeof mockMutation> | undefined;
 
   const Host = () => {
@@ -68,20 +69,32 @@ const renderMutation = (client: Client) => {
           <Loading fallback={<p>waiting</p>}>
             <Host />
             <i>{note()}</i>
+            <input value={draft()} onInput={(event) => setDraft(event.currentTarget.value)} />
           </Loading>
         </Errored>
       </ClientProvider>
     ),
     root,
   );
-  cleanups.push(dispose);
+  // Events are delegated to the document.
+  document.body.append(root);
+  cleanups.push(dispose, () => root.remove());
   flush();
 
   const [execute, state] = mutation!;
   const screen = (): string | null => root.querySelector('p')!.textContent;
   const shownNote = (): string | null => root.querySelector('i')!.textContent;
 
-  return { execute, state, screen, shownNote, setNote, dispose };
+  const input = root.querySelector('input')!;
+
+  /** Types at the end of the input, as a user does. */
+  const type = async (text: string): Promise<void> => {
+    input.value += text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+  };
+
+  return { execute, state, screen, shownNote, setNote, input, type, setDraft, dispose };
 };
 
 describe('createMutation', () => {
@@ -103,7 +116,7 @@ describe('createMutation', () => {
     const [execute, state] = result.current;
 
     const promise = execute();
-    flush();
+    await Promise.resolve();
 
     expect(state.loading).toBe(true);
 
@@ -167,7 +180,7 @@ describe('createMutation', () => {
     (client.executeMutation as unknown as Mock).mockReturnValue(newSubject.source);
 
     const promise2 = execute();
-    flush();
+    await Promise.resolve();
 
     expect(state.loading).toBe(true);
     expect(state.error).toBeUndefined();
@@ -229,7 +242,7 @@ describe('createMutation', () => {
     await first;
 
     const second = execute();
-    flush();
+    await Promise.resolve();
     expect(screen()).toBe('loading, data: a, error: undefined');
 
     const rejection = expect(second).rejects.toThrow(AggregatedError);
@@ -250,7 +263,7 @@ describe('createMutation', () => {
     expect(state.metadata).toEqual({ cache: { stale: true } });
 
     const second = execute();
-    flush();
+    await Promise.resolve();
     expect(screen()).toBe('loading, data: undefined, error: undefined');
     expect(state.metadata).toBeUndefined();
 
@@ -354,7 +367,263 @@ describe('createMutation', () => {
     expect(describeState(state)).toBe('idle, data: a, error: undefined');
   });
 
+  it('shows loading one microtask after the call', async () => {
+    const { client } = createCalls();
+    const { execute, state, screen } = renderMutation(client);
+
+    void execute();
+    flush();
+    expect(state.loading).toBe(false);
+
+    await Promise.resolve();
+    expect(state.loading).toBe(true);
+    expect(screen()).toBe('loading, data: undefined, error: undefined');
+  });
+
+  it('shows a result that is there at once by the time the promise settles', async () => {
+    const { client } = createCalls();
+    const { execute, screen } = renderMutation(client);
+
+    (client.executeMutation as unknown as Mock).mockReturnValue(fromValue(makeResult({ id: 'a' })));
+    await execute();
+    expect(screen()).toBe('idle, data: a, error: undefined');
+
+    (client.executeMutation as unknown as Mock).mockReturnValue(fromValue(failure('B failed')));
+    await expect(execute()).rejects.toThrow(AggregatedError);
+    expect(screen()).toBe('idle, data: a, error: B failed');
+  });
+
+  it('keeps the state up to date after unmount', async () => {
+    const { client, answer } = createCalls();
+    const { execute, state, dispose } = renderMutation(client);
+
+    const first = execute();
+    // Before the state had a chance to change.
+    dispose();
+    await tick();
+    expect(describeState(state)).toBe('loading, data: undefined, error: undefined');
+
+    await answer(0, makeResult({ id: 'a' }));
+    await first;
+    expect(describeState(state)).toBe('idle, data: a, error: undefined');
+
+    const rejection = expect(execute()).rejects.toThrow(AggregatedError);
+    await answer(1, failure('B failed'));
+    await rejection;
+    expect(describeState(state)).toBe('idle, data: a, error: B failed');
+  });
+
+  it('can be read as it is while something that depends on it is loading', async () => {
+    const { client, answer } = createCalls();
+    const loaded = Promise.withResolvers<void>();
+    const root = document.createElement('div');
+    let mutation: Mutation<typeof mockMutation> | undefined;
+
+    const Host = () => {
+      mutation = createMutation(mockMutation);
+      const [, state] = mutation;
+      const dependent = createMemo(() => {
+        const text = `${describeState(state)}, ${state.metadata ? 'stale' : 'fresh'}`;
+        return text === 'idle, data: undefined, error: undefined, fresh' ? text : loaded.promise.then(() => text);
+      });
+      return <p>{dependent()}</p>;
+    };
+
+    cleanups.push(
+      render(
+        () => (
+          <ClientProvider client={client}>
+            <Loading fallback="waiting">
+              <Host />
+            </Loading>
+          </ClientProvider>
+        ),
+        root,
+      ),
+    );
+    await tick();
+    const [execute, state] = mutation!;
+
+    const first = execute();
+    await tick();
+    expect(state.loading).toBe(true);
+
+    await answer(0, makeResult({ id: 'a' }, { metadata: { cache: { stale: true } } }));
+    await first;
+    expect(describeState(state)).toBe('idle, data: a, error: undefined');
+    expect(state.metadata).toEqual({ cache: { stale: true } });
+
+    const rejection = expect(execute()).rejects.toThrow(AggregatedError);
+    await answer(1, failure('B failed'));
+    await rejection;
+    expect(describeState(state)).toBe('idle, data: a, error: B failed');
+    expect(state.metadata).toBeUndefined();
+    expect(root.textContent).toBe('idle, data: undefined, error: undefined, fresh');
+
+    loaded.resolve();
+    await tick();
+    expect(root.textContent).toBe('idle, data: a, error: B failed, fresh');
+  });
+
+  it('can be called in the component body', async () => {
+    const { client, answer } = createCalls();
+    let promise: Promise<unknown> | undefined;
+    const { result, dispose } = renderPrimitive(() => {
+      const mutation = createMutation(mockMutation);
+      promise = mutation[0]();
+      return mutation;
+    }, client);
+    cleanups.push(dispose);
+    const [, state] = result.current;
+
+    await tick();
+    expect(state.loading).toBe(true);
+
+    await answer(0, makeResult({ id: 'a' }));
+    expect(await promise).toEqual({ id: 'a' });
+    expect(describeState(state)).toBe('idle, data: a, error: undefined');
+  });
+
+  describe('writes of the app next to a call', () => {
+    it.each(['before', 'after'])('shows a write made %s the call in the same handler', async (order) => {
+      const { client, answer } = createCalls();
+      const { execute, screen, shownNote, setNote } = renderMutation(client);
+
+      if (order === 'before') setNote('new');
+      void execute();
+      if (order === 'after') setNote('new');
+      await tick();
+      expect(shownNote()).toBe('new');
+      expect(screen()).toBe('loading, data: undefined, error: undefined');
+
+      await answer(0, makeResult({ id: 'a' }));
+      expect(screen()).toBe('idle, data: a, error: undefined');
+    });
+
+    it.each(['before', 'after'])('shows a write made %s the call while an older call runs', async (order) => {
+      const { client } = createCalls();
+      const { execute, shownNote, setNote } = renderMutation(client);
+      void execute();
+      await tick();
+
+      if (order === 'before') setNote('new');
+      void execute();
+      if (order === 'after') setNote('new');
+      await tick();
+      expect(shownNote()).toBe('new');
+    });
+
+    it.each([
+      ['before', 'waits for its call'],
+      ['after', 'waits for its call'],
+      ['before', 'goes on'],
+      ['after', 'goes on'],
+    ])('shows a write made %s the call while an action with the same mutation %s', async (order, stage) => {
+      const { client, answer } = createCalls();
+      const { execute, screen, shownNote, setNote } = renderMutation(client);
+      const rest = Promise.withResolvers<void>();
+
+      const save = action(function* () {
+        yield execute();
+        yield rest.promise;
+      })();
+      await tick();
+      if (stage === 'goes on') await answer(0, makeResult({ id: 'a' }));
+
+      if (order === 'before') setNote('new');
+      void execute();
+      if (order === 'after') setNote('new');
+      await tick();
+      expect(shownNote()).toBe('new');
+      expect(screen()).toContain('loading');
+
+      if (stage !== 'goes on') await answer(0, makeResult({ id: 'a' }));
+      rest.resolve();
+      await save;
+    });
+
+    it('shows a write made after the call while an action that began right after an older call goes on', async () => {
+      const { client, answer } = createCalls();
+      const { execute, screen, shownNote, setNote, input, setDraft } = renderMutation(client);
+      const rest = Promise.withResolvers<void>();
+      const fail = async (index: number, call: Promise<unknown>) => {
+        const rejection = expect(call).rejects.toThrow(AggregatedError);
+        await answer(index, failure(`Failure ${index}`));
+        await rejection;
+      };
+      await fail(0, execute());
+
+      // The call clears the error, in the tick that the action begins in.
+      const older = execute();
+      const save = action(function* () {
+        setDraft('saving');
+        yield rest.promise;
+      })();
+      await tick();
+      expect(screen()).toBe('loading, data: undefined, error: undefined');
+      await fail(1, older);
+
+      void execute();
+      setNote('new');
+      await tick();
+      expect(shownNote()).toBe('new');
+      expect(input.value).toBe('');
+
+      rest.resolve();
+      await save;
+      await tick();
+      expect(input.value).toBe('saving');
+    });
+
+    it('clears an input that the user then goes on typing in', async () => {
+      const { client, answer } = createCalls();
+      const { execute, input, type, setDraft } = renderMutation(client);
+      await type('Hello');
+
+      setDraft('');
+      void execute();
+      await tick();
+      expect(input.value).toBe('');
+
+      await type('a');
+      await type('b');
+      expect(input.value).toBe('ab');
+
+      await answer(0, makeResult({ id: 'a' }));
+      expect(input.value).toBe('ab');
+    });
+  });
+
   describe('concurrent calls', () => {
+    it('starts loading once for two calls in the same tick', async () => {
+      const { client, answer } = createCalls();
+      const seen: string[] = [];
+      const { result, dispose } = renderPrimitive(() => {
+        const mutation = createMutation(mockMutation);
+        createEffect(
+          () => describeState(mutation[1]),
+          (state) => void seen.push(state),
+        );
+        return mutation;
+      }, client);
+      cleanups.push(dispose);
+      const [execute] = result.current;
+      await tick();
+
+      void execute();
+      void execute();
+      await tick();
+      await answer(1, makeResult({ id: 'b' }));
+      await answer(0, makeResult({ id: 'a' }));
+
+      expect(seen).toEqual([
+        'idle, data: undefined, error: undefined',
+        'loading, data: undefined, error: undefined',
+        'loading, data: b, error: undefined',
+        'idle, data: b, error: undefined',
+      ]);
+    });
+
     it('stays loading until every concurrent call settles, and reports the last started call', async () => {
       const { client, answer } = createCalls();
       const { execute, screen } = renderMutation(client);
@@ -428,7 +697,7 @@ describe('createMutation', () => {
         setNote('new');
         yield execute();
       })();
-      flush();
+      await Promise.resolve();
 
       expect(screen()).toBe('loading, data: undefined, error: undefined');
       expect(shownNote()).toBe('old');
@@ -544,7 +813,7 @@ describe('createMutation', () => {
       await answer(0, makeResult({ id: 'a' }));
 
       const direct = execute();
-      flush();
+      await Promise.resolve();
       expect(screen()).toBe('loading, data: a, error: undefined');
       await answer(1, makeResult({ id: 'b' }));
       expect(await direct).toEqual({ id: 'b' });
@@ -555,6 +824,46 @@ describe('createMutation', () => {
       await tick();
       expect(screen()).toBe('idle, data: b, error: undefined');
     });
+  });
+
+  it.each(['first', 'second'])('lets the %s of two actions with the same mutation end on its own', async (ending) => {
+    const { client, answer } = createCalls();
+    const { execute, screen, shownNote, setNote, input, setDraft } = renderMutation(client);
+    const rests = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+
+    const first = action(function* () {
+      setNote('first');
+      yield execute();
+      yield rests[0]!.promise;
+    })();
+    await tick();
+    const second = action(function* () {
+      setDraft('second');
+      yield execute();
+      yield rests[1]!.promise;
+    })();
+    await tick();
+    await answer(0, makeResult({ id: 'a' }));
+    await answer(1, makeResult({ id: 'b' }));
+    expect(screen()).toBe('idle, data: b, error: undefined');
+    expect([shownNote(), input.value]).toEqual(['old', '']);
+
+    if (ending === 'first') {
+      rests[0]!.resolve();
+      await first;
+      await tick();
+      expect([shownNote(), input.value]).toEqual(['first', '']);
+    } else {
+      rests[1]!.resolve();
+      await second;
+      await tick();
+      expect([shownNote(), input.value]).toEqual(['old', 'second']);
+    }
+
+    for (const rest of rests) rest.resolve();
+    await Promise.all([first, second]);
+    await tick();
+    expect([shownNote(), input.value]).toEqual(['first', 'second']);
   });
 
   describe('errors that are not from the response', () => {
@@ -593,7 +902,7 @@ describe('createMutation', () => {
       const controller = new AbortController();
 
       const promise = execute({ id: 'x' }, { signal: controller.signal });
-      flush();
+      await Promise.resolve();
       expect(state.loading).toBe(true);
 
       controller.abort();
@@ -680,6 +989,58 @@ describe('createMutation', () => {
       await save;
       await tick();
       expect(screen()).toBe('idle, likes: 2');
+    });
+
+    it('stops loading while a query that depends on the result is still loading', async () => {
+      const root = document.createElement('div');
+      const next = Promise.withResolvers<void>();
+      const { client } = createTestClient({
+        resolve: (operation) =>
+          (operation.variables as { id: string }).id === 'next'
+            ? next.promise.then(() => answerUser(operation))
+            : answerUser(operation),
+      });
+      let mutation: Mutation<typeof LikeUser> | undefined;
+
+      const Host = () => {
+        mutation = createMutation(LikeUser);
+        const [, state] = mutation;
+        const query = createQuery(GetUser, () => ({ id: state.data ? 'next' : 'x' }));
+        return (
+          <>
+            <b>{state.loading ? 'loading' : 'idle'}</b>
+            <p>{`likes: ${state.data?.likeUser.likes}`}</p>
+            <i>{query.data.user?.id}</i>
+          </>
+        );
+      };
+
+      cleanups.push(
+        render(
+          () => (
+            <ClientProvider client={client}>
+              <Loading fallback="waiting">
+                <Host />
+              </Loading>
+            </ClientProvider>
+          ),
+          root,
+        ),
+      );
+      await tick();
+
+      const [execute, state] = mutation!;
+      await execute({ id: 'x' });
+      expect(state.data?.likeUser.likes).toBe(7);
+      await tick();
+      // Solid does not show a value next to what was derived from the previous one.
+      const shown = () => [...root.children].map((element) => element.textContent);
+      expect(shown()).toEqual(['idle', 'likes: undefined', 'x']);
+
+      next.resolve();
+      await tick();
+      await tick();
+      expect(shown()).toEqual(['idle', 'likes: 7', 'next']);
     });
 
     it('gives class scalars as they are', async () => {

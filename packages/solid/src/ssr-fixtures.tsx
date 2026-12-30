@@ -136,12 +136,12 @@ const NextUser = (props: { id: string }) => {
   return <p>{`${query.data.user?.name}, ${next.data.user?.id} likes: ${next.data.user?.likes}`}</p>;
 };
 
-/** Creates a mutation before its query, and calls it while the server renders. */
-const LikedUser = (props: { id: string }) => {
+/** Creates a mutation before its query, and calls it while the server renders, and if asked to in the browser, too. */
+const LikedUser = (props: { id: string; onCreation?: boolean }) => {
   const [likeUser, state] = createMutation(LikeUser);
   const query = createQuery(GetUser, () => ({ id: props.id }));
   controls.like = () => likeUser({ id: props.id });
-  if (isServer) void controls.like().then(() => {});
+  if (isServer || props.onCreation) void controls.like().then(() => {});
 
   return <p>{`${query.data.user?.name} likes: ${query.data.user?.likes}${state.loading ? ' liking' : ''}`}</p>;
 };
@@ -557,6 +557,16 @@ export const fixtures = {
       <ClientProvider client={props.clients[0]!}>
         <Boundary name="a">
           <LikedUser id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x', 'LikeUser:x']],
+  },
+  'mutation on creation': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LikedUser id="x" onCreation />
         </Boundary>
       </ClientProvider>
     ),

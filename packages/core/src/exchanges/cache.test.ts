@@ -3794,4 +3794,133 @@ describe('cacheExchange', () => {
       expect(readColor()).toEqual({ color: 'blue' });
     });
   });
+
+  describe('full reads while patches wait', () => {
+    const key: Selection[] = ['__typename', 'id'].map((name) => ({ kind: 'Field', name, type: 'String' }));
+    const users = (...selections: Selection[]): Selection => ({
+      kind: 'Field',
+      name: 'users',
+      type: 'User',
+      array: true,
+      selections: [...key, ...selections],
+    });
+    const posts: Selection = { kind: 'Field', name: 'posts', type: 'Post', array: true, selections: key };
+    const list = (__typename: string, ...ids: string[]) => ids.map((id) => ({ __typename, id }));
+
+    /** A client whose server only answers when it is told to. */
+    const createServer = () => {
+      const { source, next } = makeSubject<OperationResult>();
+      const requests = new Map<string, Operation>();
+      const server: Exchange = () => ({
+        name: 'server',
+        io: (ops$) => {
+          pipe(
+            ops$,
+            subscribe({
+              next: (operation) => {
+                if (operation.variant === 'request') requests.set(operation.artifact.name, operation);
+              },
+            }),
+          );
+          return source;
+        },
+      });
+      const testClient = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), server] });
+
+      return {
+        testClient,
+        answer: (name: string, data: unknown) => next({ operation: requests.get(name)!, data, errors: [] }),
+        write: (selections: Selection[], data: unknown) =>
+          next({ operation: makeTestOperation({ kind: 'mutation', name: 'Write', selections }), data, errors: [] }),
+      };
+    };
+
+    const query = (name: string, ...selections: Selection[]): Artifact<'query'> => ({
+      kind: 'query',
+      name,
+      body: '',
+      selections,
+    });
+
+    const watch = (source: Source<OperationResult>, onResult?: () => void) => {
+      const watched: { data: unknown } = { data: undefined };
+      pipe(
+        source,
+        subscribe({
+          next: ({ data, metadata }) => {
+            const patches = metadata?.cache?.patches;
+            watched.data = patches ? applyPatchesImmutable(watched.data, patches) : data;
+            onResult?.();
+          },
+        }),
+      );
+      return watched;
+    };
+
+    it('should not apply a change twice to a query whose first result arrives after a callback threw', async () => {
+      const { testClient, answer, write } = createServer();
+      let failing = false;
+      watch(testClient.executeQuery(query('First', users()), {}), () => {
+        if (failing) throw new Error('callback');
+      });
+      const second = watch(testClient.executeQuery(query('Second', users()), {}));
+      await Promise.resolve();
+      answer('First', { users: list('User', '1') });
+
+      failing = true;
+      expect(() => write([users()], { users: list('User', '1', '2') })).toThrow('callback');
+      failing = false;
+      answer('Second', { users: list('User', '1', '2') });
+      write([users()], { users: list('User', '1', '2', '3') });
+
+      expect(second.data).toEqual({ users: list('User', '1', '2', '3') });
+    });
+
+    it('should not apply a change twice to a query whose first result arrives in a callback of another query', async () => {
+      const { testClient, answer, write } = createServer();
+      let answered = true;
+      watch(testClient.executeQuery(query('First', users()), {}), () => {
+        if (answered) return;
+        answered = true;
+        answer('Second', { users: list('User', '1', '2') });
+      });
+      const second = watch(testClient.executeQuery(query('Second', users()), {}));
+      await Promise.resolve();
+      answer('First', { users: list('User', '1') });
+
+      answered = false;
+      write([users()], { users: list('User', '1', '2') });
+
+      expect(second.data).toEqual({ users: list('User', '1', '2') });
+    });
+
+    it('should not apply a change twice to a fragment list if a callback invalidates one of its items', async () => {
+      const { testClient, answer, write } = createServer();
+      const user = (id: string, ...postIds: string[]) => ({ __typename: 'User', id, posts: list('Post', ...postIds) });
+      const fragment = [...key, posts];
+      const spread: Selection = { kind: 'FragmentSpread', name: 'UserPosts', selections: fragment };
+      const parent = watch(testClient.executeQuery(query('Users', users(spread)), {}));
+      await Promise.resolve();
+      answer('Users', { users: [user('1', '1'), user('2', '1')] });
+
+      let invalidated = true;
+      watch(testClient.executeQuery(query('Other', users(posts)), {}), () => {
+        if (invalidated) return;
+        invalidated = true;
+        testClient.extension('cache').invalidate({ __typename: 'User', id: '1' });
+      });
+      const items = watch(
+        testClient.executeFragment(
+          { kind: 'fragment', name: 'UserPosts', body: '', selections: fragment },
+          (parent.data as { users: FragmentRefs<'UserPosts'>[] }).users,
+        ),
+      );
+      await Promise.resolve();
+
+      invalidated = false;
+      write([users(posts)], { users: [user('1', '1', '2'), user('2', '1', '2')] });
+
+      expect(items.data).toEqual([user('1', '1', '2'), user('2', '1', '2')]);
+    });
+  });
 });

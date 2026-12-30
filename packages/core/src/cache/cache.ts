@@ -522,6 +522,17 @@ export class Cache {
   }
 
   /**
+   * Drops the pending patches of a subscription. A full read of the cache has their changes already.
+   * @internal
+   */
+  dropPending(subId: number): void {
+    const sub = this.#subscriptions.get(subId);
+    if (sub) {
+      sub.pending = [];
+    }
+  }
+
+  /**
    * Extracts a serializable snapshot of the cache storage.
    */
   extract(): CacheSnapshot {

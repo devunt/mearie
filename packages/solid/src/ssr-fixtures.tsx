@@ -13,7 +13,7 @@ import { pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createFragment } from './create-fragment.ts';
 import { createQuery } from './create-query.ts';
-import { GetUser, GetUserCard, GetUserCards, GetUserLikes, Money, UserCard } from './test-schema.ts';
+import { GetUser, GetUserCard, GetUserCards, GetUserLikes, Money, RequiredCard, UserCard } from './test-schema.ts';
 import { createTestClient } from './test-utils.tsx';
 
 type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
@@ -154,6 +154,16 @@ const CardOwner = (props: { id: string }) => {
   return <Card user={query.data.user} />;
 };
 
+const RequiredCardOwner = (props: { id: string }) => {
+  const query = createQuery(GetUserCard, () => ({ id: props.id }));
+  const card = createFragment(
+    RequiredCard,
+    () => query.data.user as unknown as FragmentRefs<'RequiredCard'> | undefined,
+  );
+
+  return <p>{`${card.data?.name} likes: ${card.data?.likes}`}</p>;
+};
+
 const Cards = (props: { users: FragmentRefs<'UserCard'>[] }) => {
   const cards = createFragment(UserCard, () => props.users);
 
@@ -245,7 +255,7 @@ const Failing = (props: { client: Client } & Policy) => (
 /** Answers with the user that has the requested id. A group consists of the user with its id and another one. */
 export const answerUser = (
   operation: RequestOperation,
-  user: { name?: string; likes?: number } = {},
+  user: { name?: string | null; likes?: number } = {},
 ): OperationResult => {
   const { id } = operation.variables as { id: string };
   if (operation.artifact.name === 'GetUserCards') {
@@ -397,6 +407,26 @@ export const fixtures = {
       </ClientProvider>
     ),
     steps: [['GetUser:x']],
+  },
+  // The user has no name.
+  'error required fragment': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Errored
+          fallback={(error, reset) => {
+            caught.error = error();
+            controls.reset = reset;
+            return <p>{describeError(error())}</p>;
+          }}
+        >
+          <Boundary name="a">
+            <RequiredCardOwner id="x" />
+          </Boundary>
+        </Errored>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x']],
+    answer: (operation) => answerUser(operation, { name: null }),
   },
   // The card is hydrated with the last chunk. The user y is on the page as well, so that the server sends it.
   'late card': {

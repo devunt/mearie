@@ -142,6 +142,19 @@ export const UserCard: Artifact<'fragment', 'UserCard', User> = {
   selections: userCardSelections,
 };
 
+/** Shows the user of a `UserCard`, too, but fails if there is no name. */
+export const RequiredCard: Artifact<'fragment', 'RequiredCard', Pick<User, '__typename' | 'id' | 'name' | 'likes'>> = {
+  kind: 'fragment',
+  name: 'RequiredCard',
+  body: 'fragment RequiredCard on User { __typename id name @required(action: THROW) likes }',
+  selections: [
+    typename,
+    id,
+    { ...name, nullable: true, directives: [{ name: 'required', args: { action: 'THROW' } }] },
+    likes,
+  ],
+};
+
 const userCardSpread: Selection = { kind: 'FragmentSpread', name: 'UserCard', selections: userCardSelections };
 
 type UserCardRef = Pick<User, '__typename' | 'id'> & FragmentRefs<'UserCard'>;

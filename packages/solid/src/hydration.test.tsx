@@ -812,6 +812,41 @@ describe('server errors', () => {
     expect(texts()).toEqual(['Name of x', 'Name of gone likes: 8 balance: 100']);
   });
 
+  it('hydrates a @required violation in a fragment into the error boundary, and follows the cache', async () => {
+    let name: string | null = null;
+    const { render, serverText, client, requests, root } = await openFinished('error required fragment', {
+      resolve: (operation) => answerUser(operation, { name }),
+    });
+    const text = "failed: 1 error(s) occurred, Required field '.name' is null";
+    expect(serverText).toBe(text);
+    expect(render.errors).toEqual([text]);
+    expect(render.activeOperations).toBe(0);
+    expect(root.textContent).toBe(text);
+    expect(isExchangeError((caught.error as AggregatedError).errors[0], 'required')).toBe(true);
+    expect(requests).toEqual([]);
+
+    controls.reset();
+    await tick();
+    expect(root.textContent).toBe(text);
+
+    name = 'Repaired';
+    await client.query(GetUserCard, { id: 'x' }, { fetchPolicy: 'network-only' });
+    await tick();
+    expect(root.textContent).toBe('Repaired likes: 7');
+  });
+
+  it('replaces a @required violation from the server with what the browser held before hydration', async () => {
+    const page = await open('error required fragment');
+    await page.feedAll();
+    const { client } = createBrowserClient();
+    await client.query(GetUserCard, { id: 'x' });
+
+    const root = page.hydrate(client);
+    await tick();
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 7');
+  });
+
   it('sends only the message of errors other than GraphQL errors', async () => {
     const { render, root } = await openFinished('exchange error');
 

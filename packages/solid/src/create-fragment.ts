@@ -1,18 +1,28 @@
 import { createMemo, createProjection, createUniqueId, from, untrack, type Accessor } from 'solid-js';
 import { isServer, markSafeError } from '@solidjs/web';
-import type { Artifact, Client, DataOf, FragmentOptions, FragmentRefs, OperationResult } from '@mearie/core';
+import type {
+  Artifact,
+  Client,
+  DataOf,
+  FragmentOptions,
+  FragmentRefs,
+  ObserverState,
+  OperationResult,
+} from '@mearie/core';
 import {
+  AggregatedError,
   acceptResult,
   applyPatchesImmutable,
   computeObserverKey,
   initObserverState,
+  isExchangeError,
   readRefIdentity,
   reduceFragmentResult,
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { getReplica, matchRendered, sendRendered } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
-import { itemKey, keepScalars, type Emission } from './emission.ts';
+import { itemKey, keepScalars, shouldThrow, type Emission } from './emission.ts';
 
 export type CreateFragmentOptions = FragmentOptions;
 
@@ -47,6 +57,17 @@ type CreateFragmentFn = {
     fragmentRef: Accessor<FragmentRefs<T['name']> | null | undefined>,
     options?: Accessor<CreateFragmentOptions>,
   ): OptionalFragment<T>;
+};
+
+const reduceResult = (state: ObserverState<unknown>, key: string, result: OperationResult): ObserverState<unknown> => {
+  const next = reduceFragmentResult(state, key, result, { applyPatches: applyPatchesImmutable });
+  const violations = result.errors?.filter((item) => isExchangeError(item, 'required')) ?? [];
+  if (violations.length === 0) return next;
+
+  // Core leaves all errors of a fragment out. Only these are passed on, as Solid writes what is marked as safe into the
+  // page with all its details, and replaces any other error with a generic one in production.
+  const error = markSafeError(new AggregatedError(violations));
+  return { ...next, emission: { key, data: next.emission?.data, error, metadata: result.metadata } };
 };
 
 export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>>(
@@ -89,17 +110,18 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
       });
 
     // The cache does not answer at all for a single ref whose data is missing, and waiting for it would never end. The
-    // error of this memo reaches every reader, and resetting the error boundary runs it again. Solid would replace the
-    // message in production.
+    // error of this memo reaches every reader, and resetting the error boundary runs it again. A violation of
+    // `@required` is an answer, though, which the next one from the cache may repair, so it is passed on.
     const read = (source: Client): Emission<unknown> => {
       if (key === null) return { key: '', data: null, error: undefined, metadata: undefined };
 
-      let answer: Partial<OperationResult> = {};
-      execute(source, (value) => {
-        answer = value;
+      let state = initObserverState<unknown>();
+      execute(source, (operationResult) => {
+        state = reduceResult(state, key, operationResult);
       })();
-      if (answer.data === undefined) throw markSafeError(new Error('Fragment data not found'));
-      return { key, data: answer.data, error: undefined, metadata: answer.metadata };
+      const { emission } = state;
+      if (emission?.data === undefined) throw markSafeError(new Error('Fragment data not found'));
+      return emission;
     };
 
     if (isServer) {
@@ -134,7 +156,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
       if (key === null) return () => {};
 
       return execute(client, (operationResult) => {
-        state = reduceFragmentResult(state, key, operationResult, { applyPatches: applyPatchesImmutable });
+        state = reduceResult(state, key, operationResult);
         pass();
       });
     });
@@ -142,7 +164,10 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
 
   const store = createProjection<{ data: unknown }>(
     () => {
-      const { data } = result();
+      const emission = result();
+      if (shouldThrow(emission)) throw emission.error!;
+
+      const { data } = emission;
       keepScalars(data);
       return { data };
     },

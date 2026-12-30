@@ -14,13 +14,22 @@ import {
 } from 'solid-js';
 import { isSafeError, render, type JSX } from '@solidjs/web';
 import { fromValue, makeSubject, pipe, tap, type Sink, type Subscription } from '@mearie/core/stream';
-import type { Artifact, Client, DataOf, Exchange, FragmentRefs, OperationResult, VariablesOf } from '@mearie/core';
-import { cacheExchange } from '@mearie/core';
+import type {
+  AggregatedError,
+  Artifact,
+  Client,
+  DataOf,
+  Exchange,
+  FragmentRefs,
+  OperationResult,
+  VariablesOf,
+} from '@mearie/core';
+import { cacheExchange, isAggregatedError, isExchangeError } from '@mearie/core';
 import { ClientProvider } from './client-provider.ts';
 import { createFragment } from './create-fragment.ts';
 import { createQuery } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
-import { GetCredits, GetUserCard, GetUserCards, LikeUser, Money, UserCard } from './test-schema.ts';
+import { GetCredits, GetUserCard, GetUserCards, LikeUser, Money, RequiredCard, UserCard } from './test-schema.ts';
 import { createMockClient, createTestClient, makeResult, mockFragment, renderPrimitive, tick } from './test-utils.tsx';
 
 const FragmentRefKey = '__fragmentRef' as const;
@@ -89,6 +98,23 @@ describe('createFragment', () => {
 
     expect(() => result.current.data).toThrow('Fragment data not found');
     dispose();
+  });
+
+  it('should leave out errors other than violations of @required, which may carry details of the server', () => {
+    const errors = [{ message: 'Bad gateway at 10.0.0.1' }];
+    const read = (data: unknown) => {
+      const { client } = createSyncFragmentClient(makeResult(data, { errors }));
+      const { result, dispose } = renderPrimitive(
+        () => createFragment(mockFragment, () => createFragmentRef()),
+        client,
+      );
+      cleanups.push(dispose);
+      return result.current.data;
+    };
+
+    expect(read({ id: '1' })).toEqual({ id: '1' });
+    // eslint-disable-next-line unicorn/no-useless-undefined
+    expect(() => read(undefined)).toThrow('Fragment data not found');
   });
 
   it('should update on patch-based changes', async () => {
@@ -1061,6 +1087,111 @@ describe('createFragment with a real cache', () => {
     await write(GetUserCard, { id: '1' }, { user: createUser('1') });
     expect(result.current.data).toEqual({ name: 'Name of 1' });
     dispose();
+  });
+
+  describe('with @required(THROW)', () => {
+    const refs = (...ids: string[]) => ids.map((id) => createCardRef(id) as unknown as FragmentRefs<'RequiredCard'>);
+    const noName = { name: null as unknown as string };
+    const showName = (data: DataOf<typeof RequiredCard>) => `${data.name} likes: ${data.likes}`;
+
+    const views = {
+      'a single ref': () => {
+        const card = createFragment(RequiredCard, () => refs('1')[0]!);
+        return <p>{showName(card.data)}</p>;
+      },
+      'a list': () => {
+        const cards = createFragment(RequiredCard, () => refs('2', '1'));
+        return <p>{cards.data.map((card) => showName(card)).join(', ')}</p>;
+      },
+    };
+    const shown = { 'a single ref': '', 'a list': 'Name of 2 likes: 1, ' };
+
+    const createUsers = async () => {
+      const server = createServer();
+      const writeUser = (id: string, fields?: Parameters<typeof createUser>[1]) =>
+        server.write(GetUserCard, { id }, { user: createUser(id, fields) });
+      await writeUser('2');
+      return { ...server, writeUser };
+    };
+
+    const expectViolation = (error: unknown) => {
+      expect(isAggregatedError(error)).toBe(true);
+      expect((error as AggregatedError).errors.map((item) => isExchangeError(item, 'required'))).toEqual([true]);
+      expect((error as AggregatedError).errors[0]!.message).toContain("name' is null");
+      // Otherwise, Solid would replace it with a generic one on the server in production.
+      expect(isSafeError(error)).toBe(true);
+    };
+
+    it.each(['a single ref', 'a list'] as const)('fails on creation until an update repairs it: %s', async (view) => {
+      const { client, active, like, writeUser } = await createUsers();
+      await writeUser('1', noName);
+
+      const page = openPage(client, views[view]);
+      expect(page.root.textContent).toBe('failed');
+      expect(page.fallbacks).toBe(0);
+      expectViolation(page.error);
+      expect(active.size).toBe(1);
+
+      await like('1', 2);
+      expect(page.root.textContent).toBe('failed');
+
+      await writeUser('1', { name: 'Repaired', likes: 3 });
+      expect(page.root.textContent).toBe(`${shown[view]}Repaired likes: 3`);
+
+      await like('1', 4);
+      expect(page.root.textContent).toBe(`${shown[view]}Repaired likes: 4`);
+      expect(active.size).toBe(1);
+
+      page.dispose();
+      expect(active.size).toBe(0);
+    });
+
+    it.each(['a single ref', 'a list'] as const)('fails when an update takes the field away: %s', async (view) => {
+      const { client, active, writeUser } = await createUsers();
+      await writeUser('1');
+
+      const page = openPage(client, views[view]);
+      expect(page.root.textContent).toBe(`${shown[view]}Name of 1 likes: 1`);
+
+      await writeUser('1', noName);
+      expect(page.root.textContent).toBe('failed');
+      expectViolation(page.error);
+      expect(active.size).toBe(1);
+
+      await writeUser('1', { name: 'Repaired', likes: 3 });
+      expect(page.root.textContent).toBe(`${shown[view]}Repaired likes: 3`);
+      expect(page.fallbacks).toBe(0);
+    });
+
+    it.each(['a single ref', 'a list'] as const)('fails again when it is reset without a repair: %s', async (view) => {
+      const { client, active, writeUser } = await createUsers();
+      await writeUser('1', noName);
+      const page = openPage(client, views[view]);
+
+      page.reset();
+      await tick();
+      expect(page.root.textContent).toBe('failed');
+      expectViolation(page.error);
+      expect(active.size).toBe(1);
+
+      await writeUser('1');
+      page.reset();
+      await tick();
+      expect(page.root.textContent).toBe(`${shown[view]}Name of 1 likes: 1`);
+      expect(active.size).toBe(1);
+    });
+
+    it('does not throw when nothing reads the data', async () => {
+      const { client, writeUser } = await createUsers();
+      await writeUser('1', noName);
+
+      const page = openPage(client, () => {
+        createFragment(RequiredCard, () => refs('1')[0]!);
+        return <p>page</p>;
+      });
+      await tick();
+      expect(page.root.textContent).toBe('page');
+    });
   });
 
   it('passes the options on', () => {

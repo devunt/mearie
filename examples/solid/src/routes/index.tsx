@@ -2,7 +2,18 @@ import { useLocation, useSearchParams } from '@solidjs/router';
 import { createQuery, createSubscription, type AggregatedError, type DataOf } from '@mearie/solid';
 import { graphql } from '$mearie';
 import type { ReviewUpdates, Movies } from '$mearie';
-import { createMemo, createSignal, isPending, Errored, For, Loading, onCleanup, Show, snapshot } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  isPending,
+  Errored,
+  For,
+  Loading,
+  onCleanup,
+  Show,
+  snapshot,
+} from 'solid-js';
 import { MovieCard } from '../components/movie-card.tsx';
 import { Card } from '../components/card.tsx';
 import { Button } from '../components/button.tsx';
@@ -32,6 +43,7 @@ export default function HomePage() {
 
   const [cursor, setCursor] = createSignal<string | undefined>(undefined);
   const [earlierMovies, setEarlierMovies] = createSignal<MovieNode[]>([]);
+  const [isRetrying, setIsRetrying] = createSignal(false);
   const [activities, setActivities] = createSignal<ActivityItem[]>([]);
   const [reviewError, setReviewError] = createSignal<AggregatedError | undefined>(undefined);
 
@@ -132,7 +144,7 @@ export default function HomePage() {
   const allMovies = createMemo(() => {
     const earlier = earlierMovies();
     const earlierIds = new Set(earlier.map((movie) => movie.id));
-    // Data of a query cannot be read anymore once the query fails, not even what was kept of it. A snapshot can.
+    // If the next page fails, nothing of this query can be read, not even the movies kept from it. A snapshot can.
     const current = moviesResult.data.movies.edges.map((edge) => snapshot(edge.node));
     return [...earlier, ...current.filter((movie) => !earlierIds.has(movie.id))];
   });
@@ -148,12 +160,27 @@ export default function HomePage() {
     }
   };
 
+  const handleRetry = async (reset: () => void) => {
+    setIsRetrying(true);
+    try {
+      // `reset` renders the list again, but only `refetch` requests it again.
+      await moviesResult.refetch();
+      reset();
+    } catch {
+      // The error stays on the screen.
+    } finally {
+      setIsRetrying(false);
+    }
+  };
+
   // Search once the user stops typing, not for every letter.
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   const handleSearch = (value: string) => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => setSearchParams({ q: value || undefined }), 300);
   };
+  // Going back or forward drops what was typed, so it must not be searched for afterwards.
+  createEffect(searchQuery, () => clearTimeout(searchTimer));
   onCleanup(() => clearTimeout(searchTimer));
 
   const formatTime = (date: Date) => {
@@ -206,13 +233,7 @@ export default function HomePage() {
                         <div class="space-y-3">
                           <h3 class="text-sm font-semibold text-neutral-950">Error</h3>
                           <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
-                          <Button
-                            onClick={() => {
-                              // `reset` renders the list again, but only `refetch` requests it again.
-                              void moviesResult.refetch();
-                              reset();
-                            }}
-                          >
+                          <Button onClick={() => void handleRetry(reset)} disabled={isRetrying()}>
                             <RefreshCw class="w-3 h-3 mr-1.5" />
                             Retry
                           </Button>
@@ -258,16 +279,16 @@ export default function HomePage() {
                 <p class="text-sm text-neutral-600">Showing results for "{searchQuery()}"</p>
               </div>
 
-              <Errored
-                fallback={(error) => (
-                  <Card class="bg-red-50 border-red-200">
-                    <h3 class="text-sm font-semibold text-neutral-950 mb-3">Error</h3>
-                    <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
-                  </Card>
-                )}
-              >
-                {/* Without `on`, the previous screen would stay until the results of the new query are there. */}
-                <Loading on={searchQuery()} fallback={<p class="text-sm text-neutral-500">Searching...</p>}>
+              {/* `on` shows the fallback for every new query. `<Errored>` is inside, so that no error outlives its query. */}
+              <Loading on={searchQuery()} fallback={<p class="text-sm text-neutral-500">Searching...</p>}>
+                <Errored
+                  fallback={(error) => (
+                    <Card class="bg-red-50 border-red-200">
+                      <h3 class="text-sm font-semibold text-neutral-950 mb-3">Error</h3>
+                      <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
+                    </Card>
+                  )}
+                >
                   <Show
                     when={searchResult.data?.search.length}
                     fallback={
@@ -333,8 +354,8 @@ export default function HomePage() {
                       </Show>
                     </div>
                   </Show>
-                </Loading>
-              </Errored>
+                </Errored>
+              </Loading>
             </div>
           </Show>
         </div>

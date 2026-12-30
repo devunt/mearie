@@ -93,6 +93,14 @@ export default function MovieDetailPage() {
     `),
   );
 
+  const handleLikeError = (error: unknown) => {
+    console.error('Like mutation error:', error);
+  };
+
+  const handleDislikeError = (error: unknown) => {
+    console.error('Dislike mutation error:', error);
+  };
+
   const movie = () => result.data.movie;
   const cast = () => movie()?.credits.filter((c) => c.__typename === 'Cast') || [];
   const crew = () => movie()?.credits.filter((c) => c.__typename === 'Crew') || [];
@@ -166,7 +174,7 @@ export default function MovieDetailPage() {
 
                         <div class="flex items-center gap-0.5 border border-neutral-200 bg-white overflow-hidden">
                           <button
-                            onClick={() => likeMovie({ movieId: movieId() })}
+                            onClick={() => likeMovie({ movieId: movieId() }).catch(handleLikeError)}
                             class="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
                             aria-label="Like movie"
                           >
@@ -175,7 +183,7 @@ export default function MovieDetailPage() {
                           </button>
                           <div class="w-px h-6 bg-neutral-200" />
                           <button
-                            onClick={() => dislikeMovie({ movieId: movieId() })}
+                            onClick={() => dislikeMovie({ movieId: movieId() }).catch(handleDislikeError)}
                             class="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
                             aria-label="Dislike movie"
                           >

@@ -24,7 +24,7 @@ Some things behave differently:
 - A failed request leaves the page as it is if there is data for the current variables. If this happens to a request that you did not start with `refetch()`, only an exchange can tell you. If a request for new variables fails, `<Errored>` replaces the previous data.
 - When `skip` ends, the page shows this together with the first result. Before, it showed at once, with `loading` set.
 - If mutation calls overlap, `loading` stays `true` until all of them have finished, and `data` and `error` belong to the call that started last. Before, the call that finished first set `loading` to `false`.
-- A field with `@required(action: THROW)` that is null goes to `<Errored>`, also in a fragment, where the error was left out before.
+- A field with `@required(action: THROW)` that is null goes to `<Errored>`, also in a fragment, where the error was left out before. If the server sent an error for the field as well, this is a failed request, and earlier data for the current variables stays on the page.
 - `createFragment` with a list throws `Fragment data not found` if the data of one item is missing. Before, `data` was `null`, although its type is a list.
 - A query with `fetchPolicy: 'cache-only'` in its options goes to `<Errored>` if its data is not in the cache. Before, `data` was `null`, although its type does not allow that. It still is if `cache-only` is the default of `cacheExchange`.
 - Within `onData`, `subscription.data` is still the previous event. Use the argument instead.

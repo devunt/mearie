@@ -193,7 +193,7 @@ export const UserProfile: Component<UserProfileProps> = (props) => {
 
 :::
 
-With the Vite plugin, TypeScript types are generated as you save. No separate type generation step needed. In Next.js, run `mearie generate` after each change, as described in [Setup](/getting-started/setup#next-js).
+With the Vite plugin, TypeScript types are generated as you save. No separate type generation step needed. In Next.js, run `npx mearie generate` after each change, as described in [Setup](/getting-started/setup#next-js).
 
 ## Write a Mutation
 

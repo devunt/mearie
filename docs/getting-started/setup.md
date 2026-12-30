@@ -23,7 +23,7 @@ export default defineConfig({
 
 For Next.js, see [below](#next-js).
 
-Mearie writes the generated files to the `.mearie` folder. Add it to your `.gitignore`, as each build generates it again.
+Mearie writes the generated files to the `.mearie` folder. Add it to your `.gitignore`, as each build generates it again. On a fresh clone, run `npx mearie generate` before a type check, for example in CI.
 
 ::: tip
 By default, Mearie looks for `./schema.graphql` relative to your `vite.config.ts`, or to the folder you run `mearie generate` in. For custom schema locations or advanced configuration, see [Codegen Config](/config/codegen).
@@ -65,7 +65,7 @@ import './.mearie/graphql.d.ts';
 Start each file that imports from `@mearie/react` with `'use client'`. This includes the file that renders `ClientProvider`, so put it in a component of its own and use that component in your root layout.
 
 ::: warning
-The CLI does not watch your files. Run `mearie generate` again each time you change a query or the schema, also while `next dev` is running. Until then, the changed query fails.
+The CLI does not watch your files. Run `npx mearie generate` again each time you change a query or the schema, also while `next dev` is running. Until then, the changed query fails.
 :::
 
 ## Add Type Reference

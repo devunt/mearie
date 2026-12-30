@@ -235,7 +235,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   });
                 }
                 if (shouldRefetchStaleQuery(op)) {
-                  refetch$.next(op);
+                  // The operation may be a retry of an earlier request. This request is a new one, with all its attempts.
+                  refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
                 }
               }
             };
@@ -291,6 +292,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         const teardown$ = pipe(
           ops$,
           filter((op) => op.variant === 'teardown'),
+          // A mutation that is torn down before its result gets none, so its optimistic response is removed here.
+          tap((op) => cache.removeOptimistic(op.key)),
         );
 
         const forward$ = pipe(

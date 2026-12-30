@@ -2,7 +2,7 @@
 
 Build-time codegen and tooling for Mearie GraphQL client.
 
-This package provides build plugins (Vite, Next.js) and code generation tools
+This package provides a Vite plugin, a CLI and code generation tools
 that extract GraphQL queries from your source code and generate TypeScript types
 at build time.
 
@@ -12,8 +12,8 @@ at build time.
 npm install -D mearie
 ```
 
-This package provides build-time code generation and build plugins (Vite,
-Next.js) for automatic TypeScript type generation from GraphQL operations.
+This package provides build-time code generation, a Vite plugin and a CLI for
+automatic TypeScript type generation from GraphQL operations.
 For runtime functionality, install a framework-specific package like
 [@mearie/react](https://www.npmjs.com/package/@mearie/react),
 [@mearie/vue](https://www.npmjs.com/package/@mearie/vue),
@@ -33,15 +33,14 @@ export default defineConfig({
 });
 ```
 
-Or for Next.js, add to your `next.config.js`:
+For Next.js and other tools, run the CLI before your build:
 
-```javascript
-import withMearie from 'mearie/next';
-
-export default withMearie({
-  // Your Next.js config
-});
+```bash
+npx mearie generate
 ```
+
+See the [setup guide](https://mearie.dev/getting-started/setup#next-js) for the
+rest of the Next.js setup.
 
 For framework-specific runtime usage, see [@mearie/react](https://www.npmjs.com/package/@mearie/react),
 [@mearie/vue](https://www.npmjs.com/package/@mearie/vue),

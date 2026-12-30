@@ -51,6 +51,29 @@ describe('stringify', () => {
     const obj = { a: null, b: undefined, c: 0, d: false, e: '' };
     expect(stringify(obj)).toBe('{"a":null,"c":0,"d":false,"e":""}');
   });
+
+  it('should stringify values with toJSON as JSON.stringify does', () => {
+    const from = new Date('2026-01-01');
+    const invalid = new Date(Number.NaN);
+    expect(stringify({ range: [from], invalid })).toBe(JSON.stringify({ invalid, range: [from] }));
+  });
+
+  it('should sort the keys of an object that toJSON returns', () => {
+    const point = { toJSON: () => ({ y: 1, x: 2 }) };
+    expect(stringify(point)).toBe('{"x":2,"y":1}');
+  });
+
+  it('should treat a toJSON that is not a function as data', () => {
+    expect(stringify({ toJSON: 'a' })).toBe('{"toJSON":"a"}');
+  });
+
+  it('should tell a bigint apart from a number and a string', () => {
+    expect(stringify({ ids: [1n, 1, '1', '1n'] })).toBe('{"ids":[1n,1,"1","1n"]}');
+  });
+
+  it('should keep every digit of a bigint', () => {
+    expect(stringify(9_007_199_254_740_993n)).toBe('9007199254740993n');
+  });
 });
 
 describe('deepAssign', () => {

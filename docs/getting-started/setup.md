@@ -23,6 +23,8 @@ export default defineConfig({
 
 For Next.js, see [below](#next-js).
 
+Mearie writes the generated files to the `.mearie` folder. Add it to your `.gitignore`, as each build generates it again.
+
 ::: tip
 By default, Mearie looks for `./schema.graphql` relative to your `vite.config.ts`, or to the folder you run `mearie generate` in. For custom schema locations or advanced configuration, see [Codegen Config](/config/codegen).
 :::

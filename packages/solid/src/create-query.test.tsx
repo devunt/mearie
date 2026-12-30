@@ -1757,6 +1757,33 @@ describe('refetch', () => {
     expect(page.root.textContent).toBe('Name of 2 likes: 1');
   });
 
+  it('requests the variables on the screen while the next ones are still loading themselves', async () => {
+    const server = createServer();
+    await server.query(GetUser, { id: '6' });
+    const next = Promise.withResolvers<string>();
+    const [isNext, setIsNext] = createSignal(false);
+    const id = createRoot(() => createMemo(() => (isNext() ? next.promise : Promise.resolve('5'))));
+    const page = openUser(server.client, undefined, id);
+    await tick();
+    await server.respond();
+    expect(page.root.textContent).toBe('Name of 5 likes: 1');
+    server.requests.length = 0;
+
+    setIsNext(true);
+    await tick();
+    const refetched = page.query.refetch();
+    await server.respond();
+    expect(server.requests).toEqual(['GetUser:{"id":"5"}']);
+    expect(await settledState(refetched)).toBe('waiting');
+
+    // The cache has the next ones, so nobody requests them.
+    next.resolve('6');
+    await tick();
+    expect(await settledState(refetched)).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 6 likes: 1');
+    expect(server.requests).toHaveLength(1);
+  });
+
   it('requests at once while another query is loading with the same variables', async () => {
     for (const exchanges of [withCache, withoutCache, withDedup]) {
       const server = createServer(exchanges);

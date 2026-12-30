@@ -293,8 +293,8 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     const hasVariables = waitFor(() => latest(request));
 
     try {
-      // Variables that were set right before take effect in a microtask, unless they are still loading themselves. Their
-      // data may be loading, which holds them back everywhere else.
+      // Variables that were set right before take effect in a microtask, even if their data is still loading. If the
+      // variables themselves are loading, this waits for the first ones, but later on it goes on with the previous ones.
       await hasVariables;
 
       const { key, variables: current } = latest(request);

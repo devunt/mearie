@@ -1,12 +1,14 @@
-import { A, useSearchParams } from '@solidjs/router';
-import { createQuery, createSubscription, type DataOf } from '@mearie/solid';
+import { useLocation, useSearchParams } from '@solidjs/router';
+import { createQuery, createSubscription, type AggregatedError, type DataOf } from '@mearie/solid';
 import { graphql } from '$mearie';
-import type { ReviewUpdates, Movies, Search } from '$mearie';
-import { createSignal, createEffect, onCleanup, Show, For } from 'solid-js';
+import type { ReviewUpdates, Movies } from '$mearie';
+import { createMemo, createSignal, isPending, Errored, For, Loading, onCleanup, Show, snapshot } from 'solid-js';
 import { MovieCard } from '../components/movie-card.tsx';
 import { Card } from '../components/card.tsx';
 import { Button } from '../components/button.tsx';
-import { Search as SearchIcon, RefreshCw, ChevronDown, Radio, Star, Clock } from 'lucide-solid';
+import { Search as SearchIcon, RefreshCw, ChevronDown, Radio, Star, Clock } from '../components/icons.tsx';
+
+type MovieNode = DataOf<Movies>['movies']['edges'][number]['node'];
 
 type ActivityItem = {
   id: string;
@@ -15,16 +17,25 @@ type ActivityItem = {
   data: DataOf<ReviewUpdates>['reviewAdded'];
 };
 
+function MovieGrid(props: { movies: MovieNode[] }) {
+  return (
+    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+      <For each={props.movies}>{(movie) => <MovieCard $movie={movie} />}</For>
+    </div>
+  );
+}
+
 export default function HomePage() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const q = typeof searchParams.q === 'string' ? searchParams.q : '';
+  const location = useLocation();
+  const [, setSearchParams] = useSearchParams();
+  // The URL is the only place that holds the search query. Reading it from the object of `useSearchParams` works too, but
+  // Solid warns (`RUN_WITH_ANCESTOR_OWNER`) if a memo is the first to read a parameter there, as `createQuery` does.
+  const searchQuery = () => new URLSearchParams(location.search).get('q') ?? '';
 
   const [cursor, setCursor] = createSignal<string | undefined>(undefined);
-  const [searchQuery, setSearchQuery] = createSignal(q);
-  const [debouncedQuery, setDebouncedQuery] = createSignal(q);
+  const [earlierMovies, setEarlierMovies] = createSignal<MovieNode[]>([]);
   const [activities, setActivities] = createSignal<ActivityItem[]>([]);
-  const [isConnected, setIsConnected] = createSignal(true);
-  const [allMovies, setAllMovies] = createSignal<DataOf<Movies>['movies']['edges']>([]);
+  const [reviewError, setReviewError] = createSignal<AggregatedError | undefined>(undefined);
 
   const moviesResult = createQuery(
     graphql(`
@@ -77,8 +88,8 @@ export default function HomePage() {
         }
       }
     `),
-    () => ({ query: debouncedQuery() || '', limit: 20 }),
-    () => ({ skip: !debouncedQuery() || debouncedQuery().length < 1 }),
+    () => ({ query: searchQuery(), limit: 20 }),
+    () => ({ skip: !searchQuery() }),
   );
 
   const handleReviewData = (data: DataOf<ReviewUpdates>) => {
@@ -89,15 +100,15 @@ export default function HomePage() {
       data: data.reviewAdded,
     };
     setActivities((prev) => [activity, ...prev].slice(0, 10));
-    setIsConnected(true);
+    setReviewError(undefined);
   };
 
-  const handleReviewError = (error: Error) => {
+  const handleReviewError = (error: AggregatedError) => {
     console.error('Review subscription error:', error);
-    setIsConnected(false);
+    setReviewError(error);
   };
 
-  const reviewSub = createSubscription(
+  createSubscription(
     graphql(`
       subscription ReviewUpdates {
         reviewAdded {
@@ -120,48 +131,32 @@ export default function HomePage() {
     }),
   );
 
-  createEffect(() => {
-    const data = moviesResult.data;
-    if (data?.movies.edges) {
-      const newEdges = [...data.movies.edges];
-
-      setAllMovies((prev) => {
-        const existingIds = new Set(prev.map((edge) => edge.node.id));
-        const uniqueNewEdges = newEdges.filter((edge) => !existingIds.has(edge.node.id));
-        return [...prev, ...uniqueNewEdges];
-      });
-    }
+  const allMovies = createMemo(() => {
+    const earlier = earlierMovies();
+    const earlierIds = new Set(earlier.map((movie) => movie.id));
+    // Data of a query cannot be read anymore once the query fails, not even what was kept of it. A snapshot can.
+    const current = moviesResult.data.movies.edges.map((edge) => snapshot(edge.node));
+    return [...earlier, ...current.filter((movie) => !earlierIds.has(movie.id))];
   });
+
+  const isLoadingMore = () => isPending(() => moviesResult.data);
 
   const handleLoadMore = () => {
-    const data = moviesResult.data;
-    if (data?.movies.pageInfo.endCursor) {
-      setCursor(data.movies.pageInfo.endCursor);
+    const { endCursor } = moviesResult.data.movies.pageInfo;
+    if (endCursor) {
+      // The screen stays as it is until the next page is there, and then shows both changes at once.
+      setEarlierMovies(allMovies());
+      setCursor(endCursor);
     }
   };
 
-  createEffect(() => {
-    const qParam = typeof searchParams.q === 'string' ? searchParams.q : '';
-    setSearchQuery(qParam);
-    setDebouncedQuery(qParam);
-  });
-
-  createEffect(() => {
-    const query = searchQuery();
-    const timeoutId = setTimeout(() => {
-      setDebouncedQuery(query);
-    }, 300);
-    onCleanup(() => clearTimeout(timeoutId));
-  });
-
+  // Search once the user stops typing, not for every letter.
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
   const handleSearch = (value: string) => {
-    setSearchQuery(value);
-    if (value) {
-      setSearchParams({ q: value });
-    } else {
-      setSearchParams({ q: undefined });
-    }
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => setSearchParams({ q: value || undefined }), 300);
   };
+  onCleanup(() => clearTimeout(searchTimer));
 
   const formatTime = (date: Date) => {
     return new Date(date).toLocaleTimeString('en-US', {
@@ -171,24 +166,14 @@ export default function HomePage() {
     });
   };
 
-  const groupedResults = () => {
-    const data = searchResult.data;
-    if (!data?.search) return null;
+  const groupedResults = createMemo(() => {
+    const results = searchResult.data?.search ?? [];
 
-    return data.search.reduce<{
-      movies: Extract<DataOf<Search>['search'][number], { __typename: 'Movie' }>[];
-      people: Extract<DataOf<Search>['search'][number], { __typename: 'Person' }>[];
-    }>(
-      (acc, result) => {
-        if (result.__typename === 'Movie') acc.movies.push(result);
-        else if (result.__typename === 'Person') acc.people.push(result);
-        return acc;
-      },
-      { movies: [], people: [] },
-    );
-  };
-
-  const showingSearch = () => debouncedQuery() && debouncedQuery().length >= 1;
+    return {
+      movies: results.filter((result) => result.__typename === 'Movie'),
+      people: results.filter((result) => result.__typename === 'Person'),
+    };
+  });
 
   return (
     <div class="space-y-8">
@@ -213,136 +198,145 @@ export default function HomePage() {
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
         <div class="lg:col-span-2 space-y-8">
           <Show
-            when={showingSearch()}
+            when={searchQuery()}
             fallback={
               <div class="space-y-8">
-                <Show when={moviesResult.error}>
-                  <Card class="bg-red-50 border-red-200">
-                    <div class="space-y-3">
-                      <h3 class="text-sm font-semibold text-neutral-950">Error</h3>
-                      <pre class="text-xs text-neutral-700 overflow-x-auto">
-                        {JSON.stringify(moviesResult.error, null, 2)}
-                      </pre>
-                      <Button onClick={moviesResult.refetch}>
-                        <RefreshCw class="w-3 h-3 mr-1.5" />
-                        Retry
-                      </Button>
-                    </div>
-                  </Card>
-                </Show>
+                <Errored
+                  fallback={(error, reset) => (
+                    <>
+                      <Card class="bg-red-50 border-red-200">
+                        <div class="space-y-3">
+                          <h3 class="text-sm font-semibold text-neutral-950">Error</h3>
+                          <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
+                          <Button
+                            onClick={() => {
+                              // `reset` renders the list again, but only `refetch` requests it again.
+                              void moviesResult.refetch();
+                              reset();
+                            }}
+                          >
+                            <RefreshCw class="w-3 h-3 mr-1.5" />
+                            Retry
+                          </Button>
+                        </div>
+                      </Card>
 
-                <Show when={moviesResult.loading && !moviesResult.data}>
-                  <p class="text-sm text-neutral-500">Loading movies...</p>
-                </Show>
+                      <Show when={earlierMovies().length > 0}>
+                        <MovieGrid movies={earlierMovies()} />
+                      </Show>
+                    </>
+                  )}
+                >
+                  <Loading fallback={<p class="text-sm text-neutral-500">Loading movies...</p>}>
+                    <Show when={allMovies().length > 0}>
+                      <div class="space-y-6">
+                        <MovieGrid movies={allMovies()} />
 
-                <Show when={allMovies().length > 0}>
-                  <div class="space-y-6">
-                    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-                      <For each={allMovies()}>{(edge) => <MovieCard $movie={edge.node} />}</For>
-                    </div>
-
-                    <Show when={moviesResult.data?.movies.pageInfo.hasNextPage}>
-                      <div class="flex justify-center">
-                        <Button onClick={handleLoadMore} disabled={moviesResult.loading}>
-                          <ChevronDown class="w-4 h-4 mr-1.5" />
-                          {moviesResult.loading ? 'Loading...' : 'Load More'}
-                        </Button>
+                        <Show
+                          when={moviesResult.data.movies.pageInfo.hasNextPage}
+                          fallback={
+                            <Card class="text-center">
+                              <p class="text-sm text-neutral-500">No more movies to load</p>
+                            </Card>
+                          }
+                        >
+                          <div class="flex justify-center">
+                            <Button onClick={handleLoadMore} disabled={isLoadingMore()}>
+                              <ChevronDown class="w-4 h-4 mr-1.5" />
+                              {isLoadingMore() ? 'Loading...' : 'Load More'}
+                            </Button>
+                          </div>
+                        </Show>
                       </div>
                     </Show>
-
-                    <Show
-                      when={
-                        moviesResult.data && !moviesResult.data.movies.pageInfo.hasNextPage && allMovies().length > 0
-                      }
-                    >
-                      <Card class="text-center">
-                        <p class="text-sm text-neutral-500">No more movies to load</p>
-                      </Card>
-                    </Show>
-                  </div>
-                </Show>
+                  </Loading>
+                </Errored>
               </div>
             }
           >
             <div class="space-y-8">
               <div class="space-y-4">
                 <h2 class="text-2xl font-semibold text-neutral-950">Search Results</h2>
-                <p class="text-sm text-neutral-600">Showing results for "{debouncedQuery()}"</p>
+                <p class="text-sm text-neutral-600">Showing results for "{searchQuery()}"</p>
               </div>
 
-              <Show when={searchResult.error}>
-                <Card class="bg-red-50 border-red-200">
-                  <h3 class="text-sm font-semibold text-neutral-950 mb-3">Error</h3>
-                  <pre class="text-xs text-neutral-700 overflow-x-auto">
-                    {JSON.stringify(searchResult.error, null, 2)}
-                  </pre>
-                </Card>
-              </Show>
-
-              <Show when={searchResult.loading}>
-                <p class="text-sm text-neutral-500">Searching...</p>
-              </Show>
-
-              <Show when={!searchResult.loading && !searchResult.error && !searchResult.data?.search.length}>
-                <Card class="text-center">
-                  <p class="text-sm text-neutral-500">No results found for "{debouncedQuery()}".</p>
-                </Card>
-              </Show>
-
-              <Show when={groupedResults()}>
-                {(results) => (
-                  <div class="space-y-8">
-                    <Show when={results().movies.length > 0}>
-                      <div class="space-y-4">
-                        <h2 class="text-xl font-semibold text-neutral-950">Movies ({results().movies.length})</h2>
-                        <div class="space-y-2">
-                          <For each={results().movies}>
-                            {(movie) => (
-                              <A href={`/movies/${movie.id}`} class="block border border-neutral-200 bg-white p-4">
-                                <div class="flex gap-4 items-center">
-                                  <Show when={movie.posterUrl}>
-                                    <img src={movie.posterUrl!} alt={movie.title} class="w-12 h-18 object-cover" />
-                                  </Show>
-                                  <div class="flex-1 min-w-0">
-                                    <div class="text-sm font-medium text-neutral-950 truncate">{movie.title}</div>
-                                    <div class="text-xs text-neutral-400">{movie.releaseDate?.getFullYear() ?? ''}</div>
-                                  </div>
-                                </div>
-                              </A>
-                            )}
-                          </For>
-                        </div>
-                      </div>
-                    </Show>
-
-                    <Show when={results().people.length > 0}>
-                      <div class="space-y-4">
-                        <h2 class="text-xl font-semibold text-neutral-950">People ({results().people.length})</h2>
-                        <div class="space-y-2">
-                          <For each={results().people}>
-                            {(person) => (
-                              <div class="border border-neutral-200 bg-white p-4">
-                                <div class="flex gap-4 items-center">
-                                  <Show when={person.imageUrl}>
-                                    <img
-                                      src={person.imageUrl!}
-                                      alt={person.name}
-                                      class="w-12 h-12 rounded-full object-cover"
-                                    />
-                                  </Show>
-                                  <div class="flex-1 min-w-0">
-                                    <div class="text-sm font-medium text-neutral-950 truncate">{person.name}</div>
-                                  </div>
-                                </div>
-                              </div>
-                            )}
-                          </For>
-                        </div>
-                      </div>
-                    </Show>
-                  </div>
+              <Errored
+                fallback={(error) => (
+                  <Card class="bg-red-50 border-red-200">
+                    <h3 class="text-sm font-semibold text-neutral-950 mb-3">Error</h3>
+                    <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
+                  </Card>
                 )}
-              </Show>
+              >
+                {/* Without `on`, the previous screen would stay until the results of the new query are there. */}
+                <Loading on={searchQuery()} fallback={<p class="text-sm text-neutral-500">Searching...</p>}>
+                  <Show
+                    when={searchResult.data?.search.length}
+                    fallback={
+                      <Card class="text-center">
+                        <p class="text-sm text-neutral-500">No results found for "{searchQuery()}".</p>
+                      </Card>
+                    }
+                  >
+                    <div class="space-y-8">
+                      <Show when={groupedResults().movies.length > 0}>
+                        <div class="space-y-4">
+                          <h2 class="text-xl font-semibold text-neutral-950">
+                            Movies ({groupedResults().movies.length})
+                          </h2>
+                          <div class="space-y-2">
+                            <For each={groupedResults().movies}>
+                              {(movie) => (
+                                <a href={`/movies/${movie.id}`} class="block border border-neutral-200 bg-white p-4">
+                                  <div class="flex gap-4 items-center">
+                                    <Show when={movie.posterUrl}>
+                                      <img src={movie.posterUrl!} alt={movie.title} class="w-12 h-18 object-cover" />
+                                    </Show>
+                                    <div class="flex-1 min-w-0">
+                                      <div class="text-sm font-medium text-neutral-950 truncate">{movie.title}</div>
+                                      <div class="text-xs text-neutral-400">
+                                        {movie.releaseDate?.getUTCFullYear() ?? ''}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </a>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+
+                      <Show when={groupedResults().people.length > 0}>
+                        <div class="space-y-4">
+                          <h2 class="text-xl font-semibold text-neutral-950">
+                            People ({groupedResults().people.length})
+                          </h2>
+                          <div class="space-y-2">
+                            <For each={groupedResults().people}>
+                              {(person) => (
+                                <div class="border border-neutral-200 bg-white p-4">
+                                  <div class="flex gap-4 items-center">
+                                    <Show when={person.imageUrl}>
+                                      <img
+                                        src={person.imageUrl!}
+                                        alt={person.name}
+                                        class="w-12 h-12 rounded-full object-cover"
+                                      />
+                                    </Show>
+                                    <div class="flex-1 min-w-0">
+                                      <div class="text-sm font-medium text-neutral-950 truncate">{person.name}</div>
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
+                </Loading>
+              </Errored>
             </div>
           </Show>
         </div>
@@ -356,14 +350,14 @@ export default function HomePage() {
                   <h2 class="text-lg font-semibold text-neutral-950">Live Updates</h2>
                 </div>
                 <div class="text-neutral-600 inline-flex items-center text-xs font-medium">
-                  <div class={`w-1.5 h-1.5 rounded-full mr-1.5 ${isConnected() ? 'bg-green-500' : 'bg-red-500'}`} />
-                  {isConnected() ? 'Connected' : 'Disconnected'}
+                  <div class={`w-1.5 h-1.5 rounded-full mr-1.5 ${!reviewError() ? 'bg-green-500' : 'bg-red-500'}`} />
+                  {!reviewError() ? 'Connected' : 'Disconnected'}
                 </div>
               </div>
               <p class="text-sm text-neutral-500">Real-time reviews via Server-Sent Events</p>
             </div>
 
-            <Show when={reviewSub.error}>
+            <Show when={reviewError()}>
               <div class="border border-red-200 bg-red-50 p-4">
                 <div class="flex items-start gap-3">
                   <div class="w-5 h-5 rounded-full bg-red-100 flex items-center justify-center flex-shrink-0 mt-0.5">
@@ -371,7 +365,7 @@ export default function HomePage() {
                   </div>
                   <div class="flex-1 space-y-2">
                     <h3 class="text-sm font-semibold text-red-900">Subscription Error</h3>
-                    <pre class="text-xs text-red-700 overflow-x-auto">{JSON.stringify(reviewSub.error, null, 2)}</pre>
+                    <pre class="text-xs text-red-700 overflow-x-auto">{JSON.stringify(reviewError(), null, 2)}</pre>
                   </div>
                 </div>
               </div>
@@ -401,7 +395,7 @@ export default function HomePage() {
                   <div class="space-y-2 max-h-[600px] overflow-y-auto">
                     <For each={activities()}>
                       {(activity) => (
-                        <A
+                        <a
                           href={`/movies/${activity.data.movie.id}`}
                           class="block border border-neutral-200 bg-white p-3"
                         >
@@ -421,7 +415,7 @@ export default function HomePage() {
                               <p class="text-xs text-neutral-500">{formatTime(activity.timestamp)}</p>
                             </div>
                           </div>
-                        </A>
+                        </a>
                       )}
                     </For>
                   </div>

@@ -9,29 +9,30 @@ import {
 import { createClient as createSSEClient } from 'graphql-sse';
 import { schema } from '$mearie/schema';
 
-export const mearieClient = createClient({
-  schema,
-  exchanges: [
-    dedupExchange(),
-    retryExchange(),
-    cacheExchange(),
-    httpExchange({
-      url: 'https://api.mearie.dev/graphql',
-    }),
-    subscriptionExchange({
-      client: createSSEClient({
+export const createMearieClient = () =>
+  createClient({
+    schema,
+    exchanges: [
+      dedupExchange(),
+      retryExchange(),
+      cacheExchange(),
+      httpExchange({
         url: 'https://api.mearie.dev/graphql',
       }),
-    }),
-  ],
-  scalars: {
-    DateTime: {
-      parse: (value) => new Date(value as string),
-      serialize: (value) => value.toISOString(),
+      subscriptionExchange({
+        client: createSSEClient({
+          url: 'https://api.mearie.dev/graphql',
+        }),
+      }),
+    ],
+    scalars: {
+      DateTime: {
+        parse: (value) => new Date(value as string),
+        serialize: (value) => value.toISOString(),
+      },
+      URL: {
+        parse: (value) => value as string,
+        serialize: (value) => value,
+      },
     },
-    URL: {
-      parse: (value) => value as string,
-      serialize: (value) => value,
-    },
-  },
-});
+  });

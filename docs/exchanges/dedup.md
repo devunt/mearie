@@ -22,7 +22,7 @@ export const client = createClient({
 
 When multiple identical queries are made concurrently:
 
-1. Identifies duplicate requests (same query + variables)
+1. Identifies duplicate requests (same query + variables + fetch policy)
 2. Executes only one request
 3. Returns the same result to all waiting callers
 
@@ -45,6 +45,7 @@ Requests are considered identical if they have:
 
 - Same query (by hash)
 - Same variables (deep equality)
+- Same `fetchPolicy`, for queries
 
 ```typescript
 // These ARE deduplicated (identical)
@@ -54,7 +55,15 @@ client.query(GetUserQuery, { id: '1' });
 // These are NOT deduplicated (different variables)
 client.query(GetUserQuery, { id: '1' });
 client.query(GetUserQuery, { id: '2' });
+
+// These are NOT deduplicated (different fetch policies)
+client.query(GetUserQuery, { id: '1' });
+client.query(GetUserQuery, { id: '1' }, { fetchPolicy: 'network-only' });
 ```
+
+The fetch policy decides whether a query is answered from the cache and follows its updates, so queries with different policies can't share a result. If both need the network at the same time, two requests are made.
+
+A query without a `fetchPolicy` is not deduplicated with one that sets it, even if it is the same as the default of `cacheExchange`. Set the default only on the exchange to avoid the second request.
 
 ## Real-World Example
 

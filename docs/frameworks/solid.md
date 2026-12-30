@@ -536,7 +536,7 @@ export default function App() {
 
 :::
 
-`getRequestEvent()` is `undefined` in the browser, which sends its cookies by itself with `credentials`. Without the cookie, the server renders the signed-out page or an error, and `cache-first` queries do not ask again in the browser. You can pass on an `Authorization` header in the same way, but the browser does not add that one by itself. The `url` has to be absolute, as the server cannot resolve one like `/graphql`.
+`getRequestEvent()` is `undefined` in the browser, which sends its cookies by itself with `credentials`. If the API is on another origin, it must also allow credentials in CORS and name the origin of your page, as `*` does not work with them. Without the cookie, the server renders the signed-out page or an error, and `cache-first` queries do not ask again in the browser. You can pass on an `Authorization` header in the same way, but the browser does not add that one by itself. The `url` has to be absolute, as the server cannot resolve one like `/graphql`.
 
 ::: warning
 Pass on only the headers that your API needs, and only to your own API. Do not let a shared cache, such as a CDN, store a page with the data of a user: the plugin sets no `Cache-Control` header, so send `private, no-store` yourself.

@@ -419,11 +419,6 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               return fromValue({ ...result, data });
             }
 
-            // A callback made the query incomplete while the result was written. It has no data that patches could change.
-            if (subId !== undefined) {
-              cache.resetData(subId);
-            }
-
             return fromValue({
               operation: result.operation,
               data: undefined,

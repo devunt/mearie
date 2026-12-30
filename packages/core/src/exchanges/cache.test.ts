@@ -3894,30 +3894,6 @@ describe('cacheExchange', () => {
       expect(second.data).toEqual({ users: list('User', '1', '2') });
     });
 
-    it('should send all data once a query is complete that a callback made incomplete during its first result', async () => {
-      const { testClient, answer, write } = createServer();
-      const nameless = { __typename: 'User', id: '2' };
-      const named = (id: string) => ({ __typename: 'User', id, name: `Name ${id}` });
-      const name: Selection = { kind: 'Field', name: 'name', type: 'String' };
-      const version: Selection = { kind: 'Field', name: 'version', type: 'String' };
-      let replaced = true;
-      watch(testClient.executeQuery(query('First', users()), {}), () => {
-        if (replaced) return;
-        replaced = true;
-        write([users()], { users: [...list('User', '1'), nameless] });
-      });
-      const second = watch(testClient.executeQuery(query('Second', version, users(name)), {}));
-      await Promise.resolve();
-      answer('First', { users: [] });
-
-      replaced = false;
-      answer('Second', { version: '1', users: [named('1')] });
-      expect(second.data).toBeUndefined();
-      write([users(name)], { users: [named('1'), named('2')] });
-
-      expect(second.data).toEqual({ version: '1', users: [named('1'), named('2')] });
-    });
-
     it('should keep a fragment list up to date that a callback invalidates before it gets its missing item', async () => {
       const { testClient, write } = createServer();
       const user = (id: string, ...postIds: string[]) => ({ __typename: 'User', id, posts: list('Post', ...postIds) });

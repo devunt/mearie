@@ -54,7 +54,9 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
   const result = createMemo<Emission<Data>>(() => {
     const { key, variables: current } = request();
     const isSkipped = skip();
-    const currentOptions = readOptions();
+    const given = readOptions();
+    // Copied, as this run is the only one that sees the metadata for these variables while something else loads.
+    const currentOptions = given && { ...given, metadata: copyPlain(untrack(() => given.metadata)) };
 
     // An emission that throws is not kept, as it would bring back the error boundary that this change has just closed.
     const shown: Emission<Data> =

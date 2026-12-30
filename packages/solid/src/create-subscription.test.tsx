@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, expectTypeOf, it, vi as vitest } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, vi as vitest, type Mock } from 'vitest';
 import { Errored, Loading, createEffect, createMemo, createSignal, createStore, flush, isPending } from 'solid-js';
 import { render, type JSX } from '@solidjs/web';
 import type { Artifact, Client, DataOf, Exchange, OperationResult, SubscriptionClient } from '@mearie/core';
@@ -9,8 +9,10 @@ import {
   cacheExchange,
   dedupExchange,
   isExchangeError,
+  stringify,
   subscriptionExchange,
 } from '@mearie/core';
+import { fromValue } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery } from './create-query.ts';
 import { createSubscription, type CreateSubscriptionOptions, type Subscription } from './create-subscription.ts';
@@ -850,6 +852,48 @@ describe('createSubscription with variables that hold a store', () => {
       opened.push(toVariables(id));
       expect(server.opened.map((variables) => JSON.parse(variables) as unknown)).toEqual(opened);
     }
+  });
+
+  it('sends the metadata that belongs to the variables', async () => {
+    const server = createServer();
+    const { client } = createMockClient();
+    const sent: string[] = [];
+    // As `subscriptionExchange` does, but this reads the metadata, too.
+    (client.executeSubscription as unknown as Mock).mockImplementation(
+      (_subscription: unknown, variables: unknown, options: unknown) => {
+        queueMicrotask(() => sent.push(stringify([variables, options])));
+        return fromValue(makeResult({}));
+      },
+    );
+    const [store, setStore] = createStore({ id: 'a', metadata: { auth: { token: 'token of a' } } });
+    const Room = () => {
+      createSubscription(
+        mockSubscription as MockSubscriptionWithVars,
+        () => ({ ch: store.id }),
+        () => ({ metadata: store.metadata }),
+      );
+      return null;
+    };
+    await openPage(server.client, () => {
+      const query = createQuery(GetUser, () => ({ id: store.id }));
+      return (
+        <>
+          {query.data.user?.name}
+          <ClientProvider client={client}>
+            <Room />
+          </ClientProvider>
+        </>
+      );
+    });
+
+    await server.settle();
+    setStore((draft) => {
+      draft.id = 'b';
+      draft.metadata.auth.token = 'token of b';
+    });
+    await server.settle();
+
+    expect(sent).toEqual(['a', 'b'].map((id) => `[{"ch":"${id}"},{"metadata":{"auth":{"token":"token of ${id}"}}}]`));
   });
 });
 

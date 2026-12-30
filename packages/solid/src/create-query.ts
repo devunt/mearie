@@ -130,7 +130,11 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   const skip = createMemo(() => options?.()?.skip ?? false);
   const fetchPolicy = createMemo(() => options?.()?.fetchPolicy);
 
-  const readOptions = () => untrack(() => options?.());
+  const readOptions = () =>
+    untrack(() => {
+      const current = options?.();
+      return current && { ...current, metadata: copyPlain(current.metadata) };
+    });
 
   const readInitialData = (key: string): Emission<Data> | undefined => {
     const data = untrack(() => options?.()?.initialData);
@@ -370,7 +374,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
       await hasVariables;
 
       const { key, variables: current } = latest(request);
-      const source = execute(current, toOwnOptions(readOptions(), 'network-only'));
+      const source = execute(current, toOwnOptions(latest(readOptions), 'network-only'));
       const answer = await Promise.race([
         new Promise<OperationResult>((resolve) => {
           unsubscribe = pipe(source, subscribe({ next: resolve }));

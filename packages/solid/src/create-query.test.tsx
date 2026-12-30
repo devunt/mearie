@@ -1245,6 +1245,44 @@ describe('createQuery with variables that hold a store', () => {
     expect(requests()).toEqual(expected);
   });
 
+  it('sends the metadata that belongs to the variables', async () => {
+    const server = createServer(withoutCache);
+    const [store, setStore] = createStore({ id: 'a', metadata: { auth: { token: 'token of a' } } });
+    const { root, query } = openUser(
+      server.client,
+      () => ({ metadata: store.metadata }),
+      () => store.id,
+    );
+    const change = (id: string) => {
+      setStore((draft) => {
+        draft.id = id;
+        draft.metadata.auth.token = `token of ${id}`;
+      });
+    };
+    const sent: string[] = [];
+    const respond = async () => {
+      const { operation, answer } = await server.next();
+      const { auth } = operation.metadata as { auth?: { token: string } };
+      sent.push(`${stringify(operation.variables)} ${auth?.token}`);
+      answer.resolve(answerUser(operation));
+      await tick();
+    };
+    await respond();
+
+    change('b');
+    await respond();
+    change('c');
+    await tick();
+    const refetched = query.refetch();
+    await tick();
+    await respond();
+    await respond();
+    await refetched;
+
+    expect(root.textContent).toBe('Name of c likes: 7');
+    expect(sent).toEqual(['a', 'b', 'c', 'c'].map((id) => `{"id":"${id}"} token of ${id}`));
+  });
+
   it('does not ask again for variables that turn out the same', async () => {
     const server = createServer();
     const [form, setForm] = createStore({ filter: { words: ['a'], page: 1 }, note: 'old' });

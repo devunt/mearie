@@ -547,7 +547,7 @@ Re-execution depends on exactly three things: the observer key (the document and
 
 ## Known Limitations
 
-- **A part of the page keeps old text after hydration.** This happens with streaming if a field changes in the browser before the `<Loading>` that shows it has arrived ([solidjs/solid#5832](https://github.com/solidjs/solid/issues/5832)). If your page can run into this, read the field in a `createMemo` outside of the `<Loading>`:
+- **A part of the page keeps old text after hydration.** With streaming, this happens if a field changes in the browser while the `<Loading>` that shows it still waits for something else, or if you call `refetch()` while the query still waits for the server ([solidjs/solid#5832](https://github.com/solidjs/solid/issues/5832)). `query.data` is right, but the text stays old until the field changes again or that part is rendered again. It is rarer if each query has its own `<Loading>`. If the data is already on the page when hydration begins, reading the field in a `createMemo` outside of the `<Loading>` also helps:
 
   ```tsx
   const name = createMemo(() => query.data.user.name);
@@ -557,7 +557,7 @@ Re-execution depends on exactly three things: the observer key (the document and
   </Loading>;
   ```
 
-- **Errors and retries in an open `action`.** An error can disappear until the action ends if the action reloads something that the variables of the query depend on ([solidjs/solid#5833](https://github.com/solidjs/solid/issues/5833)). After an error of `@required`, the repaired data only shows when the action ends. Call `refetch` and `reset` outside of an action to avoid this.
+- **A retry in an open `action` shows its result late.** After an error of `@required`, the repaired data only shows when the action ends. Retry outside of the action to show it at once.
 - **A component that opens with cached data shows its `<Loading>` fallback for a moment.** This happens if `dedupExchange` comes before `cacheExchange`, as it passes queries on with a short delay.
 
 ## Migrating from 0.5

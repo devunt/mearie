@@ -138,12 +138,34 @@ export const isPlainObject = (value: object): boolean => {
  * the data for a change has loaded, Solid still gives the previous state to whoever reads it outside of a computation.
  * @internal
  * @param value - What the app has passed.
+ * @param copies - The copies so far by their original, as an object may hold itself.
  * @returns The copy. Class instances, such as files and custom scalars, are not copied.
  */
-export const copyPlain = <T>(value: T): T => {
-  if (Array.isArray(value)) return value.map((item) => copyPlain<unknown>(item)) as T;
-  if (typeof value !== 'object' || value === null || !isPlainObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, copyPlain<unknown>(item)])) as T;
+export const copyPlain = <T>(value: T, copies = new Map<object, unknown>()): T => {
+  if (typeof value !== 'object' || value === null) return value;
+
+  const isList = Array.isArray(value);
+  if (!isList && !isPlainObject(value)) return value;
+
+  const known = copies.get(value);
+  if (known) return known as T;
+
+  if (isList) {
+    const list: unknown[] = [];
+    copies.set(value, list);
+    for (const item of value as unknown[]) list.push(copyPlain(item, copies));
+    return list as T;
+  }
+
+  const copy: Record<string, unknown> = {};
+  copies.set(value, copy);
+  for (const [name, item] of Object.entries(value)) {
+    const field = copyPlain<unknown>(item, copies);
+    // An assignment would set the prototype.
+    if (name === '__proto__') Object.defineProperty(copy, name, { value: field, enumerable: true });
+    else copy[name] = field;
+  }
+  return copy as T;
 };
 
 const visited = new WeakSet<object>();

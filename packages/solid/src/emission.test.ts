@@ -1,7 +1,7 @@
 import { createStore } from 'solid-js';
 import { describe, expect, it } from 'vitest';
 import { AggregatedError, ExchangeError, GraphQLError, type OperationError } from '@mearie/core';
-import { createTag, itemKey, keepScalars, readTag, shouldThrow, type Emission } from './emission.ts';
+import { copyPlain, createTag, itemKey, keepScalars, readTag, shouldThrow, type Emission } from './emission.ts';
 
 const emit = (data?: unknown, ...errors: OperationError[]): Emission<unknown> => ({
   key: 'GetUser',
@@ -77,6 +77,26 @@ describe('itemKey', () => {
 
   it('tells apart the same id of different types', () => {
     expect(itemKey({ __typename: 'User', id: '1' })).not.toBe(itemKey({ __typename: 'Post', id: '1' }));
+  });
+});
+
+describe('copyPlain', () => {
+  it('keeps the cycles of what it copies', () => {
+    type Node = { name: string; children: Node[]; parent?: Node };
+    const child: Node = { name: 'child', children: [] };
+    const parent: Node = { name: 'parent', children: [child] };
+    child.parent = parent;
+
+    const copy = copyPlain({ node: parent });
+    expect(copy.node).not.toBe(parent);
+    expect(copy.node.children[0]).not.toBe(child);
+    expect(copy.node.children[0]!.name).toBe('child');
+    expect(copy.node.children[0]!.parent).toBe(copy.node);
+  });
+
+  it('copies a field with any name', () => {
+    const value = JSON.parse('{"__proto__":{"name":"Alice"}}') as object;
+    expect(JSON.stringify(copyPlain(value))).toBe('{"__proto__":{"name":"Alice"}}');
   });
 });
 

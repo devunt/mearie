@@ -17,13 +17,11 @@ type ActivityItem = {
   data: DataOf<ReviewUpdates>['reviewAdded'];
 };
 
-function MovieGrid(props: { movies: MovieNode[] }) {
-  return (
-    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-      <For each={props.movies}>{(movie) => <MovieCard $movie={movie} />}</For>
-    </div>
-  );
-}
+const MovieGrid = (props: { movies: MovieNode[] }) => (
+  <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+    <For each={props.movies}>{(movie) => <MovieCard $movie={movie} />}</For>
+  </div>
+);
 
 export default function HomePage() {
   const location = useLocation();

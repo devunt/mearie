@@ -170,6 +170,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             const results = makeSubject<OperationResult>();
 
             const listener = (notification: CacheNotification) => {
+              // A fragment that starts without data has sent no result that patches could change.
+              if (data === null) return;
+
               if (notification.type === 'patch') {
                 results.next({ operation: op, metadata: { cache: { patches: notification.patches } }, errors: [] });
               } else {

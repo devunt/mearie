@@ -398,7 +398,7 @@ Put at least one `<Errored>` around your app. Solid stops updating the page afte
 What else to expect:
 
 - **A request fails for variables that have data:** the page stays as it is. `refetch()` rejects, but nothing tells you about a request that Mearie sent by itself, for example with `cache-and-network`. Use a [custom exchange](/exchanges/custom) to handle these errors.
-- **A request for new variables fails:** `<Errored>` replaces the previous data. The error stays until `refetch()` succeeds or the result for other variables arrives.
+- **A request for new variables fails:** `<Errored>` replaces the previous data. The error stays until `refetch()` succeeds or the result for other variables arrives. Objects you kept from `query.data` throw the same error, see [Pagination](#pagination).
 - **A field with [`@required(action: THROW)`](/directives/required) is null:** the error goes to `<Errored>`, for queries, fragments and subscriptions, also if there was data before.
 - **A query with `fetchPolicy: 'cache-only'` does not find its data in the cache:** the error goes to `<Errored>`. It stays there even if the data gets into the cache later, until you call `refetch()`, which sends a request. If `cache-only` is the default of your `cacheExchange` instead, `data` is `null`.
 - **A subscription fails:** `onError` gets every error. `<Errored>` gets it only if there is no event for the current variables yet. `reset` clears the error, and `subscription.data` is `undefined` until the next event.

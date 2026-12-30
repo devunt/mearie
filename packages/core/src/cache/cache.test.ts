@@ -7260,6 +7260,21 @@ describe('Cache', () => {
       });
     });
 
+    it.each([
+      ['the new list', ['1'], ['1', '1', '4', '1']],
+      ['the old list', ['4', '4', '1'], ['1', '4']],
+      ['both lists', ['1', '1'], ['2', '1', '2']],
+    ])('shows an entity that is repeated in %s', (_, before, after) => {
+      const cache = new Cache(schema);
+      const list = (ids: string[]) => ({ posts: ids.map((id) => post(id, { title: id })) });
+      cache.writeQuery(posts, {}, list(before));
+      const observed = observe(cache, posts);
+
+      cache.writeQuery(posts, {}, list(after));
+
+      expect(observed.data).toEqual(list(after));
+    });
+
     it('sends only the new item of a list that the query shows', () => {
       const cache = new Cache(schema);
       cache.writeQuery(posts, {}, { posts: [post('1', { title: '1' })] });

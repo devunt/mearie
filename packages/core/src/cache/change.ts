@@ -121,6 +121,15 @@ export const processScalarChanges = (
 };
 
 /**
+ * Checks if a list can be patched. List patches find an item by its entity key, so each item needs a key of its own.
+ */
+const hasUniqueKeys = (value: unknown): boolean =>
+  !Array.isArray(value) ||
+  (value.every((item) => isEntityLink(item)) &&
+    new Set(value.map((item) => extractEntityKey(item))).size === value.length);
+
+/**
+ * Creates the context for list patches. A list that is not in it is replaced as a whole.
  * @internal
  */
 export const buildEntityArrayContext = (
@@ -131,15 +140,7 @@ export const buildEntityArrayContext = (
 
   for (const change of changes) {
     if (!isEntityLinkArray(change.oldValue) && !isEntityLinkArray(change.newValue)) continue;
-
-    // List patches find items by their entity key. A list with other items, which have none, is replaced as a whole.
-    if (
-      ![change.oldValue, change.newValue].every(
-        (value) => !Array.isArray(value) || value.every((item) => isEntityLink(item)),
-      )
-    ) {
-      continue;
-    }
+    if (!hasUniqueKeys(change.oldValue) || !hasUniqueKeys(change.newValue)) continue;
 
     for (const { depKey, entry } of cursors) {
       if (depKey === change.depKey) {

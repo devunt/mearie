@@ -104,7 +104,7 @@ const { data, refetch } = useQuery(
   { id: userId },
 );
 
-await refetch();
+refetch();
 ```
 
 ## Data Ownership

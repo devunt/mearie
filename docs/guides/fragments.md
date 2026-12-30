@@ -255,15 +255,14 @@ export const SearchResultItem = ({ result }: { result: SearchResultItem_result$k
   const fragment = useFragment(
     graphql(`
       fragment SearchResultItem_result on SearchResult {
+        __typename
         ... on User {
           id
-          name
-          avatar
+          ...UserCard_user
         }
         ... on Post {
           id
-          title
-          excerpt
+          ...PostCard_post
         }
       }
     `),

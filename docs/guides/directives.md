@@ -58,7 +58,7 @@ During code generation, Mearie analyzes your directives and generates appropriat
 ```typescript
 // Without @required
 type UserQuery$data = {
-  name?: string | null;
+  name: string | null;
 };
 
 // With @required
@@ -69,11 +69,11 @@ type UserQuery$data = {
 
 ### 2. Runtime Execution
 
-Some directives also affect runtime behavior. For example, `@required` throws an error if a field is unexpectedly null:
+Some directives also affect runtime behavior. For example, a query with `@required` returns an error if a field is unexpectedly null:
 
 ```typescript
-// If name is null, this will throw
-const data = useQuery(
+// If name is null, `error` is set
+const { data, error } = useQuery(
   graphql(`
     query GetUser($id: ID!) {
       user(id: $id) {
@@ -81,6 +81,7 @@ const data = useQuery(
       }
     }
   `),
+  { id: userId },
 );
 ```
 

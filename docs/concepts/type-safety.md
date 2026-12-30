@@ -210,8 +210,12 @@ Compiles to:
 
 ```javascript
 const GetUserQuery = {
-  query: 'query GetUserQuery($id: ID!) { user(id: $id) { name } }',
-  operationName: 'GetUserQuery',
+  kind: 'query',
+  name: 'GetUserQuery',
+  body: 'query GetUserQuery($id: ID!) { user(id: $id) { __typename id name } }',
+  selections: [
+    // Describes the selected fields for the cache
+  ],
 };
 ```
 

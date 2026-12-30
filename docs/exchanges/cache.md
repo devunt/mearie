@@ -48,7 +48,7 @@ Available policies:
 - **cache-first** (default) - Use cache if available, otherwise fetch
 - **cache-and-network** - Return cached data immediately, then fetch and update
 - **network-only** - Always fetch from network, update cache
-- **cache-only** - Only use cache, throw error if not found
+- **cache-only** - Only use cache, never send a request. `data` is `null` while the cache lacks the data
 
 ::: info
 Mutations and subscriptions always use `network-only` fetch policy, regardless of the configured default.

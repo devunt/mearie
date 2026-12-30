@@ -1,9 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Cache } from './cache.ts';
-import type { Artifact, FragmentRefs, SchemaMeta } from '@mearie/shared';
+import type { Artifact, FieldSelection, FragmentRefs, SchemaMeta, Selection } from '@mearie/shared';
 import { FragmentRefKey, FragmentVarsKey } from './constants.ts';
 import type { CacheNotification, Patch } from './types.ts';
-import { applyPatchesMutable } from './patch.ts';
+import { applyPatchesImmutable, applyPatchesMutable } from './patch.ts';
 
 const schema: SchemaMeta = {
   entities: {
@@ -6925,6 +6925,151 @@ describe('Cache', () => {
       }
 
       sub.unsubscribe();
+    });
+  });
+
+  describe('patches for objects without a key', () => {
+    const field = (name: string, selections?: Selection[], extra?: Partial<FieldSelection>): Selection => ({
+      kind: 'Field',
+      name,
+      type: 'String',
+      ...(selections && { selections }),
+      ...extra,
+    });
+    const spread = (name: string, selections: Selection[]): Selection => ({ kind: 'FragmentSpread', name, selections });
+
+    const colorSpread = spread('Color', [field('color')]);
+
+    const themes: Record<string, Selection[]> = {
+      'one fragment': [colorSpread],
+      'several fragments': [colorSpread, spread('Size', [field('size')])],
+      'a fragment next to fields': [field('__typename'), field('size'), field('meta'), colorSpread],
+      'a fragment in a fragment': [spread('Outer', [colorSpread, field('size')])],
+      'a fragment in an inline fragment': [
+        field('__typename'),
+        { kind: 'InlineFragment', on: 'Theme', selections: [colorSpread, field('size')] },
+      ],
+      'a fragment on a nested object': [colorSpread, field('accent', [colorSpread, field('size')])],
+      'a fragment on a nested list': [field('size'), field('shades', [colorSpread])],
+      'a fragment on an entity inside': [
+        colorSpread,
+        field('owner', [field('__typename'), field('id'), spread('Owner', [field('name')])]),
+      ],
+      'no fragment': [field('color'), field('meta')],
+    };
+
+    const user = (selections: Selection[]): Selection[] => [
+      field('user', [field('__typename'), field('id'), ...selections]),
+    ];
+    const userData = (data: Record<string, unknown>) => ({ user: { __typename: 'User', id: '1', ...data } });
+
+    const places: Record<string, [(theme: Selection[]) => Selection[], (theme: unknown) => Record<string, unknown>]> = {
+      'the root': [(theme) => [field('theme', theme)], (theme) => ({ theme })],
+      'an entity': [(theme) => user([field('theme', theme)]), (theme) => userData({ theme })],
+      'an aliased field': [
+        (theme) => user([field('theme', theme, { alias: 'look' })]),
+        (theme) => userData({ look: theme }),
+      ],
+      'a list below the root': [
+        (theme) => [field('themes', theme, { array: true })],
+        (theme) => ({ themes: [theme, null, theme] }),
+      ],
+      'a list below an entity': [
+        (theme) => user([field('themes', theme, { array: true })]),
+        (theme) => userData({ themes: [theme, theme] }),
+      ],
+      'a list of lists': [
+        (theme) => user([field('grid', theme, { array: true })]),
+        (theme) => userData({ grid: [[theme], [theme, null]] }),
+      ],
+      'another object without a key': [
+        (theme) => user([field('settings', [field('theme', theme)])]),
+        (theme) => userData({ settings: { theme } }),
+      ],
+    };
+
+    const theme = (color: string, size: number, ownerId: string) => ({
+      __typename: 'Theme',
+      color,
+      size,
+      meta: { source: color },
+      accent: { color: `${color} accent`, size },
+      shades: [{ color: `light ${color}` }, { color: `dark ${color}` }],
+      owner: { __typename: 'User', id: ownerId, name: `Owner ${ownerId}` },
+    });
+    const red = theme('red', 1, '8');
+    const blue = theme('blue', 2, '9');
+
+    const observe = (cache: Cache, artifact: Artifact<'query'>) => {
+      const initial = cache.subscribeQuery(artifact, {}, (notification) => {
+        if (notification.type === 'patch') {
+          observed.patchCount += notification.patches.length;
+          observed.data = applyPatchesImmutable(observed.data, notification.patches);
+        }
+      });
+      const observed: { data: unknown; patchCount: number } = { data: initial.data, patchCount: 0 };
+      return observed;
+    };
+
+    const cases = Object.entries(places).flatMap(([place, [select, data]]) =>
+      Object.entries(themes).map(([name, selections]) => ({ name, place, selections: select(selections), data })),
+    );
+
+    describe.each(cases)('$name, in $place', ({ selections, data }) => {
+      const query = createArtifact('query', 'GetTheme', selections);
+      const mutation = createArtifact('mutation', 'SetTheme', selections);
+
+      it.each([
+        ['changes', red, blue],
+        ['appears', null, blue],
+        ['disappears', red, null],
+      ])('gives the same data as reading the query again when the object %s', (_, before, after) => {
+        const cache = new Cache(schema);
+        cache.writeQuery(query, {}, data(before));
+        const observed = observe(cache, query);
+
+        cache.writeQuery(mutation, {}, data(after));
+
+        expect(observed.patchCount).toBeGreaterThan(0);
+        expect(observed.data).toEqual(cache.readQuery(query, {}).data);
+      });
+
+      it('gives the same data as reading the query again when an optimistic layer comes and goes', () => {
+        const server = new Cache(schema);
+        server.writeQuery(query, {}, data(red));
+        const cache = new Cache(schema);
+        cache.hydrate(server.extract());
+        const observed = observe(cache, query);
+
+        cache.writeOptimistic('layer', mutation, {}, data(null));
+        expect(observed.data).toEqual(cache.readQuery(query, {}).data);
+        const patchCount = observed.patchCount;
+        expect(patchCount).toBeGreaterThan(0);
+
+        cache.removeOptimistic('layer');
+        expect(observed.patchCount).toBeGreaterThan(patchCount);
+        expect(observed.data).toEqual(cache.readQuery(query, {}).data);
+      });
+    });
+
+    it('gives a fragment on an entity the same data as reading it again', () => {
+      const selections = [field('theme', themes['a fragment next to fields'])];
+      const query = createArtifact('query', 'GetUser', user([spread('UserTheme', selections)]));
+      const fragment = createArtifact('fragment', 'UserTheme', selections);
+      const cache = new Cache(schema);
+      cache.writeQuery(query, {}, userData({ theme: red }));
+
+      const ref = { [FragmentRefKey]: 'User:1' } as unknown as FragmentRefs<string>;
+      const patches: Patch[] = [];
+      const { data } = cache.subscribeFragment(fragment, ref, (notification) => {
+        if (notification.type === 'patch') patches.push(...notification.patches);
+      });
+
+      cache.writeQuery(query, {}, userData({ theme: blue }));
+
+      const value = { __typename: 'Theme', size: 2, meta: { source: 'blue' }, color: 'blue' };
+      expect(patches).toEqual([{ type: 'set', path: ['theme'], value }]);
+      expect(applyPatchesImmutable(data, patches)).toEqual(cache.readFragment(fragment, ref).data);
     });
   });
 });

@@ -11,6 +11,12 @@ const inlineFragmentMatches = (
 ): selection is Extract<Selection, { kind: 'InlineFragment' }> =>
   selection.kind === 'InlineFragment' && (selection.on === undefined || selection.on === typename);
 
+/**
+ * Builds the data of the selections from a stored value.
+ * `options.storageKey` is the key of the record that the value is. It is the root record by default, and null for a
+ * value inside a record: a fragment on such a value has no record to refer to, so its fields are included in the data.
+ * @internal
+ */
 export const denormalize = (
   selections: readonly Selection[],
   storage: Storage,
@@ -22,7 +28,7 @@ export const denormalize = (
     path: PropertyPath,
     selections?: readonly Selection[],
   ) => void,
-  options?: { trackFragmentDeps?: boolean },
+  options?: { trackFragmentDeps?: boolean; storageKey?: StorageKey | null },
 ): { data: unknown; partial: boolean } => {
   let partial = false;
 
@@ -141,7 +147,8 @@ export const denormalize = (
     return fields;
   };
 
-  const data = denormalizeField(RootFieldKey, selections, value, []);
+  const storageKey = options?.storageKey === undefined ? RootFieldKey : options.storageKey;
+  const data = denormalizeField(storageKey, selections, value, []);
 
   return { data, partial };
 };

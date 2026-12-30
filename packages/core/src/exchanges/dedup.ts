@@ -1,9 +1,10 @@
-import type { Exchange, RequestOperation } from '../exchange.ts';
+import type { Exchange, Operation, RequestOperation } from '../exchange.ts';
 import { pipe } from '../stream/pipe.ts';
 import { filter } from '../stream/operators/filter.ts';
 import { merge } from '../stream/operators/merge.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { delay } from '../stream/operators/delay.ts';
+import { empty } from '../stream/sources/empty.ts';
 import { fromArray } from '../stream/sources/from-array.ts';
 import { stringify } from '../utils.ts';
 import { fromValue } from '../stream/index.ts';
@@ -20,11 +21,23 @@ declare module '@mearie/core' {
   }
 }
 
+/** A request that was forwarded once, for every operation that joined it. */
+type SharedRequest = {
+  key: string;
+  dedupKey: string;
+  subscribers: Set<string>;
+};
+
 /**
  * Prevents duplicate in-flight operations by deduplicating requests with identical artifact names and variables.
  *
  * Operations are considered identical if they have the same artifact name and serialized variables.
- * Mutations are never deduplicated. An operation is "in-flight" from when it's first seen until all subscribers tear down.
+ * Mutations are never deduplicated. An operation is "in-flight" from when it's first seen until its first result.
+ * An identical operation that arrives in that time joins it, and gets all of its results until it is torn down.
+ * One that arrives later is forwarded on its own. An operation with `dedup.skip` never joins another one, and is not
+ * joined either.
+ *
+ * Each forwarded operation has a key of its own, as it can outlive the operation it was first forwarded for.
  *
  * Caveats:
  *
@@ -39,8 +52,28 @@ export const dedupExchange = (): Exchange => {
   return ({ forward }) => ({
     name: 'dedup',
     io: (ops$) => {
-      const operations = new Map<string, Set<string>>();
-      const resolved = new Set<string>();
+      // By the key they were forwarded with.
+      const requests = new Map<string, SharedRequest>();
+      // By the key of each operation that joined.
+      const joined = new Map<string, SharedRequest>();
+      // By dedup key. Only requests that can still be joined.
+      const inflight = new Map<string, SharedRequest>();
+      let count = 0;
+
+      // Takes an operation out of its request. Returns the teardown of the request if nobody else waits for it.
+      const leave = (key: string): Operation[] => {
+        const request = joined.get(key);
+        if (!request) return [];
+
+        joined.delete(key);
+        request.subscribers.delete(key);
+        if (request.subscribers.size > 0) return [];
+
+        requests.delete(request.key);
+        if (inflight.get(request.dedupKey) === request) inflight.delete(request.dedupKey);
+
+        return [{ variant: 'teardown', key: request.key, metadata: {} }];
+      };
 
       const skip$ = pipe(
         ops$,
@@ -49,58 +82,45 @@ export const dedupExchange = (): Exchange => {
         ),
       );
 
+      // An operation that is sent again, like a retry, leaves its old request first. This has to happen before it joins
+      // a new one, so this stream is merged before `deduplicate$`.
+      const teardown$ = pipe(
+        ops$,
+        filter((op) => op.variant === 'teardown' || joined.has(op.key)),
+        mergeMap((op) => fromArray<Operation>(joined.has(op.key) ? leave(op.key) : [op])),
+      );
+
       const deduplicate$ = pipe(
         ops$,
         filter(
           (op): op is RequestOperation =>
             op.variant === 'request' && op.artifact.kind !== 'mutation' && op.artifact.kind !== 'fragment',
         ),
-        filter((op) => {
+        mergeMap((op) => {
           const dedupKey = makeDedupKey(op);
-          const isInflight = operations.has(dedupKey) && !resolved.has(dedupKey);
+          const skip = op.metadata.dedup?.skip ?? false;
 
-          if (isInflight) {
-            operations.get(dedupKey)!.add(op.key);
-          } else {
-            operations.set(dedupKey, new Set([op.key]));
+          const shared = skip ? undefined : inflight.get(dedupKey);
+          const request = shared ?? { key: `${op.key}:${++count}`, dedupKey, subscribers: new Set() };
+
+          request.subscribers.add(op.key);
+          joined.set(op.key, request);
+
+          if (shared) {
+            return empty();
           }
 
-          if (!isInflight) {
-            resolved.delete(dedupKey);
-          }
+          requests.set(request.key, request);
+          if (!skip) inflight.set(dedupKey, request);
 
-          return (op.metadata.dedup?.skip ?? false) || !isInflight;
+          return fromValue<Operation>({ ...op, key: request.key });
         }),
         delay(0),
-        filter((op) => {
-          const dedupKey = makeDedupKey(op);
-          const subs = operations.get(dedupKey);
-          return subs?.has(op.key) ?? false;
-        }),
-      );
-
-      const teardown$ = pipe(
-        ops$,
-        filter((op) => op.variant === 'teardown'),
-        filter((teardown) => {
-          for (const [dedupKey, subs] of operations.entries()) {
-            if (subs.delete(teardown.key)) {
-              if (subs.size === 0) {
-                operations.delete(dedupKey);
-                resolved.delete(dedupKey);
-                return true;
-              }
-
-              return false;
-            }
-          }
-
-          return true;
-        }),
+        filter((op) => requests.has(op.key)),
       );
 
       return pipe(
-        merge(skip$, deduplicate$, teardown$),
+        merge(skip$, teardown$, deduplicate$),
         forward,
         mergeMap((result) => {
           if (
@@ -111,11 +131,19 @@ export const dedupExchange = (): Exchange => {
             return fromValue(result);
           }
 
-          const dedupKey = makeDedupKey(result.operation);
-          resolved.add(dedupKey);
-          const subs = operations.get(dedupKey) ?? new Set<string>();
+          const request = requests.get(result.operation.key);
 
-          return fromArray([...subs].map((key) => ({ ...result, operation: { ...result.operation, key } })));
+          if (!request) {
+            return empty();
+          }
+
+          if (inflight.get(request.dedupKey) === request) {
+            inflight.delete(request.dedupKey);
+          }
+
+          return fromArray(
+            [...request.subscribers].map((key) => ({ ...result, operation: { ...result.operation, key } })),
+          );
         }),
       );
     },

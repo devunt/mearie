@@ -1,5 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cacheExchange } from './cache.ts';
+import { httpExchange } from './http.ts';
+import { retryExchange } from './retry.ts';
 import { makeTestOperation, makeTestForward, testExchange, makeTestClient } from './test-utils.ts';
 import type { SchemaMeta, Artifact, FragmentRefs, Selection } from '@mearie/shared';
 import type { Operation, RequestOperation, Exchange, ExchangeIO, OperationResult } from '../exchange.ts';
@@ -18,7 +20,7 @@ import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromPromise } from '../stream/sources/from-promise.ts';
 import type { Source } from '../stream/types.ts';
 import { fromValue } from '../stream/index.ts';
-import { applyPatchesMutable } from '../cache/patch.ts';
+import { applyPatchesImmutable, applyPatchesMutable } from '../cache/patch.ts';
 
 const schema: SchemaMeta = {
   entities: {
@@ -1790,6 +1792,139 @@ describe('cacheExchange', () => {
       sub();
       vi.useRealTimers();
     });
+
+    describe('with retryExchange', () => {
+      const GetUser: Artifact<'query'> = {
+        kind: 'query',
+        name: 'GetUser',
+        body: '',
+        selections: [
+          {
+            kind: 'Field',
+            name: 'user',
+            type: 'User',
+            selections: [
+              { kind: 'Field', name: '__typename', type: 'String' },
+              { kind: 'Field', name: 'id', type: 'ID' },
+              { kind: 'Field', name: 'name', type: 'String' },
+            ],
+          },
+        ],
+      };
+
+      /** A client for a server that answers with the queued error statuses first, and with the user after that. */
+      const setup = () => {
+        const server = { name: 'Alice', statuses: [] as number[], requests: 0 };
+        const client = new Client({
+          schema: { ...schema, scalars: {} },
+          exchanges: [
+            retryExchange({ backoff: () => 100 }),
+            cacheExchange(),
+            httpExchange({
+              url: '/',
+              fetch: async (_, init) => {
+                server.requests++;
+                await Promise.resolve();
+                init!.signal!.throwIfAborted();
+                const status = server.statuses.shift();
+                if (status) return new Response(null, { status });
+                return Response.json({ data: { user: { __typename: 'User', id: '1', name: server.name } } });
+              },
+            }),
+          ],
+        });
+
+        return { server, client };
+      };
+
+      /** Keeps the names and errors that a query shows. */
+      const watch = (source: Source<OperationResult>) => {
+        const shown: string[] = [];
+        let state: { user: { name: string } } | null | undefined;
+        const stop = pipe(
+          source,
+          subscribe({
+            next: ({ data, errors, metadata }) => {
+              if (errors && errors.length > 0) {
+                shown.push(errors[0]!.message);
+                return;
+              }
+              const patches = metadata?.cache?.patches;
+              state = patches ? applyPatchesImmutable(state, patches) : (data as typeof state);
+              shown.push(state!.user.name);
+            },
+          }),
+        );
+        return { shown, stop };
+      };
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it.each([
+        ['succeeded after retries', [500, 500]],
+        ['used up its retries', [500, 500, 500]],
+        ['failed with an error that is not retried', [500, 500, 400]],
+      ])('should retry a refetch of a query that %s', async (_, statuses) => {
+        const { server, client } = setup();
+        await client.query(GetUser, {});
+
+        server.statuses = [...statuses];
+        const query = watch(client.executeQuery(GetUser, {}, { fetchPolicy: 'cache-and-network' }));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(server.requests).toBe(4);
+
+        server.name = 'Bob';
+        server.statuses = [500, 500];
+        query.shown.length = 0;
+        client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(new Set(query.shown)).toEqual(new Set(['Alice', 'Bob']));
+        expect(query.shown.at(-1)).toBe('Bob');
+        query.stop();
+      });
+
+      it('should send the same number of requests for each invalidation', async () => {
+        const { server, client } = setup();
+        const query = watch(client.executeQuery(GetUser, {}));
+        await vi.advanceTimersByTimeAsync(1000);
+
+        const requests: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          server.requests = 0;
+          server.statuses = [500, 500];
+          client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+          await vi.advanceTimersByTimeAsync(1000);
+          requests.push(server.requests);
+        }
+
+        expect(requests).toEqual([3, 3, 3, 3]);
+        query.stop();
+      });
+
+      it.each(['cache-first', 'cache-and-network'] as const)(
+        'should give up on a %s query that shows stale data after the maximum attempts',
+        async (fetchPolicy) => {
+          const { server, client } = setup();
+          await client.query(GetUser, {});
+          client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+
+          server.statuses = Array.from({ length: 50 }, () => 500);
+          const query = watch(client.executeQuery(GetUser, {}, { fetchPolicy }));
+          await vi.advanceTimersByTimeAsync(10_000);
+
+          expect(query.shown.at(-1)).toBe('HTTP 500: ');
+          expect(server.requests).toBeLessThan(10);
+          query.stop();
+        },
+      );
+    });
   });
 
   describe('stale flag handling', () => {
@@ -2510,6 +2645,122 @@ describe('cacheExchange', () => {
 
       sub();
       vi.useRealTimers();
+    });
+
+    describe('in a client', () => {
+      const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      /** A client with a query that shows "Alice". Each mutation is answered by hand. */
+      const setup = async () => {
+        const answers: ((response: unknown) => void)[] = [];
+        const client = new Client({
+          schema: { ...schema, scalars: {} },
+          exchanges: [
+            cacheExchange(),
+            httpExchange({
+              url: '/',
+              fetch: async (_, init) => {
+                if ((init!.body as string).includes('GetUser')) {
+                  return Response.json({ data: { user: { __typename: 'User', id: '1', name: 'Alice' } } });
+                }
+                const answer = Promise.withResolvers<unknown>();
+                init!.signal!.addEventListener('abort', () => answer.reject(init!.signal!.reason));
+                answers.push(answer.resolve);
+                return (await answer.promise) as Response;
+              },
+            }),
+          ],
+        });
+        let data: { user: { name: string } } | null | undefined;
+        const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections: userSelections };
+        pipe(
+          client.executeQuery(query, {}),
+          subscribe({
+            next: (result) => {
+              const patches = result.metadata?.cache?.patches;
+              data = patches ? applyPatchesImmutable(data, patches) : (result.data as typeof data);
+            },
+          }),
+        );
+        await flush();
+
+        const rename = (name: string) => {
+          const controller = new AbortController();
+          const mutation: Artifact<'mutation'> = {
+            kind: 'mutation',
+            name: 'UpdateUser',
+            body: '',
+            selections: mutationSelections,
+          };
+          const optimisticResponse = { updateUser: { __typename: 'User', id: '1', name } };
+          const result = client.mutation(mutation, {}, {
+            signal: controller.signal,
+            metadata: { cache: { optimisticResponse } },
+          } as never);
+          return { result, signal: controller.signal, abort: () => controller.abort() };
+        };
+
+        return { answers, rename, name: () => data?.user.name };
+      };
+
+      it('should show the previous data again when a mutation is aborted before its response', async () => {
+        const { rename, name } = await setup();
+        const mutation = rename('Bob');
+        await flush();
+        expect(name()).toBe('Bob');
+
+        mutation.abort();
+
+        await expect(mutation.result).rejects.toThrow('aborted');
+        expect(name()).toBe('Alice');
+      });
+
+      it('should show the previous data again when a mutation is aborted while its body is read', async () => {
+        const { answers, rename, name } = await setup();
+        const mutation = rename('Bob');
+        await flush();
+        const body = Promise.withResolvers<never>();
+        mutation.signal.addEventListener('abort', () => body.reject(mutation.signal.reason));
+        answers[0]!({ ok: true, json: () => body.promise });
+        await flush();
+        expect(name()).toBe('Bob');
+
+        mutation.abort();
+
+        await expect(mutation.result).rejects.toThrow('aborted');
+        expect(name()).toBe('Alice');
+      });
+
+      it.each([
+        ['first', 0, 'Carol'],
+        ['second', 1, 'Bob'],
+      ])('should keep the data of the other mutation when the %s of two is aborted', async (_, index, other) => {
+        const { rename, name } = await setup();
+        const mutations = [rename('Bob'), rename('Carol')];
+        for (const { result } of mutations) result.catch(() => {});
+        await flush();
+
+        mutations[index]!.abort();
+        await flush();
+        expect(name()).toBe(other);
+
+        mutations[1 - index]!.abort();
+        await flush();
+        expect(name()).toBe('Alice');
+      });
+
+      it('should keep the response of a mutation that finished', async () => {
+        const { answers, rename, name } = await setup();
+        const mutation = rename('Bob');
+        await flush();
+
+        answers[0]!(Response.json({ data: { updateUser: { __typename: 'User', id: '1', name: 'Robert' } } }));
+        await mutation.result;
+        mutation.abort();
+        await flush();
+
+        expect(name()).toBe('Robert');
+      });
     });
 
     it('should forward mutations without optimisticResponse normally', async () => {
@@ -3709,6 +3960,69 @@ describe('cacheExchange', () => {
       ]);
 
       queryUnsub();
+    });
+  });
+
+  describe('optimistic update of an object without a key', () => {
+    it('should show the previous data again after the mutation fails', async () => {
+      const selections: Selection[] = [
+        {
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          selections: [
+            { kind: 'Field', name: '__typename', type: 'String' },
+            { kind: 'Field', name: 'id', type: 'ID' },
+            {
+              kind: 'Field',
+              name: 'theme',
+              type: 'Theme',
+              selections: [{ kind: 'Field', name: 'color', type: 'String' }],
+            },
+          ],
+        },
+      ];
+      const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections };
+      const mutation: Artifact<'mutation'> = { kind: 'mutation', name: 'SetTheme', body: '', selections };
+      const dataWith = (color: string) => ({ user: { __typename: 'User', id: '1', theme: { color } } });
+
+      const http: Exchange = () => ({
+        name: 'http',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            filter((op): op is RequestOperation => op.variant === 'request'),
+            mergeMap((op) =>
+              fromPromise(
+                Promise.resolve(
+                  op.artifact.kind === 'mutation'
+                    ? { operation: op, errors: [new GraphQLError('Not allowed')] }
+                    : { operation: op, data: dataWith('red'), errors: [] },
+                ),
+              ),
+            ),
+          ),
+      });
+      const client = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), http] });
+
+      let data: unknown;
+      const seen: unknown[] = [];
+      pipe(
+        client.executeQuery(query, {}),
+        subscribe({
+          next: (result) => {
+            const patches = result.metadata?.cache?.patches;
+            data = patches ? applyPatchesImmutable(data, patches) : result.data;
+            seen.push(data);
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+
+      const metadata = { cache: { optimisticResponse: dataWith('blue') as never } };
+      await expect(client.mutation(mutation, {}, { metadata })).rejects.toThrow();
+
+      expect(seen).toEqual([dataWith('red'), dataWith('blue'), dataWith('red')]);
     });
   });
 });

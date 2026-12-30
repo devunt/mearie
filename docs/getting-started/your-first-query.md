@@ -193,7 +193,7 @@ export const UserProfile: Component<UserProfileProps> = (props) => {
 
 :::
 
-The build plugin automatically generates TypeScript types as you save. No separate type generation step needed.
+With the Vite plugin, TypeScript types are generated as you save. No separate type generation step needed. In Next.js, run `npx mearie generate` after each change, as described in [Setup](/getting-started/setup#next-js).
 
 ## Write a Mutation
 
@@ -248,7 +248,7 @@ import { useMutation } from '@mearie/vue';
 const props = defineProps<{ userId: string }>();
 const name = ref('');
 
-const { mutate, loading } = useMutation(
+const [updateUser, { loading }] = useMutation(
   graphql(`
     mutation UpdateUserMutation($id: ID!, $name: String!) {
       updateUser(id: $id, input: { name: $name }) {
@@ -260,7 +260,7 @@ const { mutate, loading } = useMutation(
 );
 
 const handleSubmit = async () => {
-  await mutate({ id: props.userId, name: name.value });
+  await updateUser({ id: props.userId, name: name.value });
 };
 </script>
 
@@ -284,7 +284,7 @@ interface Props {
 let { userId }: Props = $props();
 let name = $state('');
 
-const mutation = createMutation(
+const [updateUser, mutation] = createMutation(
   graphql(`
     mutation UpdateUserMutation($id: ID!, $name: String!) {
       updateUser(id: $id, input: { name: $name }) {
@@ -297,7 +297,7 @@ const mutation = createMutation(
 
 const handleSubmit = async (e: SubmitEvent) => {
   e.preventDefault();
-  await mutation.mutate({ id: userId, name });
+  await updateUser({ id: userId, name });
 };
 </script>
 
@@ -320,7 +320,7 @@ interface EditUserFormProps {
 
 export const EditUserForm: Component<EditUserFormProps> = (props) => {
   const [name, setName] = createSignal('');
-  const mutation = createMutation(
+  const [updateUser, mutation] = createMutation(
     graphql(`
       mutation UpdateUserMutation($id: ID!, $name: String!) {
         updateUser(id: $id, input: { name: $name }) {
@@ -333,7 +333,7 @@ export const EditUserForm: Component<EditUserFormProps> = (props) => {
 
   const handleSubmit = async (e: SubmitEvent) => {
     e.preventDefault();
-    await mutation.mutate({ id: props.userId, name: name() });
+    await updateUser({ id: props.userId, name: name() });
   };
 
   return (

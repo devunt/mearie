@@ -1,10 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Artifact, SchemaMeta } from '@mearie/shared';
+import { applyPatchesImmutable } from '../cache/patch.ts';
+import { createClient } from '../client.ts';
+import { cacheExchange } from './cache.ts';
 import { httpExchange } from './http.ts';
 import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
 import { isExchangeError, isGraphQLError } from '../errors.ts';
 import type { Operation } from '../exchange.ts';
-import { createClient } from '../client.ts';
-import { cacheExchange } from './cache.ts';
+import { pipe } from '../stream/pipe.ts';
+import { subscribe } from '../stream/sinks/subscribe.ts';
 import { dedupExchange } from './dedup.ts';
 
 describe('httpExchange', () => {
@@ -442,6 +446,115 @@ describe('httpExchange', () => {
 
       expect(forwardedOps).toHaveLength(1);
       expect(forwardedOps[0]!.variant).toBe('teardown');
+    });
+  });
+
+  describe('requests that replace each other', () => {
+    const GetUser: Artifact<'query'> = {
+      kind: 'query',
+      name: 'GetUser',
+      body: '',
+      selections: [
+        {
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          selections: [
+            { kind: 'Field', name: '__typename', type: 'String' },
+            { kind: 'Field', name: 'id', type: 'ID' },
+            { kind: 'Field', name: 'name', type: 'String' },
+          ],
+        },
+      ],
+    };
+
+    const schema: SchemaMeta = { entities: { User: { keyFields: ['id'] } }, inputs: {}, scalars: {} };
+
+    const answer = (name: string) => Response.json({ data: { user: { __typename: 'User', id: '1', name } } });
+
+    /** A query that shows "first". Each `refetch` sends a request that is answered by hand. */
+    const setup = async () => {
+      mockFetch.mockResolvedValueOnce(answer('first'));
+      const client = createClient({
+        schema: { ...schema, scalars: {} },
+        exchanges: [cacheExchange(), httpExchange({ url: '/' })],
+      });
+      const query = { data: undefined as unknown, errors: [] as string[], unmount: () => {} };
+
+      await new Promise<void>((resolve) => {
+        query.unmount = pipe(
+          client.executeQuery(GetUser, {}),
+          subscribe({
+            next: ({ data, errors, metadata }) => {
+              const patches = metadata?.cache?.patches;
+              if (errors && errors.length > 0) query.errors.push(errors[0]!.message);
+              else query.data = patches ? applyPatchesImmutable(query.data, patches) : data;
+              resolve();
+            },
+          }),
+        );
+      });
+
+      const refetch = async () => {
+        const response = Promise.withResolvers<Response>();
+        const request = { signal: undefined as AbortSignal | undefined, respond: response.resolve };
+        mockFetch.mockImplementationOnce((_, { signal }: { signal: AbortSignal }) => {
+          request.signal = signal;
+          signal.addEventListener('abort', () => response.reject(signal.reason));
+          return response.promise;
+        });
+        client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+        await flush();
+        return request;
+      };
+
+      return { query, refetch };
+    };
+
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    it('should cancel the latest request when the query is unmounted', async () => {
+      const { query, refetch } = await setup();
+      const second = await refetch();
+      const third = await refetch();
+      expect(second.signal!.aborted).toBe(true);
+      expect(third.signal!.aborted).toBe(false);
+
+      query.unmount();
+
+      expect(third.signal!.aborted).toBe(true);
+    });
+
+    it('should not show an older response that arrives after a newer one', async () => {
+      const { query, refetch } = await setup();
+      await refetch();
+      const third = await refetch();
+      const fourth = await refetch();
+
+      fourth.respond(answer('fourth'));
+      await flush();
+      third.respond(answer('third'));
+      await flush();
+
+      expect(query.data).toMatchObject({ user: { name: 'fourth' } });
+      query.unmount();
+    });
+
+    it('should not show an error for a request that is aborted while its body is read', async () => {
+      const { query, refetch } = await setup();
+      const second = await refetch();
+      const body = Promise.withResolvers<never>();
+      second.signal!.addEventListener('abort', () => body.reject(second.signal!.reason));
+      second.respond({ ok: true, json: () => body.promise } as unknown as Response);
+      await flush();
+
+      const third = await refetch();
+      third.respond(answer('third'));
+      await flush();
+
+      expect(query.errors).toEqual([]);
+      expect(query.data).toMatchObject({ user: { name: 'third' } });
+      query.unmount();
     });
   });
 

@@ -549,6 +549,51 @@ describe('retryExchange', () => {
     });
   });
 
+  describe('subscriptions', () => {
+    /** Runs a subscription through events, which are numbers, and errors, which are messages. */
+    const run = async (...events: (number | string)[]) => {
+      vi.useFakeTimers();
+      let sink: Parameters<SubscriptionClient['subscribe']>[1];
+      const client = createClient({
+        schema: { entities: {}, inputs: {}, scalars: {} },
+        exchanges: [
+          retryExchange({ backoff: () => 100, shouldRetry: () => true }),
+          subscriptionExchange({
+            client: {
+              subscribe: (_, latest) => {
+                sink = latest;
+                return () => {};
+              },
+            },
+          }),
+        ],
+      });
+      const shown: unknown[] = [];
+
+      const stop = pipe(
+        client.executeSubscription({ kind: 'subscription', name: 'Count', body: '', selections: [] }, {}),
+        subscribe({ next: ({ data, errors }) => shown.push(errors ? errors[0]!.message : data) }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      for (const event of events) {
+        sink!.next(typeof event === 'number' ? { data: event } : { errors: [{ message: event }] });
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      stop();
+      vi.useRealTimers();
+
+      return shown;
+    };
+
+    it('should count the attempts from the last event', async () => {
+      expect(await run(1, 'a', 2, 'b', 3, 'c', 'd', 4)).toEqual([1, 2, 3, 4]);
+    });
+
+    it('should give up after the maximum attempts without an event', async () => {
+      expect(await run('a', 1, 'b', 'c', 'd')).toEqual([1, 'd']);
+    });
+  });
+
   describe('teardown handling', () => {
     it('should cancel retry on teardown', async () => {
       let callCount = 0;

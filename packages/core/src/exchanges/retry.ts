@@ -39,6 +39,8 @@ export const retryExchange = (options: RetryOptions = {}): Exchange => {
   return ({ forward }) => ({
     name: 'retry',
     io: (ops$) => {
+      // The retries of subscriptions that have received an event, by their metadata.
+      const recovered = new WeakSet<object>();
       const { source: retries$, next } = makeSubject<Operation>();
       const active = new Set<string>();
 
@@ -81,7 +83,14 @@ export const retryExchange = (options: RetryOptions = {}): Exchange => {
         merge(requests$, retriesDelayed$, teardown$),
         forward,
         filter((result) => {
+          const { retry } = result.operation.metadata;
+
           if (!result.errors || result.errors.length === 0) {
+            // The data of a query may come from the cache while its request still fails, so it says nothing about that.
+            if (retry && result.operation.variant === 'request' && result.operation.artifact.kind === 'subscription') {
+              recovered.add(retry);
+            }
+
             return true;
           }
 
@@ -89,7 +98,7 @@ export const retryExchange = (options: RetryOptions = {}): Exchange => {
             return true;
           }
 
-          const attempt = result.operation.metadata.retry?.attempt ?? 0;
+          const attempt = retry && !recovered.has(retry) ? retry.attempt : 0;
 
           if (attempt >= maxAttempts - 1) {
             return true;

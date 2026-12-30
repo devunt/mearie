@@ -1,0 +1,132 @@
+import type { Artifact, ClientOptions, FragmentRefs, SchemaMeta } from '@mearie/core';
+
+type Selection = Artifact['selections'][number];
+
+/** A custom scalar that is a class instance, which the hydration serializer cannot carry. */
+export class Money {
+  readonly amount: number;
+
+  constructor(amount: number) {
+    this.amount = amount;
+  }
+}
+
+type User = {
+  __typename: 'User';
+  id: string;
+  name: string;
+  likes: number;
+  balance: Money;
+};
+
+type UserVariables = { id: string };
+
+type TestSchemaMeta = SchemaMeta<{
+  scalars: { Money: Money };
+  entities: { User: { keyFields: { id: string }; fields: 'id' | 'name' | 'likes' | 'balance' } };
+  queryFields: 'user';
+}>;
+
+export const schema: TestSchemaMeta = {
+  entities: { User: { keyFields: ['id'] } },
+  inputs: {},
+  // Only the types of the scalars are read from the schema.
+  scalars: {} as TestSchemaMeta['scalars'],
+};
+
+export const scalars: ClientOptions<TestSchemaMeta>['scalars'] = {
+  Money: {
+    parse: (value) => new Money(value as number),
+    serialize: (value) => value.amount,
+  },
+};
+
+const idVariableDefs: Artifact['variableDefs'] = [{ name: 'id', type: 'ID' }];
+
+const typename: Selection = { kind: 'Field', name: '__typename', type: 'String' };
+const id: Selection = { kind: 'Field', name: 'id', type: 'ID' };
+const name: Selection = { kind: 'Field', name: 'name', type: 'String' };
+const likes: Selection = { kind: 'Field', name: 'likes', type: 'Int' };
+const balance: Selection = { kind: 'Field', name: 'balance', type: 'Money' };
+
+const userField = (fieldName: string, selections: Selection[], options?: { nullable: boolean }): Selection => ({
+  kind: 'Field',
+  name: fieldName,
+  type: 'User',
+  ...options,
+  args: { id: { kind: 'variable', name: 'id' } },
+  selections,
+});
+
+export const GetUser: Artifact<'query', 'GetUser', { user: User | null }, UserVariables> = {
+  kind: 'query',
+  name: 'GetUser',
+  body: 'query GetUser($id: ID!) { user(id: $id) { __typename id name likes balance } }',
+  selections: [userField('user', [typename, id, name, likes, balance], { nullable: true })],
+  variableDefs: idVariableDefs,
+};
+
+export const GetUserLikes: Artifact<
+  'query',
+  'GetUserLikes',
+  { user: Pick<User, '__typename' | 'id' | 'likes'> | null },
+  UserVariables
+> = {
+  kind: 'query',
+  name: 'GetUserLikes',
+  body: 'query GetUserLikes($id: ID!) { user(id: $id) { __typename id likes } }',
+  selections: [userField('user', [typename, id, likes], { nullable: true })],
+  variableDefs: idVariableDefs,
+};
+
+const userCardSelections = [typename, id, name, likes];
+
+export const UserCard: Artifact<'fragment', 'UserCard', Pick<User, '__typename' | 'id' | 'name' | 'likes'>> = {
+  kind: 'fragment',
+  name: 'UserCard',
+  body: 'fragment UserCard on User { __typename id name likes }',
+  selections: userCardSelections,
+};
+
+export const GetUserCard: Artifact<
+  'query',
+  'GetUserCard',
+  { user: (Pick<User, '__typename' | 'id'> & FragmentRefs<'UserCard'>) | null },
+  UserVariables
+> = {
+  kind: 'query',
+  name: 'GetUserCard',
+  body: `query GetUserCard($id: ID!) { user(id: $id) { __typename id ...UserCard } } ${UserCard.body}`,
+  selections: [
+    userField('user', [typename, id, { kind: 'FragmentSpread', name: 'UserCard', selections: userCardSelections }], {
+      nullable: true,
+    }),
+  ],
+  variableDefs: idVariableDefs,
+};
+
+export const LikeUser: Artifact<
+  'mutation',
+  'LikeUser',
+  { likeUser: Pick<User, '__typename' | 'id' | 'likes'> },
+  UserVariables
+> = {
+  kind: 'mutation',
+  name: 'LikeUser',
+  body: 'mutation LikeUser($id: ID!) { likeUser(id: $id) { __typename id likes } }',
+  selections: [userField('likeUser', [typename, id, likes])],
+  variableDefs: idVariableDefs,
+};
+
+export const UserChanged: Artifact<
+  'subscription',
+  'UserChanged',
+  { userChanged: Pick<User, '__typename' | 'id' | 'name' | 'likes'> },
+  UserVariables
+> = {
+  kind: 'subscription',
+  name: 'UserChanged',
+  body: 'subscription UserChanged($id: ID!) { userChanged(id: $id) { __typename id name likes } }',
+  selections: [userField('userChanged', [typename, id, name, likes])],
+  variableDefs: idVariableDefs,
+};

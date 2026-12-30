@@ -1,15 +1,24 @@
 import { defineConfig } from 'vitest/config';
-import solid from 'vite-plugin-solid';
+import { solidJsx } from './solid-jsx.ts';
 
 export default defineConfig({
-  plugins: [solid({ dev: true, hot: false })],
+  plugins: [solidJsx('dom')],
+  resolve: {
+    conditions: ['browser', 'development'],
+  },
+  ssr: {
+    resolve: {
+      conditions: ['browser', 'development'],
+    },
+  },
   test: {
     name: 'solid',
     globals: true,
     environment: 'happy-dom',
+    setupFiles: ['./src/test-setup.ts'],
     server: {
       deps: {
-        inline: [/solid-js/],
+        inline: [/solid-js/, /@solidjs/],
       },
     },
   },

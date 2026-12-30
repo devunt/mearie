@@ -1,9 +1,13 @@
-import { render } from 'solid-js/web';
+import { flush } from 'solid-js';
+import { render } from '@solidjs/web';
 import { vi } from 'vitest';
-import type { Artifact, Client, OperationResult } from '@mearie/core';
-import { GraphQLError } from '@mearie/core';
-import { makeSubject } from '@mearie/core/stream';
-import { ClientProvider } from './client-provider.tsx';
+import type { Artifact, Client, Exchange, Operation, OperationResult } from '@mearie/core';
+import { GraphQLError, cacheExchange, createClient, stringify } from '@mearie/core';
+import { filter, fromPromise, fromValue, makeSubject, merge, mergeMap, pipe, takeUntil } from '@mearie/core/stream';
+import { ClientProvider } from './client-provider.ts';
+import { scalars, schema } from './test-schema.ts';
+
+type RequestOperation = Extract<Operation, { variant: 'request' }>;
 
 export const createMockClient = () => {
   const subjects = {
@@ -18,9 +22,73 @@ export const createMockClient = () => {
     executeMutation: vi.fn(() => subjects.mutation.source),
     executeSubscription: vi.fn(() => subjects.subscription.source),
     executeFragment: vi.fn(() => subjects.fragment.source),
+    query: vi.fn(),
+    maybeExtension: () => {},
   } as unknown as Client;
 
   return { client, subjects };
+};
+
+type CreateTestClientOptions = {
+  resolve: (operation: RequestOperation) => OperationResult | Promise<OperationResult>;
+  exchanges?: (http: Exchange) => Exchange[];
+};
+
+/**
+ * Creates a real client whose network is `resolve`.
+ * @param options - The options.
+ * @param options.resolve - Answers a query or a mutation. As with `httpExchange`, the answer is dropped when the
+ * operation is torn down first.
+ * @param options.exchanges - Builds the exchanges around the one that calls `resolve`.
+ * @returns The client, and the queries and mutations that reached the network, as `name:variables`.
+ */
+export const createTestClient = ({
+  resolve,
+  exchanges = (http) => [cacheExchange(), http],
+}: CreateTestClientOptions): { client: Client; requests: string[] } => {
+  const requests: string[] = [];
+
+  const http: Exchange = ({ forward }) => ({
+    name: 'http',
+    io: (ops$) => {
+      const isFetched = (op: Operation): op is RequestOperation =>
+        op.variant === 'request' && (op.artifact.kind === 'query' || op.artifact.kind === 'mutation');
+
+      const fetch$ = pipe(
+        ops$,
+        filter(isFetched),
+        mergeMap((op) => {
+          requests.push(`${op.artifact.name}:${stringify(op.variables)}`);
+
+          const result = resolve(op);
+          const teardown$ = pipe(
+            ops$,
+            filter((other) => other.variant === 'teardown' && other.key === op.key),
+          );
+
+          return pipe(result instanceof Promise ? fromPromise(result) : fromValue(result), takeUntil(teardown$));
+        }),
+      );
+
+      const forward$ = pipe(
+        ops$,
+        filter((op) => !isFetched(op)),
+        forward,
+      );
+
+      return merge(fetch$, forward$);
+    },
+  });
+
+  const client = createClient({ schema, scalars, exchanges: exchanges(http) });
+
+  return { client: client as Client, requests };
+};
+
+/** Runs every queued microtask, then applies the updates Solid has batched. */
+export const tick = async (): Promise<void> => {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  flush();
 };
 
 export const renderPrimitive = <T,>(
@@ -30,16 +98,19 @@ export const renderPrimitive = <T,>(
   const result = { current: undefined as T };
   const container = document.createElement('div');
 
-  const dispose = render(() => {
-    return (
+  const Host = () => {
+    result.current = primitive();
+    return null;
+  };
+
+  const dispose = render(
+    () => (
       <ClientProvider client={client}>
-        {(() => {
-          result.current = primitive();
-          return null;
-        })()}
+        <Host />
       </ClientProvider>
-    );
-  }, container);
+    ),
+    container,
+  );
 
   return { result, dispose };
 };

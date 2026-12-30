@@ -895,7 +895,7 @@ export const fixtures = {
   'tab network-only': tab(() => <UserTab fetchPolicy="network-only" />),
   'tab without cache': tab(() => <LikesTab />, { steps: [['GetUserLikes:x']], exchanges: withoutCache }),
   'tab two users': tab(() => <TwoUsersTab />, { steps: [['GetUser:x'], ['GetUserLikes:slow']] }),
-  // The server does not get to the second query, as nothing reads it there.
+  // The server sends the second query just before the response ends, so its data is not in the page.
   'tab waterfall': tab(() => <NextUserTab />),
   'open tab waterfall': tab(() => <NextUserTab isOpen />, { steps: [['GetUser:x'], ['GetUserLikes:x-next']] }),
   // The variables differ between the server and the browser, as with a value that depends on the device.

@@ -10,9 +10,7 @@ Configure Mearie's build plugin, create a client, and connect it to your framewo
 
 Add Mearie's build plugin to enable automatic type generation from your GraphQL documents:
 
-::: code-group
-
-```typescript [Vite]
+```typescript
 // vite.config.ts
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -23,19 +21,51 @@ export default defineConfig({
 });
 ```
 
-```typescript [Next.js]
-// next.config.js
-import withMearie from 'mearie/next';
+For Next.js, see [below](#next-js).
 
-export default withMearie({
-  // Your Next.js config
-});
-```
-
-:::
+Mearie writes the generated files to the `.mearie` folder. Add it to your `.gitignore`, as each build generates it again. On a fresh clone, run `npx mearie generate` before a type check, for example in CI.
 
 ::: tip
-By default, Mearie looks for `./schema.graphql` relative to your `vite.config.ts` or `next.config.js`. For custom schema locations or advanced configuration, see [Codegen Config](/config/codegen).
+By default, Mearie looks for `./schema.graphql` relative to your `vite.config.ts`, or to the folder you run `mearie generate` in. For custom schema locations or advanced configuration, see [Codegen Config](/config/codegen).
+:::
+
+### Next.js
+
+There is no build plugin for Next.js. Run the `mearie` CLI before Next.js instead, in the scripts of your `package.json`:
+
+```json
+{
+  "scripts": {
+    "dev": "mearie generate && next dev",
+    "build": "mearie generate && next build"
+  }
+}
+```
+
+Then add the generated files to `paths` in your `tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "paths": {
+      "$mearie": ["./.mearie/graphql.js"],
+      "$mearie/schema": ["./.mearie/schema.js"]
+    }
+  }
+}
+```
+
+Instead of the type reference below, create `env.d.ts` next to your `tsconfig.json`:
+
+```typescript
+// env.d.ts
+import './.mearie/graphql.d.ts';
+```
+
+Start each file that imports from `@mearie/react` with `'use client'`. This includes the file that renders `ClientProvider`, so put it in a component of its own and use that component in your root layout.
+
+::: warning
+The CLI does not watch your files. Run `npx mearie generate` again each time you change a query or the schema, also while `next dev` is running. Until then, the changed query fails.
 :::
 
 ## Add Type Reference
@@ -137,6 +167,8 @@ export const client = createClient({
 :::
 
 See [Exchanges](/guides/exchanges) for more details on available exchanges and middleware.
+
+If your Solid app renders on the server, create a client for each request instead. See [Server-Side Rendering](/frameworks/solid#server-side-rendering).
 
 ## Set Up Provider
 

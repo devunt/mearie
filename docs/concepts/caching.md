@@ -27,9 +27,9 @@ Both components request the same user. Two network requests for identical data. 
 Beyond redundancy, consistency becomes a problem. A mutation updates the user:
 
 ```typescript
-const { mutate } = useMutation(UpdateUserMutation);
+const [updateUser] = useMutation(UpdateUserMutation);
 
-await mutate({ id: userId, name: 'New Name' });
+await updateUser({ id: userId, name: 'New Name' });
 ```
 
 The mutation succeeds, but components still display old data. They don't know to refetch. You manually track which queries need updating.
@@ -80,7 +80,7 @@ Queries store references to entities instead of copies of data. Multiple queries
 When a mutation updates an entity, the cache updates the stored entity. Every query referencing that entity automatically reflects the change:
 
 ```typescript
-await mutate({ id: '1', name: 'Alicia' });
+await updateUser({ id: '1', name: 'Alicia' });
 ```
 
 Cache updates:
@@ -114,7 +114,7 @@ The cache processes responses in several steps:
 
 ### Entity Identification
 
-Each object needs a unique identifier. GraphQL's `id` or `_id` fields serve this purpose:
+Each object needs a unique identifier. A non-null `id`, `_id` or `uuid` field serves this purpose:
 
 ```graphql
 type User {
@@ -123,7 +123,7 @@ type User {
 }
 ```
 
-The cache uses `User:${id}` as the cache key. An object without an `id` field can't be normalized and is stored inline with its parent.
+The cache uses `User:${id}` as the cache key. An object without such a field can't be normalized and is stored inline with its parent.
 
 ### Denormalization
 
@@ -214,7 +214,7 @@ Normalized caching maintains consistency automatically in most cases:
 Mutations return updated entities. The cache merges changes automatically:
 
 ```typescript
-const { mutate } = useMutation(
+const [updateUser] = useMutation(
   graphql(`
     mutation UpdateUserMutation($id: ID!, $name: String!) {
       updateUser(id: $id, input: { name: $name }) {
@@ -255,7 +255,7 @@ Explicitly refetch queries when needed:
 ```typescript
 const { data, refetch } = useQuery(GetUserQuery, { id: userId });
 
-await refetch();
+refetch();
 ```
 
 Refetching updates the cache with the latest data from the server.
@@ -269,9 +269,9 @@ Normalized caching has constraints:
 The cache can't automatically update lists when entities are added or removed. Adding a new user requires manually updating queries that list users:
 
 ```typescript
-const { mutate } = useMutation(CreateUserMutation);
+const [createUser] = useMutation(CreateUserMutation);
 
-await mutate({ name: 'Charlie' });
+await createUser({ name: 'Charlie' });
 ```
 
 Existing `GetUsersQuery` results don't include Charlie. You must refetch or manually update the cache.

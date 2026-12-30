@@ -1,10 +1,10 @@
 ---
-description: React hooks for queries, mutations, fragments, and subscriptions with full type safety and React Suspense support. Learn about useQuery, useMutation, useFragment, and useSubscription.
+description: React hooks for queries, mutations, fragments, and subscriptions with full type safety. Learn about useQuery, useMutation, useFragment, and useSubscription.
 ---
 
 # React Integration
 
-Mearie provides React hooks for queries, mutations, fragments, and subscriptions with full type safety and React Suspense support.
+Mearie provides React hooks for queries, mutations, fragments, and subscriptions with full type safety.
 
 ## Installation
 
@@ -45,9 +45,7 @@ deno add npm:@mearie/react
 
 Add Mearie's build plugin to enable automatic type generation from your GraphQL documents:
 
-::: code-group
-
-```typescript [Vite]
+```typescript
 // vite.config.ts
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -58,19 +56,10 @@ export default defineConfig({
 });
 ```
 
-```typescript [Next.js]
-// next.config.js
-import withMearie from 'mearie/next';
-
-export default withMearie({
-  // Your Next.js config
-});
-```
-
-:::
+There is no build plugin for Next.js. See [Next.js](/getting-started/setup#next-js) for its setup.
 
 ::: tip
-By default, Mearie looks for `./schema.graphql` relative to your `vite.config.ts` or `next.config.js`. For custom schema locations or advanced configuration, see [Codegen Config](/config/codegen).
+By default, Mearie looks for `./schema.graphql` relative to your `vite.config.ts`, or to the folder you run `mearie generate` in. For custom schema locations or advanced configuration, see [Codegen Config](/config/codegen).
 :::
 
 ### 2. Create Client
@@ -276,42 +265,6 @@ export const ChatMessages = ({ chatId }: ChatMessagesProps) => {
 ```
 
 `data` holds the latest event only, and `previousData` holds the last event received under a previous set of variables.
-
-## React Suspense
-
-Use with React Suspense for simpler loading states:
-
-```tsx
-import { Suspense } from 'react';
-import { graphql } from '$mearie';
-import { useQuery } from '@mearie/react';
-
-const UserProfile = ({ userId }: { userId: string }) => {
-  const { data } = useQuery(
-    graphql(`
-      query GetUserQuery($id: ID!) {
-        user(id: $id) {
-          id
-          name
-          email
-        }
-      }
-    `),
-    { id: userId },
-    { suspense: true },
-  );
-
-  return <h1>{data.user.name}</h1>;
-};
-
-const App = () => {
-  return (
-    <Suspense fallback={<div>Loading...</div>}>
-      <UserProfile userId="123" />
-    </Suspense>
-  );
-};
-```
 
 ## Next Steps
 

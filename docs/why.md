@@ -115,7 +115,7 @@ const query = createQuery(
 ```
 
 ```tsx [Solid]
-import { type Component } from 'solid-js';
+import { type Component, Loading } from 'solid-js';
 import { graphql } from '$mearie';
 import { createQuery } from '@mearie/solid';
 
@@ -137,8 +137,11 @@ export const UserProfile: Component<UserProfileProps> = (props) => {
     () => ({ id: props.userId }),
   );
 
-  if (query.loading) return <div>Loading...</div>;
-  return <h1>{query.data.user.name}</h1>;
+  return (
+    <Loading fallback={<div>Loading...</div>}>
+      <h1>{query.data.user.name}</h1>
+    </Loading>
+  );
 };
 ```
 

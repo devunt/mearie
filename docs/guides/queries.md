@@ -104,7 +104,7 @@ const { data, refetch } = useQuery(
   { id: userId },
 );
 
-await refetch();
+refetch();
 ```
 
 ## Data Ownership
@@ -133,6 +133,8 @@ const user = data ?? previousData;
 `previousData` holds data from a previous set of variables — never an earlier value of the current ones. It skips variables that never produced data, so it is not necessarily the set you used immediately before. `error` and `metadata` are scoped the same way: both reset alongside `data` when variables change.
 
 With `initialData` the swap is atomic instead: the new variables are seeded with the data you supply, so `data` goes straight from the old value to the new one with no intermediate `undefined`, and `loading` stays `false` while the result is confirmed in the background. `initialData` must correspond to the current variables, so re-derive it whenever they change — in development, reusing one `initialData` object across two different sets of variables logs a console warning.
+
+In Solid, a query has no `previousData`, `loading` or `error`, but follows the same principle: the previous variables and their data stay on the page together until the new result arrives, and then both change together. If the request for the new variables fails, `<Errored>` replaces them. See [Loading States](/frameworks/solid#loading-states).
 
 ### Narrowing on `loading`
 
@@ -249,7 +251,7 @@ if (error) {
   const authErrors = error.errors.filter((err) => isGraphQLError(err) && err.extensions?.code === 'UNAUTHENTICATED');
 
   // Check for exchange-specific errors
-  const networkErrors = error.errors.filter((err) => isExchangeError(err, 'httpExchange'));
+  const networkErrors = error.errors.filter((err) => isExchangeError(err, 'http'));
 
   if (authErrors.length > 0) {
     // Handle authentication errors

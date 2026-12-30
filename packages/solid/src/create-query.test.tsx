@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Errored,
   Loading,
+  Show,
   action,
   createEffect,
   createMemo,
@@ -11,6 +12,7 @@ import {
   flush,
   isPending,
   type Accessor,
+  type Component,
 } from 'solid-js';
 import { render, type JSX } from '@solidjs/web';
 import type {
@@ -948,6 +950,104 @@ describe('createQuery errors', () => {
       },
     );
   });
+});
+
+describe('createQuery with a condition directly in <Errored>', () => {
+  type UserQuery = Query<typeof GetUser>;
+  type View = (query: UserQuery, Boundary: Component<{ children: JSX.Element }>) => JSX.Element;
+
+  // Not within an element, which would read the data in another way.
+  const conditions: Record<string, View> = {
+    'a ternary': (query, Boundary) => (
+      <Boundary>{query.data.user ? <p>{query.data.user.name}</p> : <p>nobody</p>}</Boundary>
+    ),
+    '&&': (query, Boundary) => <Boundary>{query.data.user && <p>{query.data.user.name}</p>}</Boundary>,
+    '<Show>': (query, Boundary) => (
+      <Boundary>
+        <Show when={query.data.user}>
+          <p>{query.data.user?.name}</p>
+        </Show>
+      </Boundary>
+    ),
+  };
+
+  /** Shows a query whose first load has failed. */
+  const openFailed = async (condition: string, hasLoading: boolean) => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const root = document.createElement('div');
+    let query!: UserQuery;
+    let reset!: () => void;
+
+    const Boundary = (props: { children: JSX.Element }) => (
+      <Errored
+        fallback={(_error, resetError) => {
+          reset = resetError;
+          return <p>failed</p>;
+        }}
+      >
+        {hasLoading ? <Loading fallback={<p>loading</p>}>{props.children}</Loading> : props.children}
+      </Errored>
+    );
+    const View = () => {
+      query = createQuery(GetUser, () => ({ id: id() }));
+      return conditions[condition]!(query, Boundary);
+    };
+    cleanups.push(
+      render(
+        () => (
+          <ClientProvider client={server.client}>
+            <Loading fallback={<p>page</p>}>
+              <View />
+            </Loading>
+          </ClientProvider>
+        ),
+        root,
+      ),
+    );
+    flush();
+    expect(root.textContent).toBe(hasLoading ? 'loading' : 'page');
+    await server.fail();
+    expect(root.textContent).toBe('failed');
+
+    return { server, root, setId, query, reset: () => reset() };
+  };
+
+  describe.each(Object.keys(conditions).flatMap((name) => [[name, false] as const, [name, true] as const]))(
+    '%s, within <Loading>: %s',
+    (condition, hasLoading) => {
+      it('leaves the error with a refetch', async () => {
+        const { server, root, query } = await openFailed(condition, hasLoading);
+
+        const refetched = query.refetch();
+        await server.respond();
+        await refetched;
+        expect(root.textContent).toBe('Name of 1');
+      });
+
+      it('leaves the error with new variables', async () => {
+        const { server, root, setId } = await openFailed(condition, hasLoading);
+
+        setId('2');
+        await tick();
+        await server.respond();
+        expect(root.textContent).toBe('Name of 2');
+      });
+
+      it('leaves the error with a refetch after a reset', async () => {
+        const { server, root, query, reset } = await openFailed(condition, hasLoading);
+
+        reset();
+        await tick();
+        expect(root.textContent).toBe('failed');
+
+        const refetched = query.refetch();
+        await server.respond();
+        await refetched;
+        expect(root.textContent).toBe('Name of 1');
+      });
+    },
+  );
 });
 
 describe('createQuery re-execution dependencies', () => {

@@ -11,14 +11,15 @@ import {
   flush,
   isPending,
   type Accessor,
+  type Component,
 } from 'solid-js';
 import { isSafeError, render, type JSX } from '@solidjs/web';
 import { fromValue, makeSubject, pipe, tap, type Sink, type Subscription } from '@mearie/core/stream';
 import type { Artifact, Client, DataOf, Exchange, FragmentRefs, OperationResult, VariablesOf } from '@mearie/core';
 import { AggregatedError, ExchangeError, cacheExchange, isAggregatedError, isExchangeError } from '@mearie/core';
 import { ClientProvider } from './client-provider.ts';
-import { createFragment } from './create-fragment.ts';
-import { createQuery } from './create-query.ts';
+import { createFragment, type Fragment } from './create-fragment.ts';
+import { createQuery, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
 import { GetCredits, GetUserCard, GetUserCards, LikeUser, Money, RequiredCard, UserCard } from './test-schema.ts';
 import { createMockClient, createTestClient, makeResult, mockFragment, renderPrimitive, tick } from './test-utils.tsx';
@@ -1417,6 +1418,136 @@ describe('createFragment with a real cache', () => {
 
         await write(GetUserCards, { id: 'c' }, { users: [createUser('1', { name: 'Repaired' })] });
         expect(page.root.textContent).toBe('Repaired');
+      },
+    );
+  });
+
+  describe('with a condition directly in <Errored>', () => {
+    type Card = Fragment<typeof RequiredCard>;
+    type View = (card: Card, Boundary: Component<{ children: JSX.Element }>) => JSX.Element;
+    const noName = { name: null as unknown as string };
+
+    // Not within an element, which would read the data in another way.
+    const conditions: Record<string, View> = {
+      'a ternary': (card, Boundary) => (
+        <Boundary>{card.data.likes > 0 ? <p>{card.data.name}</p> : <p>unpopular</p>}</Boundary>
+      ),
+      '&&': (card, Boundary) => <Boundary>{card.data.likes > 0 && <p>{card.data.name}</p>}</Boundary>,
+      '<Show>': (card, Boundary) => (
+        <Boundary>
+          <Show when={card.data.likes > 0}>
+            <p>{card.data.name}</p>
+          </Show>
+        </Boundary>
+      ),
+    };
+
+    const openCondition = (
+      client: Client,
+      condition: string,
+      hasLoading: boolean,
+      createRef: () => Accessor<FragmentRefs<'RequiredCard'>>,
+    ) => {
+      const root = document.createElement('div');
+      let reset!: () => void;
+
+      const Boundary = (props: { children: JSX.Element }) => (
+        <Errored
+          fallback={(_error, resetError) => {
+            reset = resetError;
+            return <p>failed</p>;
+          }}
+        >
+          {hasLoading ? <Loading fallback={<p>loading</p>}>{props.children}</Loading> : props.children}
+        </Errored>
+      );
+      const View = () => conditions[condition]!(createFragment(RequiredCard, createRef()), Boundary);
+      cleanups.push(
+        render(
+          () => (
+            <ClientProvider client={client}>
+              <Loading fallback={<p>page</p>}>
+                <View />
+              </Loading>
+            </ClientProvider>
+          ),
+          root,
+        ),
+      );
+      flush();
+      expect(root.textContent).toBe(hasLoading ? 'loading' : 'page');
+
+      return { root, reset: () => reset() };
+    };
+
+    /** Shows a fragment whose first result, which comes with that of the parent query, violates `@required`. */
+    const openViolated = async (condition: string, hasLoading: boolean) => {
+      const server = createServer();
+      const [id, setId] = createSignal('1');
+      let parent!: Query<typeof GetUserCard>;
+      const respond = server.hold({ user: createUser('1', noName) });
+      const page = openCondition(server.client, condition, hasLoading, () => {
+        parent = createQuery(GetUserCard, () => ({ id: id() }));
+        return () => parent.data.user as unknown as FragmentRefs<'RequiredCard'>;
+      });
+      await respond();
+      expect(page.root.textContent).toBe('failed');
+
+      const refetch = async () => {
+        const respondAgain = server.hold({ user: createUser('1') });
+        const refetched = parent.refetch();
+        await tick();
+        await respondAgain();
+        await refetched;
+      };
+
+      return { ...page, server, setId, refetch };
+    };
+
+    describe.each(Object.keys(conditions).flatMap((name) => [[name, false] as const, [name, true] as const]))(
+      '%s, within <Loading>: %s',
+      (condition, hasLoading) => {
+        it('leaves a violation with a refetch of the parent query', async () => {
+          const { root, refetch } = await openViolated(condition, hasLoading);
+
+          await refetch();
+          expect(root.textContent).toBe('Name of 1');
+        });
+
+        it('leaves a violation with new variables of the parent query', async () => {
+          const { root, server, setId } = await openViolated(condition, hasLoading);
+
+          const respond = server.hold({ user: createUser('2') });
+          setId('2');
+          await tick();
+          await respond();
+          expect(root.textContent).toBe('Name of 2');
+        });
+
+        it('leaves a violation with a refetch after a reset', async () => {
+          const { root, refetch, reset } = await openViolated(condition, hasLoading);
+
+          reset();
+          await tick();
+          expect(root.textContent).toBe('failed');
+
+          await refetch();
+          expect(root.textContent).toBe('Name of 1');
+        });
+
+        it('leaves missing data with a reset once the data is there', async () => {
+          const server = createServer();
+          const { root, reset } = openCondition(server.client, condition, hasLoading, () =>
+            createMemo(() => Promise.resolve(createCardRef('1') as unknown as FragmentRefs<'RequiredCard'>)),
+          );
+          await tick();
+          expect(root.textContent).toBe('failed');
+
+          await server.write(GetUserCard, { id: '1' }, { user: createUser('1') });
+          reset();
+          await tick();
+          expect(root.textContent).toBe('Name of 1');
+        });
       },
     );
   });

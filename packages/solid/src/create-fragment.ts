@@ -192,14 +192,20 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     { key: itemKey },
   );
 
+  // If the store fails while a computation reads it for the first time, Solid does not subscribe that computation to it,
+  // and it keeps the error forever, as a condition directly in `<Errored>` would. This memo is there before the store
+  // fails, so it hears of the recovery, and whatever reads the data depends on it instead.
+  const data = createMemo(() => {
+    // Before `check`, so that this depends on the store even if `check` throws.
+    const value = store.data;
+    // The store alone is not enough, as it loses its error in the way described above.
+    current().check();
+    return value;
+  });
+
   return {
     get data() {
-      // Before `check`, so that whatever reads the data depends on the store even if `check` throws. In the other order,
-      // the server would also discard that part of the page if the store is still pending.
-      const { data } = store;
-      // The store alone is not enough, as it loses its error in the way described above.
-      current().check();
-      return data;
+      return data();
     },
     get metadata() {
       return current().result().metadata;

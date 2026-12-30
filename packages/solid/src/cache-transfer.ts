@@ -172,6 +172,15 @@ export const drainTransfer = (client: Client): void => {
 };
 
 /**
+ * Returns the client that holds only what the server sent. Like a query, a fragment has to hydrate with what the server
+ * rendered.
+ * @internal
+ * @param client - The client.
+ * @returns The other client, or `undefined` if the server sent nothing.
+ */
+export const getReplica = (client: Client): Client | undefined => inboxes.get(client)?.replica;
+
+/**
  * Reads what the server rendered for a query, which is what the browser has to hydrate it with. Unlike a request to the
  * client, this always answers at once, even if an exchange in front of the cache, such as `dedupExchange`, does not.
  * @internal
@@ -185,7 +194,7 @@ export const readTransfer = (
   query: Artifact<'query'>,
   variables: unknown,
 ): OperationResult | undefined => {
-  const replica = inboxes.get(client)?.replica;
+  const replica = getReplica(client);
   if (!replica) return;
 
   const operation = replica.createOperation(query, variables, { cache: { fetchPolicy: 'cache-only' } });

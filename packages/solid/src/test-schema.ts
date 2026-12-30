@@ -37,7 +37,7 @@ type TestSchemaMeta = SchemaMeta<{
     Cast: { keyFields: { id: string }; fields: 'id' | 'name' };
     Crew: { keyFields: { id: string }; fields: 'id' | 'name' };
   };
-  queryFields: 'user' | 'credits';
+  queryFields: 'user' | 'users' | 'credits';
 }>;
 
 export const schema: TestSchemaMeta = {
@@ -62,7 +62,11 @@ const name: Selection = { kind: 'Field', name: 'name', type: 'String' };
 const likes: Selection = { kind: 'Field', name: 'likes', type: 'Int' };
 const balance: Selection = { kind: 'Field', name: 'balance', type: 'Money' };
 
-const userField = (fieldName: string, selections: Selection[], options?: { nullable: boolean }): Selection => ({
+const userField = (
+  fieldName: string,
+  selections: Selection[],
+  options?: { nullable?: boolean; array?: boolean },
+): Selection => ({
   kind: 'Field',
   name: fieldName,
   type: 'User',
@@ -129,29 +133,33 @@ export const GetCredits: Artifact<'query', 'GetCredits', { credits: Credit[] }, 
   variableDefs: idVariableDefs,
 };
 
-const userCardSelections = [typename, id, name, likes];
+const userCardSelections = [typename, id, name, likes, balance];
 
-export const UserCard: Artifact<'fragment', 'UserCard', Pick<User, '__typename' | 'id' | 'name' | 'likes'>> = {
+export const UserCard: Artifact<'fragment', 'UserCard', User> = {
   kind: 'fragment',
   name: 'UserCard',
-  body: 'fragment UserCard on User { __typename id name likes }',
+  body: 'fragment UserCard on User { __typename id name likes balance }',
   selections: userCardSelections,
 };
 
-export const GetUserCard: Artifact<
-  'query',
-  'GetUserCard',
-  { user: (Pick<User, '__typename' | 'id'> & FragmentRefs<'UserCard'>) | null },
-  UserVariables
-> = {
+const userCardSpread: Selection = { kind: 'FragmentSpread', name: 'UserCard', selections: userCardSelections };
+
+type UserCardRef = Pick<User, '__typename' | 'id'> & FragmentRefs<'UserCard'>;
+
+export const GetUserCard: Artifact<'query', 'GetUserCard', { user: UserCardRef | null }, UserVariables> = {
   kind: 'query',
   name: 'GetUserCard',
   body: `query GetUserCard($id: ID!) { user(id: $id) { __typename id ...UserCard } } ${UserCard.body}`,
-  selections: [
-    userField('user', [typename, id, { kind: 'FragmentSpread', name: 'UserCard', selections: userCardSelections }], {
-      nullable: true,
-    }),
-  ],
+  selections: [userField('user', [typename, id, userCardSpread], { nullable: true })],
+  variableDefs: idVariableDefs,
+};
+
+/** The members of a group, whose id is the variable. */
+export const GetUserCards: Artifact<'query', 'GetUserCards', { users: UserCardRef[] }, UserVariables> = {
+  kind: 'query',
+  name: 'GetUserCards',
+  body: `query GetUserCards($id: ID!) { users(id: $id) { __typename id ...UserCard } } ${UserCard.body}`,
+  selections: [userField('users', [typename, id, userCardSpread], { array: true })],
   variableDefs: idVariableDefs,
 };
 

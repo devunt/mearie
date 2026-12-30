@@ -12,7 +12,7 @@ import { pipe, tap } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
 import { answerUser, balances, caught, controls, type FixtureName } from './ssr-fixtures.tsx';
 import { openPage, renderOnServer } from './ssr-harness.ts';
-import { GetUser, LikeUser, Money } from './test-schema.ts';
+import { GetUser, GetUserCard, LikeUser, Money } from './test-schema.ts';
 import { createTestClient, tick } from './test-utils.tsx';
 
 type Options = Parameters<typeof createTestClient>[0];
@@ -320,6 +320,77 @@ describe('after hydration', () => {
     await tick();
     expect(root.textContent).toBe('Name of 1 likes: 8 balance: Money 1001 likes: 8');
     expect(requests).toEqual(['LikeUser:{"id":"1"}']);
+  });
+
+  it('hydrates a fragment with class scalars without requests, then keeps updating', async () => {
+    const { render, serverText, client, requests, root } = await openFinished('fragment', {
+      resolve: (operation) => answerUser(operation, { likes: 8 }),
+    });
+
+    expect(serverText).toBe('Name of x likes: 7 balance: 100');
+    expect(root.textContent).toBe(serverText);
+    expect(balances.length).toBeGreaterThanOrEqual(1);
+    expect(balances.map((balance) => balance instanceof Money && balance.format())).toEqual(balances.map(() => '100'));
+
+    // The name is in the markup and in the cache, and nowhere else.
+    const page = render.chunks.join('');
+    expect(page.match(/"name@\{\}":"Name of x"/g)).toHaveLength(1);
+    expect(page.match(/Name of x/g)).toHaveLength(2);
+    expect(render.errors).toEqual([]);
+    expect(render.activeOperations).toBe(0);
+    expect(requests).toEqual([]);
+
+    await client.mutation(LikeUser, { id: 'x' });
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 8 balance: 100');
+    expect(requests).toEqual(['LikeUser:{"id":"x"}']);
+  });
+
+  it('keeps a newer browser value when a fragment arrives in a late chunk', async () => {
+    let likes = 8;
+    const page = await open('late fragment');
+    const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes }) });
+    const root = page.hydrate(client);
+    while (!root.textContent.includes('likes: 6') && (await page.feedNext()));
+    expect(root.textContent).toBe('Name of 1 likes: 6 balance: Money 100[b][c]');
+    expect(page.render.chunks.join('')).toContain('Name of 1 likes: 7 balance: 100');
+
+    await client.mutation(LikeUser, { id: '1' });
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 8 balance: Money 100[b][c]');
+
+    while (root.textContent.includes('[b]') && (await page.feedNext()));
+    await tick();
+    const texts = () => [...root.querySelectorAll('p')].map((node) => node.textContent);
+    expect(texts()).toEqual(['Name of 1 likes: 8 balance: Money 100', 'Name of 1 likes: 8 balance: 100']);
+    expect(root.textContent).toContain('[c]');
+
+    likes = 9;
+    await client.mutation(LikeUser, { id: '1' });
+    await tick();
+    expect(texts()).toEqual(['Name of 1 likes: 9 balance: Money 100', 'Name of 1 likes: 9 balance: 100']);
+
+    await page.feedAll();
+    await tick();
+    expect(texts()).toEqual([
+      'Name of 1 likes: 9 balance: Money 100',
+      'Name of 1 likes: 9 balance: 100',
+      'slow likes: 7',
+    ]);
+    expect(requests).toEqual(['LikeUser:{"id":"1"}', 'LikeUser:{"id":"1"}']);
+  });
+
+  it('shows what the browser held before hydration in place of what a fragment was rendered with', async () => {
+    const page = await open('fragment');
+    await page.feedAll();
+    const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes: 8 }) });
+    await client.query(GetUserCard, { id: 'x' });
+
+    const root = page.hydrate(client);
+    await tick();
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 8 balance: 100');
+    expect(requests).toEqual(['GetUserCard:{"id":"x"}']);
   });
 
   it.each(['cache-and-network', 'network-only'] as const)('requests once after hydration for %s', async (fixture) => {

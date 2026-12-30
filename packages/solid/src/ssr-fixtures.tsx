@@ -1,6 +1,6 @@
 import { Errored, Loading, createSignal } from 'solid-js';
 import { generateHydrationScript, renderToStream, renderToString, type JSX } from '@solidjs/web';
-import type { Client, DataOf, Exchange, FetchPolicy, Operation, OperationResult } from '@mearie/core';
+import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
   ExchangeError,
@@ -11,8 +11,9 @@ import {
 } from '@mearie/core';
 import { pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
+import { createFragment } from './create-fragment.ts';
 import { createQuery } from './create-query.ts';
-import { GetUser, GetUserLikes, Money } from './test-schema.ts';
+import { GetUser, GetUserCard, GetUserLikes, Money, UserCard } from './test-schema.ts';
 import { createTestClient } from './test-utils.tsx';
 
 type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
@@ -32,7 +33,7 @@ type Fixture = {
 /** The error the innermost `<Errored>` of the page was given last. */
 export const caught: { error: unknown } = { error: undefined };
 
-/** Every balance `Profile` has read, in order. The markup cannot tell which of them the server had formatted. */
+/** Every balance `Profile` and `Card` read, in order. The markup cannot tell which of them the server had formatted. */
 export const balances: unknown[] = [];
 
 /** What the component of the page that was created last can do. */
@@ -127,6 +128,23 @@ const CachedLikes = (props: { id: string }) => {
   return <p>{`${cached.data.user?.id} likes: ${cached.data.user?.likes}`}</p>;
 };
 
+const Card = (props: { user: FragmentRefs<'UserCard'> | null }) => {
+  const card = createFragment(UserCard, () => props.user);
+  const readBalance = () => {
+    const balance = card.data?.balance;
+    balances.push(balance);
+    return balance;
+  };
+
+  return <p>{`${card.data?.name} likes: ${card.data?.likes} balance: ${readBalance()?.amount}`}</p>;
+};
+
+const CardOwner = (props: { id: string }) => {
+  const query = createQuery(GetUserCard, () => ({ id: props.id }));
+
+  return <Card user={query.data.user} />;
+};
+
 const Boundary = (props: { name: string; children: JSX.Element }) => (
   <Loading fallback={<i>{`[${props.name}]`}</i>}>{props.children}</Loading>
 );
@@ -161,7 +179,7 @@ export const answerUser = (
   const field = operation.artifact.name === 'LikeUser' ? 'likeUser' : 'user';
 
   const data: Record<string, unknown> = { __typename: 'User', id, likes };
-  if (operation.artifact.name === 'GetUser') {
+  if (operation.artifact.name === 'GetUser' || operation.artifact.name === 'GetUserCard') {
     data.name = name;
     data.balance = 100;
   }
@@ -264,6 +282,34 @@ export const fixtures = {
       </ClientProvider>
     ),
     steps: [['GetUser:1'], ['GetUserLikes:1']],
+    answer: (operation) => answerUser(operation, { likes: operation.artifact.name === 'GetUser' ? 6 : 7 }),
+  },
+  fragment: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <CardOwner id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUserCard:x']],
+  },
+  // As in `late`, with a fragment in the second piece. The stream goes on after it.
+  'late fragment': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Profile id="1" />
+        </Boundary>
+        <Boundary name="b">
+          <CardOwner id="1" />
+        </Boundary>
+        <Boundary name="c">
+          <Likes id="slow" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:1'], ['GetUserCard:1'], ['GetUserLikes:slow']],
     answer: (operation) => answerUser(operation, { likes: operation.artifact.name === 'GetUser' ? 6 : 7 }),
   },
   // The variables of the second query come from the first one.

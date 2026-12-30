@@ -67,7 +67,8 @@ const reduceResult = (state: ObserverState<unknown>, key: string, result: Operat
   // Core leaves all errors of a fragment out. Only these are passed on, as Solid writes what is marked as safe into the
   // page with all its details, and replaces any other error with a generic one in production.
   const error = markSafeError(new AggregatedError(violations));
-  return { ...next, emission: { key, data: next.emission?.data, error, metadata: result.metadata } };
+  // A violation never comes before the first data.
+  return { ...next, emission: { ...next.emission!, error } };
 };
 
 export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>>(

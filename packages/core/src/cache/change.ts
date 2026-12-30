@@ -1,5 +1,5 @@
 import type { CursorEntry, DependencyKey, FieldChange, Patch, Storage, Subscription, StalledInfo } from './types.ts';
-import { isEntityLink, isEntityLinkArray, isEntityLinkArrayEqual, isNormalizedRecord } from './utils.ts';
+import { isEntityLink, isEntityLinkArray, isEntityLinkArrayEqual } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
 import type { CursorRegistry } from './cursor.ts';
 import { traceSelections } from './cursor.ts';
@@ -70,13 +70,11 @@ export const processScalarChanges = (
       if (!sub) continue;
 
       let patchValue: unknown = change.newValue;
-      if (
-        entry.selections &&
-        (isNormalizedRecord(change.newValue) ||
-          (Array.isArray(change.newValue) && change.newValue.some((v) => isNormalizedRecord(v))))
-      ) {
+      if (entry.selections) {
         const mergedValue = storage[change.storageKey]?.[change.fieldKey] ?? change.newValue;
-        const { data } = denormalize(entry.selections, storage, mergedValue, sub.variables);
+        const { data } = denormalize(entry.selections, storage, mergedValue, sub.variables, undefined, {
+          storageKey: null,
+        });
         patchValue = data;
       }
 

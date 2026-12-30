@@ -232,6 +232,186 @@ describe('cacheExchange', () => {
 
         expect(results[0]!.data).toBeNull();
       });
+
+      describe('when the data arrives later', () => {
+        const field = (name: string): Selection => ({ kind: 'Field', name, type: 'String' });
+        const user = (...selections: Selection[]): Selection => ({
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          selections,
+        });
+        const key = [field('__typename'), field('id')];
+
+        const createTestClient = () => {
+          const requests: string[] = [];
+          const http: Exchange = () => ({
+            name: 'http',
+            io: (ops$) =>
+              pipe(
+                ops$,
+                filter((op): op is RequestOperation => op.variant === 'request'),
+                map((op) => {
+                  requests.push(op.artifact.name);
+                  return { operation: op, data: op.variables, errors: [] };
+                }),
+              ),
+          });
+          const testClient = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), http] });
+
+          // The server answers with the variables.
+          const write = (
+            kind: 'query' | 'mutation',
+            name: string,
+            data: Record<string, unknown>,
+            fields: Selection[],
+          ) =>
+            kind === 'query'
+              ? testClient.query({ kind, name, body: '', selections: fields }, data, { fetchPolicy: 'network-only' })
+              : testClient.mutation({ kind, name, body: '', selections: fields }, data);
+
+          const watch = (selections: Selection[]) => {
+            const results: Pick<OperationResult, 'data' | 'metadata'>[] = [];
+            const stop = pipe(
+              testClient.executeQuery(
+                { kind: 'query', name: 'CacheOnly', body: '', selections },
+                {},
+                { fetchPolicy: 'cache-only' },
+              ),
+              subscribe({ next: ({ data, metadata }) => results.push({ data, metadata }) }),
+            );
+            return { results, stop };
+          };
+
+          return { testClient, requests, write, watch };
+        };
+
+        it('should stay null until all of it is cached and then follow changes', async () => {
+          const { requests, write, watch } = createTestClient();
+          const { results, stop } = watch([field('version'), user(...key, field('name'))]);
+
+          await write('query', 'Version', { version: '1' }, [field('version')]);
+          await write('query', 'UserId', { user: { __typename: 'User', id: '1' } }, [user(...key)]);
+          expect(results).toEqual([{ data: null }]);
+
+          const alice = { __typename: 'User', id: '1', name: 'Alice' };
+          await write('query', 'UserName', { user: alice }, [user(...key, field('name'))]);
+          expect(results.slice(1)).toEqual([{ data: { version: '1', user: alice } }]);
+
+          await write('mutation', 'Rename', { user: { ...alice, name: 'Bob' } }, [user(...key, field('name'))]);
+          expect(results.slice(2)).toEqual([
+            { metadata: { cache: { patches: [{ type: 'set', path: ['user', 'name'], value: 'Bob' }] } } },
+          ]);
+
+          stop();
+          await write('mutation', 'RenameAgain', { user: { ...alice, name: 'Carol' } }, [user(...key, field('name'))]);
+          expect(results).toHaveLength(3);
+          expect(requests).toEqual(['Version', 'UserId', 'UserName', 'Rename', 'RenameAgain']);
+        });
+
+        it('should show it once a fragment has all fields of an object without a key', async () => {
+          const address = (name: string): Selection => ({
+            kind: 'Field',
+            name: 'address',
+            type: 'Address',
+            selections: [field(name)],
+          });
+          const { write, watch } = createTestClient();
+          const { results, stop } = watch([
+            user(...key, { kind: 'FragmentSpread', name: 'City', selections: [address('city')] }),
+          ]);
+
+          const alice = { __typename: 'User', id: '1' };
+          await write('query', 'Street', { user: { ...alice, address: { street: 'Main' } } }, [
+            user(...key, address('street')),
+          ]);
+          expect(results).toEqual([{ data: null }]);
+
+          await write('query', 'City', { user: { ...alice, address: { city: 'Paris' } } }, [
+            user(...key, address('city')),
+          ]);
+          expect(results).toHaveLength(2);
+          expect(results[1]!.data).toMatchObject({ user: alice });
+          stop();
+        });
+
+        it('should show its first data before a change that another query makes when it gets its own', async () => {
+          const { testClient, write, watch } = createTestClient();
+          const users: Selection[] = [{ kind: 'Field', name: 'users', type: 'User', array: true, selections: key }];
+          const first = { __typename: 'User', id: '1' };
+          const both = { users: [first, { __typename: 'User', id: '2' }] };
+
+          const stopOther = pipe(
+            testClient.executeQuery(
+              { kind: 'query', name: 'Other', body: '', selections: users },
+              {},
+              { fetchPolicy: 'cache-only' },
+            ),
+            subscribe({
+              next: ({ data }) => {
+                if (data) void write('mutation', 'Add', both, users);
+              },
+            }),
+          );
+          const { results, stop } = watch(users);
+
+          await write('query', 'Users', { users: [first] }, users);
+
+          const patch = {
+            type: 'splice',
+            path: ['users'],
+            index: 1,
+            deleteCount: 0,
+            items: [{ __typename: 'User', id: '2' }],
+          };
+          expect(results).toEqual([
+            { data: null },
+            { data: { users: [first] } },
+            { metadata: { cache: { patches: [patch] } } },
+          ]);
+          stop();
+          stopOther();
+        });
+
+        it('should mark it as stale if a part of it was invalidated before', async () => {
+          const { testClient, write, watch } = createTestClient();
+          await write('query', 'Version', { version: '1' }, [field('version')]);
+          const { results, stop } = watch([field('version'), field('viewer')]);
+
+          testClient.extension('cache').invalidate({ __typename: 'Query', $field: 'version' });
+          await write('query', 'Viewer', { viewer: 'Alice' }, [field('viewer')]);
+
+          expect(results).toEqual([
+            { data: null },
+            { data: { version: '1', viewer: 'Alice' }, metadata: { cache: { stale: true } } },
+          ]);
+          stop();
+        });
+
+        it('should not answer a cache-first query that waits for its own request', async () => {
+          const http: Exchange = () => ({
+            name: 'http',
+            io: (ops$) =>
+              pipe(
+                ops$,
+                filter((op): op is RequestOperation => op.variant === 'request' && op.artifact.kind === 'mutation'),
+                map((op) => ({ operation: op, data: op.variables, errors: [] })),
+              ),
+          });
+          const testClient = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), http] });
+          const selections = [field('version')];
+          const results: OperationResult[] = [];
+          const stop = pipe(
+            testClient.executeQuery({ kind: 'query', name: 'CacheFirst', body: '', selections }, {}),
+            subscribe({ next: (result) => results.push(result) }),
+          );
+
+          await testClient.mutation({ kind: 'mutation', name: 'Write', body: '', selections }, { version: '1' });
+
+          expect(results).toEqual([]);
+          stop();
+        });
+      });
     });
 
     describe('per-operation overrides', () => {
@@ -4387,6 +4567,24 @@ describe('cacheExchange', () => {
 
       write(nameAndEmail, bob('bob@example.com'));
       expect(seen).toEqual([shown(null), shown(bob('bob@example.com'))]);
+      expect(requestsOf('GetUser')).toBe(0);
+    });
+
+    it('should show a cache-only query optimistic data, then null, and then all data once it is cached', () => {
+      const { mutate, fail, write, requestsOf, observe } = setup();
+      const seen = observe('GetUser', nameAndEmail, 'cache-only');
+
+      mutate('SetUser', nameAndEmail, bob('optimistic'));
+      fail('SetUser');
+      write(nameOnly, ann);
+      expect(seen).toEqual([shown(null), shown(bob('optimistic')), shown(null)]);
+
+      write(emailOnly, ann);
+      write(emailOnly, { user: userData('1', { email: 'new@example.com' }) });
+      expect(seen.slice(3)).toEqual([
+        shown(ann),
+        shown({ user: userData('1', { name: 'Ann', email: 'new@example.com' }) }),
+      ]);
       expect(requestsOf('GetUser')).toBe(0);
     });
 

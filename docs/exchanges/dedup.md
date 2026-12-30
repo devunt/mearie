@@ -66,7 +66,7 @@ The fetch policy decides whether a query is answered from the cache and follows 
 A query without a `fetchPolicy` is not deduplicated with one that sets it, even if it is the same as the default of `cacheExchange`. Set the default only on the exchange to avoid the second request.
 
 ::: warning
-A `cache-only` query does not wait for another query that is fetching the same data, for example in a parent component. If the data is not cached when it starts, it gets `null` and stays `null` until it runs again, even after the data has arrived. Give both queries the same policy instead, for example by leaving out `fetchPolicy` on both, and they share one request.
+A `cache-only` query does not wait for another query that is fetching the same data, for example in a parent component. If the data is not cached when it starts, it gets `null` first, and the data once all of it has arrived in the cache. To wait for the data instead, give both queries the same policy, for example by leaving out `fetchPolicy` on both, and they share one request.
 :::
 
 ## Real-World Example

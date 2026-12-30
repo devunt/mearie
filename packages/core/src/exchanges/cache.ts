@@ -249,6 +249,23 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
 
             const listener = (notification: CacheNotification) => {
               if (notification.type === 'patch') {
+                // A cache-only query has no request that brings its first data. Once all of it is cached, a patch replaces
+                // the whole data.
+                if (
+                  operationFetchPolicy === 'cache-only' &&
+                  notification.patches.some(({ path }) => path.length === 0)
+                ) {
+                  const { stale } = cache.readQuery(op.artifact, op.variables);
+                  subscriptionHasData.set(op.key, true);
+                  results.next({
+                    operation: op,
+                    data: applyPatchesImmutable<unknown>(null, notification.patches),
+                    ...(stale && { metadata: { cache: { stale: true } } }),
+                    errors: [],
+                  });
+                  return;
+                }
+
                 if (!subscriptionHasData.get(op.key)) return;
                 results.next({
                   operation: op,

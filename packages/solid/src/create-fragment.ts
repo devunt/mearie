@@ -27,18 +27,18 @@ import { itemKey, keepScalars, shouldThrow, type Emission } from './emission.ts'
 export type CreateFragmentOptions = FragmentOptions;
 
 export type Fragment<T extends Artifact<'fragment'>> = {
-  data: DataOf<T>;
-  metadata: OperationResult['metadata'];
+  readonly data: DataOf<T>;
+  readonly metadata: OperationResult['metadata'];
 };
 
 export type FragmentList<T extends Artifact<'fragment'>> = {
-  data: DataOf<T>[];
-  metadata: OperationResult['metadata'];
+  readonly data: DataOf<T>[];
+  readonly metadata: OperationResult['metadata'];
 };
 
 export type OptionalFragment<T extends Artifact<'fragment'>> = {
-  data: DataOf<T> | null;
-  metadata: OperationResult['metadata'];
+  readonly data: DataOf<T> | null;
+  readonly metadata: OperationResult['metadata'];
 };
 
 type CreateFragmentFn = {

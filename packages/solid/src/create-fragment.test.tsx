@@ -1,4 +1,4 @@
-import { afterEach, describe, it, expect, type Mock } from 'vitest';
+import { afterEach, describe, it, expect, expectTypeOf, type Mock } from 'vitest';
 import {
   Errored,
   For,
@@ -18,7 +18,7 @@ import { fromValue, makeSubject, pipe, tap, type Sink, type Subscription } from 
 import type { Artifact, Client, DataOf, Exchange, FragmentRefs, OperationResult, VariablesOf } from '@mearie/core';
 import { AggregatedError, ExchangeError, cacheExchange, isAggregatedError, isExchangeError } from '@mearie/core';
 import { ClientProvider } from './client-provider.ts';
-import { createFragment } from './create-fragment.ts';
+import { createFragment, type Fragment, type FragmentList, type OptionalFragment } from './create-fragment.ts';
 import { createQuery, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
 import { GetCredits, GetUserCard, GetUserCards, LikeUser, Money, RequiredCard, UserCard } from './test-schema.ts';
@@ -79,6 +79,15 @@ describe('createFragment', () => {
 
     expect(result.current.data).toBeNull();
     dispose();
+  });
+
+  it('gives fields that cannot be written to', () => {
+    type Card = DataOf<typeof UserCard>;
+    type Fields<TData> = { readonly data: TData; readonly metadata: OperationResult['metadata'] };
+
+    expectTypeOf<Fragment<typeof UserCard>>().toEqualTypeOf<Fields<Card>>();
+    expectTypeOf<FragmentList<typeof UserCard>>().toEqualTypeOf<Fields<Card[]>>();
+    expectTypeOf<OptionalFragment<typeof UserCard>>().toEqualTypeOf<Fields<Card | null>>();
   });
 
   it('should throw when fragment data is not found', () => {

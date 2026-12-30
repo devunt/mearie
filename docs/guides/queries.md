@@ -104,7 +104,7 @@ const { data, refetch } = useQuery(
   { id: userId },
 );
 
-await refetch();
+refetch();
 ```
 
 ## Data Ownership
@@ -249,7 +249,7 @@ if (error) {
   const authErrors = error.errors.filter((err) => isGraphQLError(err) && err.extensions?.code === 'UNAUTHENTICATED');
 
   // Check for exchange-specific errors
-  const networkErrors = error.errors.filter((err) => isExchangeError(err, 'httpExchange'));
+  const networkErrors = error.errors.filter((err) => isExchangeError(err, 'http'));
 
   if (authErrors.length > 0) {
     // Handle authentication errors

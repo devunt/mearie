@@ -278,10 +278,9 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
   const sendRefetch = async (): Promise<void> => {
     const signal = readOptions()?.signal;
-    const end = new AbortController();
-    const ends = AbortSignal.any([disposal.signal, end.signal, ...(signal ? [signal] : [])]);
+    const abort = signal ? AbortSignal.any([disposal.signal, signal]) : disposal.signal;
     const waitFor = <V>(read: () => V) => {
-      const value = runWithOwner(refetchOwner, () => until(read, { signal: ends }));
+      const value = runWithOwner(refetchOwner, () => until(read, { signal: abort }));
       value.catch(() => {});
       return value;
     };
@@ -289,12 +288,13 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
     // Within an action, only a reader that was created in it sees the data before the action ends, and the action may
     // wait for this very promise. So both are created here, before anything is awaited.
-    const [isHandedOver, setHandedOver] = createSignal(false);
-    const isReadable = waitFor(() => isHandedOver() && (result(), true));
-    const hasVariables = waitFor(request);
+    const [step, setStep] = createSignal<'request' | 'result' | 'end'>('request');
+    const isReadable = waitFor(() => step() === 'end' || (step() === 'result' && (result(), true)));
+    const hasVariables = waitFor(() => latest(request));
 
     try {
-      // Variables that were set right before take effect in a microtask, unless they are still loading themselves.
+      // Variables that were set right before take effect in a microtask, unless they are still loading themselves. Their
+      // data may be loading, which holds them back everywhere else.
       await hasVariables;
 
       const { key, variables: current } = latest(request);
@@ -303,26 +303,24 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         new Promise<OperationResult>((resolve) => {
           unsubscribe = pipe(source, subscribe({ next: resolve }));
         }),
-        // Ends the wait when the component is gone or the signal is aborted. It does not resolve before the handover.
+        // Ends the wait when the component is gone or the signal is aborted. It does not resolve before the next step.
         isReadable as Promise<never>,
       ]);
 
       const errors = answer.errors ?? [];
-      // A violation of `@required` is an answer, too. A query that follows the cache gets it from there.
-      const isFollowing = isSubscribedToCache(readOptions()) && !untrack(skip);
-      const isAnswer =
-        errors.length === 0 || (!isFollowing && errors.some((error) => isExchangeError(error, 'required')));
+      // The response to a violation of `@required` is fine, so `result` has to show that.
+      const isAnswer = errors.every((error) => isExchangeError(error, 'required'));
 
       if (isAnswer && latest(request).key === key) {
         refetched = { key, answer, source };
-        setHandedOver(true);
+        setStep('result');
         void refresh(result);
         await isReadable;
       }
 
       if (errors.length > 0) throw new AggregatedError(errors);
     } finally {
-      end.abort();
+      setStep('end');
       unsubscribe?.();
     }
   };

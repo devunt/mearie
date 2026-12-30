@@ -95,9 +95,11 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
             const doSubscribe = () => {
               if (completed) return;
 
-              let failed = false;
+              // A client can hold on to its connection for an attempt that failed until that is unsubscribed from.
+              unsubscribe?.();
+              unsubscribe = undefined;
 
-              const stop = client.subscribe(
+              unsubscribe = client.subscribe(
                 {
                   operationName: op.artifact.name,
                   query: op.artifact.body,
@@ -154,9 +156,6 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
                       ],
                     });
 
-                    failed = true;
-                    unsubscribe = undefined;
-
                     // The error may have made the app close the subscription.
                     if (completed) return;
 
@@ -166,9 +165,6 @@ export const subscriptionExchange = (options: SubscriptionExchangeOptions): Exch
                   complete: observer.complete,
                 },
               );
-
-              // The client can report an error before it returns.
-              if (!failed) unsubscribe = stop;
             };
 
             void Promise.resolve().then(doSubscribe);

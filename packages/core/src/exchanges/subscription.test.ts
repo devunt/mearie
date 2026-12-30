@@ -445,6 +445,7 @@ describe('subscriptionExchange', () => {
       expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(subscription.times).toEqual([0]);
+      expect(subscription.attempt(0).unsubscribe).toHaveBeenCalledOnce();
     });
 
     it('should not subscribe again when the client completes during the delay', async () => {
@@ -455,6 +456,9 @@ describe('subscriptionExchange', () => {
       expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(subscription.times).toEqual([0]);
+
+      subscription.close();
+      expect(subscription.attempt(0).unsubscribe).toHaveBeenCalledOnce();
     });
 
     it('should not wait when the error makes the app close the subscription', async () => {
@@ -462,20 +466,47 @@ describe('subscriptionExchange', () => {
 
       expect(subscription.received).toEqual(['rejected']);
       expect(vi.getTimerCount()).toBe(0);
+      expect(subscription.attempt(0).unsubscribe).toHaveBeenCalledOnce();
     });
 
     it.each([
       ['before', ({ sink }: Attempt) => sink.error(new Error('rejected'))],
       ['after', failAlways],
-    ])('should unsubscribe from the current attempt when one failed %s the client returned', async (_name, fail) => {
+    ])('should unsubscribe from an attempt that failed %s the client returned', async (_name, fail) => {
+      const log: string[] = [];
       const subscription = await run((attempt, index) => {
-        if (index === 0) fail(attempt);
+        log.push(`subscribe ${index}`);
+        vi.mocked(attempt.unsubscribe).mockImplementation(() => void log.push(`unsubscribe ${index}`));
+        if (index < 2) fail(attempt);
       });
-      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(3000);
 
       subscription.close();
 
-      expect(subscription.attempt(1).unsubscribe).toHaveBeenCalledOnce();
+      expect(log).toEqual([
+        'subscribe 0',
+        'unsubscribe 0',
+        'subscribe 1',
+        'unsubscribe 1',
+        'subscribe 2',
+        'unsubscribe 2',
+      ]);
+    });
+
+    it('should not unsubscribe twice when the next attempt fails at once and the app closes the subscription', async () => {
+      const subscription = await run(
+        (attempt, index) => {
+          if (index === 0) failAlways(attempt);
+          else attempt.sink.error(new Error('failed at once'));
+        },
+        (result, close) => {
+          if (result.errors?.[0]?.message === 'failed at once') close();
+        },
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(subscription.times).toEqual([0, 1000]);
+      expect(subscription.attempt(0).unsubscribe).toHaveBeenCalledOnce();
     });
   });
 

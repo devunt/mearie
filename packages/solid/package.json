@@ -29,8 +29,8 @@
     "typescript": "catalog:"
   },
   "peerDependencies": {
-    "@solidjs/web": "^2.0.0",
-    "solid-js": "^2.0.0"
+    "@solidjs/web": "^2.0.6",
+    "solid-js": "^2.0.6"
   },
   "publishConfig": {
     "access": "public",

@@ -698,6 +698,11 @@ describe('createSubscription errors', () => {
     await tick();
     expect(() => result.current.data).toThrow('1 error(s) occurred');
 
+    // An error that would leave the screen as it is does not bring the event before the violation back.
+    subjects.subscription.next(makeResult(undefined, { errors: [{ message: 'Boom' }] }));
+    await tick();
+    expect(() => result.current.data).toThrow('1 error(s) occurred');
+
     subjects.subscription.next(makeResult({ id: '3' }));
     await tick();
     expect(result.current.data).toEqual({ id: '3' });
@@ -878,7 +883,7 @@ describe('createSubscription reset', () => {
     expect(server.log).toEqual(['open a']);
   });
 
-  it('shows the event before a @required violation, also when the subscription starts over', async () => {
+  it('shows nothing after a @required violation until the next event, also when the subscription starts over', async () => {
     const { client, subjects } = createMockClient();
     const [ch, setCh] = createSignal('a');
     const [skip, setSkip] = createSignal(false);
@@ -900,19 +905,22 @@ describe('createSubscription reset', () => {
 
     page.reset();
     await tick();
-    expect(page.root.textContent).toBe('{"seq":1}');
+    expect(page.root.textContent).toBe('nothing yet');
 
     setSkip(true);
     await tick();
-    expect(page.root.textContent).toBe('{"seq":1}');
+    expect(page.root.textContent).toBe('nothing yet');
 
     setCh('b');
     await tick();
+    setCh('a');
+    setSkip(false);
+    await tick();
     expect(page.root.textContent).toBe('nothing yet');
 
-    setCh('a');
+    subjects.subscription.next(makeResult({ seq: 3 }));
     await tick();
-    expect(page.root.textContent).toBe('{"seq":1}');
+    expect(page.root.textContent).toBe('{"seq":3}');
   });
 
   it('dismisses the error in every error boundary that shows it', async () => {

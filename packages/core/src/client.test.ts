@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import type { Artifact, Selection } from '@mearie/shared';
 import type { Exchange, Operation, OperationResult } from './exchange.ts';
 import { createClient } from './client.ts';
+import { cacheExchange } from './exchanges/cache.ts';
+import { dedupExchange } from './exchanges/dedup.ts';
 import { AggregatedError, GraphQLError, ExchangeError } from './errors.ts';
 import { pipe } from './stream/pipe.ts';
 import { filter } from './stream/operators/filter.ts';
@@ -185,6 +187,57 @@ describe('Client.query()', () => {
       traceId: 'execute-query-1',
       cache: { fetchPolicy: 'cache-and-network' },
     });
+  });
+});
+
+describe('variables with dates', () => {
+  const query: Artifact<'query'> = {
+    kind: 'query',
+    name: 'Events',
+    body: '',
+    selections: [{ kind: 'Field', name: 'events', type: 'String', args: { from: { kind: 'variable', name: 'from' } } }],
+    variableDefs: [],
+  };
+  const january = { from: new Date('2026-01-01') };
+  const february = { from: new Date('2026-02-01') };
+
+  const setup = (...exchanges: Exchange[]) =>
+    createClient({
+      schema: { entities: {}, inputs: {}, scalars: {} },
+      exchanges: [
+        ...exchanges,
+        () => ({
+          name: 'server',
+          io: (ops$) =>
+            pipe(
+              ops$,
+              filter((op) => op.variant === 'request'),
+              mergeMap((operation) => {
+                const { from } = operation.variables as { from: Date };
+                return fromPromise(Promise.resolve({ operation, data: { events: `since ${from.toISOString()}` } }));
+              }),
+            ),
+        }),
+      ],
+    });
+
+  it('should not answer a query from the cache of another date', async () => {
+    const client = setup(cacheExchange());
+
+    await client.query(query, january);
+
+    expect(await client.query(query, february)).toEqual({ events: 'since 2026-02-01T00:00:00.000Z' });
+  });
+
+  it('should not share a request between queries for different dates', async () => {
+    const client = setup(dedupExchange());
+
+    const results = await Promise.all([client.query(query, january), client.query(query, february)]);
+
+    expect(results).toEqual([
+      { events: 'since 2026-01-01T00:00:00.000Z' },
+      { events: 'since 2026-02-01T00:00:00.000Z' },
+    ]);
   });
 });
 

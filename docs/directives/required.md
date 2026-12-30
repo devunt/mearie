@@ -153,7 +153,7 @@ const CommentPage = ({ commentId }: { commentId: string }) => {
 
 ### Arrays with Required Fields
 
-Filter out items with null required fields:
+Handle items with null required fields:
 
 ```typescript
 const PostList = () => {
@@ -178,7 +178,7 @@ const PostList = () => {
 };
 ```
 
-Posts with null titles are filtered out automatically.
+Posts with null titles become `null` in the list, so check each item before you use it.
 
 ## Best Practices
 

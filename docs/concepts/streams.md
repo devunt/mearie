@@ -67,7 +67,8 @@ subscription.unsubscribe(); // Cancel and cleanup
 Every exchange follows this pattern:
 
 ```typescript
-type Exchange = (input: ExchangeInput) => ExchangeIO;
+type Exchange = (input: ExchangeInput) => ExchangeResult;
+type ExchangeResult = { name: string; io: ExchangeIO };
 type ExchangeIO = (operations: Source<Operation>) => Source<OperationResult>;
 ```
 

@@ -235,7 +235,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   });
                 }
                 if (shouldRefetchStaleQuery(op)) {
-                  refetch$.next(op);
+                  // The operation may be a retry of an earlier request. This request is a new one, with all its attempts.
+                  refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
                 }
               }
             };

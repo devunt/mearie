@@ -1,4 +1,4 @@
-import { Errored, Loading, NoHydration, createSignal } from 'solid-js';
+import { Errored, Loading, NoHydration, createMemo, createSignal } from 'solid-js';
 import { generateHydrationScript, isServer, renderToStream, renderToString, type JSX } from '@solidjs/web';
 import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
@@ -55,6 +55,8 @@ export const balances: unknown[] = [];
 export const controls: {
   like: () => Promise<unknown>;
   refetch: () => Promise<void>;
+  /** Loads the ref again, which stays the same. */
+  reload: () => void;
   reset: () => void;
   setFetchPolicy: (fetchPolicy: FetchPolicy) => void;
   setId: (id: string) => void;
@@ -62,6 +64,7 @@ export const controls: {
 } = {
   like: () => Promise.reject(new Error('No component was created')),
   refetch: () => Promise.reject(new Error('No component was created')),
+  reload: () => {},
   reset: () => {},
   setFetchPolicy: () => {},
   setId: () => {},
@@ -212,6 +215,26 @@ const RequiredCardOwner = (props: { id: string }) => {
   );
 
   return <p>{`${card.data?.name} likes: ${card.data?.likes}`}</p>;
+};
+
+/** Shows a card whose ref comes from an async memo. */
+const LoadingRefCard = (props: { id: string }) => {
+  const query = createQuery(GetUserCard, () => ({ id: 'x' }));
+  const [version, setVersion] = createSignal(0);
+  controls.reload = () => {
+    setVersion((current) => current + 1);
+  };
+  const id = createMemo(() => {
+    void version();
+    void query.data.user;
+    return Promise.resolve(props.id);
+  });
+  const card = createFragment(
+    RequiredCard,
+    () => ({ __fragmentRef: `User:${id()}` }) as unknown as FragmentRefs<'RequiredCard'>,
+  );
+
+  return <p>{card.data.name}</p>;
 };
 
 const Cards = (props: { users: FragmentRefs<'UserCard'>[] }) => {
@@ -431,6 +454,26 @@ const streaming: Fixture = {
   steps: [['GetUser:x'], ['GetUser:y'], ['GetUserLikes:z']],
 };
 
+/** The user x has no name, and there is no data of any other. */
+const loadingRef = (id: string): Fixture => ({
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <Errored
+        fallback={(error, reset) => {
+          controls.reset = reset;
+          return <p>{describeError(error())}</p>;
+        }}
+      >
+        <Boundary name="a">
+          <LoadingRefCard id={id} />
+        </Boundary>
+      </Errored>
+    </ClientProvider>
+  ),
+  steps: [['GetUserCard:x']],
+  answer: (operation) => answerUser(operation, { name: null }),
+});
+
 export const fixtures = {
   streaming,
   // Boundary b depends on the entity that was sent for boundary a, which is still waiting for its other query.
@@ -530,6 +573,8 @@ export const fixtures = {
     steps: [['GetUserCard:x']],
     answer: (operation) => answerUser(operation, { name: null }),
   },
+  'error loading ref': loadingRef('gone'),
+  'error required loading ref': loadingRef('x'),
   // The card is hydrated with the last chunk. The user y is on the page as well, so that the server sends it.
   'late card': {
     App: (props) => (

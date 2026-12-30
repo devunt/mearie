@@ -538,30 +538,52 @@ afterEach(() => {
   cleanups = [];
 });
 
-/** Renders a page between `<Errored>` and `<Loading>`, and counts how often the fallback was created. */
-const openPage = (client: Client, View: () => JSX.Element) => {
+/**
+ * Renders a page between `<Errored>` and `<Loading>`, and counts how often the fallback was created. `<Loading>` is the
+ * inner one unless told otherwise.
+ */
+const openPage = (client: Client, View: () => JSX.Element, isLoadingOutside = false) => {
   const root = document.createElement('div');
   const page = { root, fallbacks: 0, error: undefined as unknown, reset: () => {}, dispose: () => {} };
+
+  const Failing = (props: { children: JSX.Element }) => (
+    <Errored
+      fallback={(error, reset) => {
+        page.error = error();
+        page.reset = reset;
+        return <p>failed</p>;
+      }}
+    >
+      {props.children}
+    </Errored>
+  );
+  const Waiting = (props: { children: JSX.Element }) => (
+    <Loading
+      fallback={(() => {
+        page.fallbacks += 1;
+        return <p>loading</p>;
+      })()}
+    >
+      {props.children}
+    </Loading>
+  );
 
   page.dispose = render(
     () => (
       <ClientProvider client={client}>
-        <Errored
-          fallback={(error, reset) => {
-            page.error = error();
-            page.reset = reset;
-            return <p>failed</p>;
-          }}
-        >
-          <Loading
-            fallback={(() => {
-              page.fallbacks += 1;
-              return <p>loading</p>;
-            })()}
-          >
-            <View />
-          </Loading>
-        </Errored>
+        {isLoadingOutside ? (
+          <Waiting>
+            <Failing>
+              <View />
+            </Failing>
+          </Waiting>
+        ) : (
+          <Failing>
+            <Waiting>
+              <View />
+            </Waiting>
+          </Failing>
+        )}
       </ClientProvider>
     ),
     root,
@@ -1226,6 +1248,177 @@ describe('createFragment with a real cache', () => {
       await tick();
       expect(page.root.textContent).toBe('page');
     });
+  });
+
+  describe.each([
+    ['<Loading> within <Errored>', false],
+    ['<Errored> within <Loading>', true],
+  ])('with a ref that loads again, %s', (_order, isLoadingOutside) => {
+    type RequiredRef = FragmentRefs<'RequiredCard'>;
+    const createRef = (id: string) => createCardRef(id) as unknown as RequiredRef;
+    const noName = { name: null as unknown as string };
+
+    /** Shows user 1, whose ref comes from an async memo. A list has user 2 in front. */
+    const openLoading = async (isList: boolean, user?: ReturnType<typeof createUser>) => {
+      const server = createServer();
+      const writeUser = (id: string, fields?: Parameters<typeof createUser>[1]) =>
+        server.write(GetUserCard, { id }, { user: createUser(id, fields) });
+      await writeUser('2');
+      await writeUser('3');
+      if (user) await server.write(GetUserCard, { id: '1' }, { user });
+
+      const [target, setTarget] = createSignal({ id: '1' });
+      let metadata: Accessor<OperationResult['metadata']> | undefined;
+      const page = openPage(
+        server.client,
+        () => {
+          const id = createMemo(() => Promise.resolve(target().id));
+          if (isList) {
+            const cards = createFragment(RequiredCard, () => [createRef('2'), createRef(id())]);
+            metadata = () => cards.metadata;
+            return <p>{cards.data.map((card) => card.name).join(', ')}</p>;
+          }
+          const card = createFragment(RequiredCard, () => createRef(id()));
+          metadata = () => card.metadata;
+          return <p>{card.data.name}</p>;
+        },
+        isLoadingOutside,
+      );
+      await tick();
+
+      const load = async (id: string) => {
+        setTarget({ id });
+        await tick();
+        await tick();
+      };
+      const show = (name: string) => (isList ? `Name of 2, ${name}` : name);
+      return { ...server, page, writeUser, load, show, readMetadata: () => metadata!() };
+    };
+
+    const kinds = [
+      ['a single ref', false],
+      ['a list', true],
+    ] as const;
+
+    it.each(kinds)('keeps the error of missing data until it is reset: %s', async (_name, isList) => {
+      const { page, active, writeUser, load, show, readMetadata } = await openLoading(isList);
+      expect(page.root.textContent).toBe('failed');
+
+      for (let round = 0; round < 2; round += 1) {
+        await load('1');
+        expect(page.root.textContent).toBe('failed');
+        expect(page.error).toMatchObject({ message: 'Fragment data not found' });
+        expect(readMetadata).toThrow('Fragment data not found');
+
+        page.reset();
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+        expect(active.size).toBe(0);
+      }
+
+      await writeUser('1');
+      await load('1');
+      expect(page.root.textContent).toBe('failed');
+
+      page.reset();
+      await tick();
+      expect(page.root.textContent).toBe(show('Name of 1'));
+      expect(active.size).toBe(1);
+
+      await writeUser('1', { name: 'Newer' });
+      expect(page.root.textContent).toBe(show('Newer'));
+    });
+
+    it.each(kinds)('keeps a violation of @required on creation until it is repaired: %s', async (_name, isList) => {
+      const { page, active, writeUser, load, show } = await openLoading(isList, createUser('1', noName));
+
+      for (let round = 0; round < 2; round += 1) {
+        await load('1');
+        expect(page.root.textContent).toBe('failed');
+        expect(isAggregatedError(page.error)).toBe(true);
+
+        page.reset();
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+        expect(active.size).toBe(1);
+      }
+
+      await writeUser('1');
+      expect(page.root.textContent).toBe(show('Name of 1'));
+    });
+
+    it.each(kinds)('keeps a violation of @required after data until it is repaired: %s', async (_name, isList) => {
+      const { page, writeUser, load, show, readMetadata } = await openLoading(isList, createUser('1'));
+      expect(page.root.textContent).toBe(show('Name of 1'));
+
+      await writeUser('1', noName);
+      await load('1');
+      expect(page.root.textContent).toBe('failed');
+      expect(readMetadata).not.toThrow();
+
+      await writeUser('1', { name: 'Repaired' });
+      expect(page.root.textContent).toBe(show('Repaired'));
+    });
+
+    it.each([
+      ['missing data', undefined],
+      ['a violation', createUser('1', noName)],
+    ])('leaves the error when the ref turns out different: %s', async (_name, user) => {
+      const { page, load } = await openLoading(false, user);
+      expect(page.root.textContent).toBe('failed');
+
+      await load('3');
+      expect(page.root.textContent).toBe('Name of 3');
+    });
+
+    it.each([
+      ['a single ref, violated at once', false, true],
+      ['a single ref, violated after data', false, false],
+      ['a list, violated at once', true, true],
+      ['a list, violated after data', true, false],
+    ])(
+      'keeps a violation when the parent query gets the same entity for other variables: %s',
+      async (_name, isList, isAtOnce) => {
+        const { client, write, hold } = createServer();
+        await write(GetUserCards, { id: 'a' }, { users: [createUser('1', isAtOnce ? noName : {})] });
+        const [group, setGroup] = createSignal('a');
+        const page = openPage(
+          client,
+          () => {
+            const query = createQuery(GetUserCards, () => ({ id: group() }));
+            const refs = () => query.data.users as unknown as RequiredRef[];
+            // With `?.`, as a view that fails on its own would hide that the error is lost.
+            if (isList) {
+              const cards = createFragment(RequiredCard, refs);
+              return <p>{cards.data?.map((card) => card.name).join(', ')}</p>;
+            }
+            const card = createFragment(RequiredCard, () => refs()[0]!);
+            return <p>{card.data?.name}</p>;
+          },
+          isLoadingOutside,
+        );
+
+        if (!isAtOnce) {
+          expect(page.root.textContent).toBe('Name of 1');
+          await write(GetUserCards, { id: 'a' }, { users: [createUser('1', noName)] });
+        }
+        expect(page.root.textContent).toBe('failed');
+
+        for (const id of ['b', 'c']) {
+          const respond = hold({ users: [createUser('1', noName)] });
+          setGroup(id);
+          await tick();
+          expect(page.root.textContent).toBe('failed');
+
+          await respond();
+          expect(page.root.textContent).toBe('failed');
+        }
+        expect(isAggregatedError(page.error)).toBe(true);
+
+        await write(GetUserCards, { id: 'c' }, { users: [createUser('1', { name: 'Repaired' })] });
+        expect(page.root.textContent).toBe('Repaired');
+      },
+    );
   });
 
   it('passes the options on', () => {

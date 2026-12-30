@@ -7696,6 +7696,36 @@ describe('Cache', () => {
       }
     });
 
+    it('shows a change to an object while the query waits for more of its fields in the new type', () => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetTheme', [
+        field('theme', [
+          field('__typename'),
+          badge(field('label')),
+          inline([badge(field('level')), field('contrast')], 'Dark'),
+        ]),
+      ]);
+      const theme = (__typename: string, label: string) => ({
+        theme: { __typename, owner: userData('8', { badge: { label } }) },
+      });
+      cache.writeQuery(query, {}, theme('Light', 'Old'));
+      const observed = observe(cache, query);
+      cache.writeQuery(
+        createArtifact('mutation', 'SetTheme', [field('theme', [field('__typename')])]),
+        {},
+        { theme: { __typename: 'Dark' } },
+      );
+
+      cache.writeQuery(
+        createArtifact('mutation', 'SetBadge', [user('user', field('badge', [field('label')]))]),
+        {},
+        { user: userData('8', { badge: { label: 'New' } }) },
+      );
+
+      expect(cache.readQuery(query, {}).data).toBeNull();
+      expect(observed.copied).toEqual(theme('Light', 'New'));
+    });
+
     it('tracks an entity that came into a list of lists', () => {
       const cache = new Cache(schema);
       const query = createArtifact('query', 'GetGrid', [user('grid', field('name'))]);

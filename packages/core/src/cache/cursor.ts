@@ -5,12 +5,12 @@ import {
   makeDependencyKey,
   resolveArguments,
   isEntityLink,
-  isEqual,
   isNullish,
   mergeFields,
   shouldIncludeField,
 } from './utils.ts';
 import { EntityLinkKey, RootFieldKey, FragmentRefKey, FragmentVarsKey } from './constants.ts';
+import { pathToKeyFn } from './diff.ts';
 
 const inlineFragmentMatches = (
   selection: Selection,
@@ -236,47 +236,52 @@ export const traceSelections = (
   return { complete, cursors, missingDeps, data };
 };
 
-/**
- * Checks if a subscription shows the field of a cursor entry at the same path of its data and with the same selections.
- * An object of another type can have the field at that path, too, but with other fields inside.
- * @internal
- */
-export const isShown = (
-  registry: CursorRegistry,
-  sub: Subscription,
-  depKey: DependencyKey,
-  { path, selections }: CursorEntry,
-): boolean => {
-  for (const entry of registry.get(depKey) ?? []) {
-    if (
-      entry.dependency === 'direct' &&
-      entry.selections === selections &&
-      sub.cursors.has(entry) &&
-      isEqual(entry.path, path)
-    ) {
-      return true;
+type Cursors = TraceResult['cursors'];
+
+const makeCursorKey = (depKey: DependencyKey, { path }: CursorEntry): string => `${depKey}\0${pathToKeyFn(path)}`;
+
+const groupSelections = (cursors: Cursors): Map<string, Set<CursorEntry['selections']>> => {
+  const groups = new Map<string, Set<CursorEntry['selections']>>();
+  for (const { depKey, entry } of cursors) {
+    if (entry.dependency === 'transitive') continue;
+    const key = makeCursorKey(depKey, entry);
+    const group = groups.get(key);
+    if (group) {
+      group.add(entry.selections);
+    } else {
+      groups.set(key, new Set([entry.selections]));
     }
   }
-  return false;
+  return groups;
 };
 
 /**
- * Checks if the new entries of a subscription have all the selections that it shows for a field at a path. An object that
- * the query selects twice, directly and in a fragment on a type, loses the selections of the fragment with the type.
+ * Finds the traced entries whose field a subscription shows at the same path of its data and with the same selections.
+ * An object of another type can have the field at that path, too, but with other fields inside. If the subscription shows
+ * several selections of the field there, for example directly and in a fragment on a type, all of them have to be traced.
+ * @internal
  */
-const keepsSelections = (
-  registry: CursorRegistry,
-  sub: Subscription,
-  depKey: DependencyKey,
-  { path }: CursorEntry,
-): boolean => {
-  const entries = [...(registry.get(depKey) ?? [])].filter(
-    (entry) => entry.subscriptionId === sub.id && entry.dependency === 'direct' && isEqual(entry.path, path),
-  );
-  const traced = entries.filter((entry) => !sub.cursors.has(entry));
-  return entries.every(
-    (entry) => !sub.cursors.has(entry) || traced.some(({ selections }) => selections === entry.selections),
-  );
+export const findShown = (registry: CursorRegistry, sub: Subscription, traced: Cursors): Set<CursorEntry> => {
+  const previous: Cursors = [];
+  for (const depKey of new Set(traced.map((cursor) => cursor.depKey))) {
+    for (const entry of registry.get(depKey) ?? []) {
+      if (sub.cursors.has(entry)) previous.push({ depKey, entry });
+    }
+  }
+
+  const shownSelections = groupSelections(previous);
+  const tracedSelections = groupSelections(traced);
+
+  const shown = new Set<CursorEntry>();
+  for (const { depKey, entry } of traced) {
+    if (entry.dependency === 'transitive') continue;
+    const key = makeCursorKey(depKey, entry);
+    const group = shownSelections.get(key);
+    if (group?.has(entry.selections) && [...group].every((selections) => tracedSelections.get(key)?.has(selections))) {
+      shown.add(entry);
+    }
+  }
+  return shown;
 };
 
 /**
@@ -286,22 +291,17 @@ const keepsSelections = (
  * @internal
  */
 export const replaceCursors = (registry: CursorRegistry, sub: Subscription, trace: TraceResult): void => {
-  // The previous entries are removed last, so that both can be found by their field while they are compared.
-  for (const { depKey, entry } of trace.cursors) {
-    registry.add(depKey, entry);
-  }
-
+  let { cursors } = trace;
   if (!trace.complete) {
-    const hidden = trace.cursors.filter(
-      ({ depKey, entry }) =>
-        entry.dependency === 'direct' &&
-        !(isShown(registry, sub, depKey, entry) && keepsSelections(registry, sub, depKey, entry)),
+    const shown = findShown(registry, sub, cursors);
+    cursors = cursors.map(({ depKey, entry }) =>
+      shown.has(entry) ? { depKey, entry } : { depKey, entry: { ...entry, dependency: 'transitive' } },
     );
-    for (const { entry } of hidden) {
-      entry.dependency = 'transitive';
-    }
   }
 
   registry.removeAll(sub.cursors);
-  sub.cursors = new Set(trace.cursors.map(({ entry }) => entry));
+  sub.cursors = new Set(cursors.map(({ entry }) => entry));
+  for (const { depKey, entry } of cursors) {
+    registry.add(depKey, entry);
+  }
 };

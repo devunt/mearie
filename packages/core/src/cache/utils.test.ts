@@ -8,6 +8,8 @@ import {
   isFragmentRefArray,
   isEntityLinkArray,
   isEntityLinkArrayEqual,
+  markNormalized,
+  mergeFields,
 } from './utils.ts';
 import { EntityLinkKey, FragmentRefKey } from './constants.ts';
 import type { FieldSelection, FragmentRefs } from '@mearie/shared';
@@ -483,5 +485,32 @@ describe('isEntityLinkArrayEqual', () => {
 
   it('should return false for one empty one not', () => {
     expect(isEntityLinkArrayEqual([], [{ [EntityLinkKey]: 'User:1' }])).toBe(false);
+  });
+});
+
+describe('mergeFields', () => {
+  it('should not modify the values it merges', () => {
+    const existing = { color: 'red', accent: { size: 1 } };
+    const incoming = { accent: { size: 2 } };
+    const target = { theme: existing };
+
+    mergeFields(target, { theme: incoming }, true);
+
+    expect(target).toEqual({ theme: { color: 'red', accent: { size: 2 } } });
+    expect(existing).toEqual({ color: 'red', accent: { size: 1 } });
+    expect(incoming).toEqual({ accent: { size: 2 } });
+  });
+
+  it('should keep a normalized object normalized when unmarked data is merged into it', () => {
+    const existing = { color: 'red' };
+    markNormalized(existing);
+    const target = { theme: existing };
+
+    mergeFields(target, { theme: { size: 1 } }, true);
+
+    // Only a normalized object is merged into another one, others replace it.
+    const other = { theme: { shade: 'dark' } };
+    mergeFields(other, target);
+    expect(other).toEqual({ theme: { shade: 'dark', color: 'red', size: 1 } });
   });
 });

@@ -11,11 +11,16 @@ Create your own exchanges to add custom behavior to GraphQL operations using str
 An exchange transforms operation streams into result streams:
 
 ```typescript
-type Exchange = (input: ExchangeInput) => ExchangeIO;
+type Exchange = (input: ExchangeInput) => ExchangeResult;
 
 type ExchangeInput = {
   forward: ExchangeIO; // Next exchange in the chain
   client: Client; // Access to the client instance
+};
+
+type ExchangeResult = {
+  name: string; // Name of the exchange
+  io: ExchangeIO; // Transforms operations into results
 };
 
 type ExchangeIO = (operations: Source<Operation>) => Source<OperationResult>;
@@ -39,8 +44,9 @@ Every exchange follows this structure:
 import { type Exchange } from '@mearie/react';
 
 const myExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'my',
+    io: (ops$) => {
       // Transform operations stream
       const transformed$ = transformOperations(ops$);
 
@@ -49,8 +55,8 @@ const myExchange = (): Exchange => {
 
       // Transform results stream
       return transformResults(results$);
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -64,8 +70,9 @@ import { type Exchange } from '@mearie/react';
 import { schema } from '$mearie/schema';
 
 const loggingExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'logging',
+    io: (ops$) => {
       return pipe(
         ops$,
         tap((op) => {
@@ -78,8 +85,8 @@ const loggingExchange = (): Exchange => {
           console.log('Result:', result.data ? 'success' : 'error');
         }),
       );
-    };
-  };
+    },
+  });
 };
 
 export const client = createClient({
@@ -99,8 +106,9 @@ import { pipe, filter, merge } from '@mearie/core/stream';
 import { type Exchange } from '@mearie/react';
 
 const queriesOnlyExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'queriesOnly',
+    io: (ops$) => {
       // Separate queries from other operations
       const queries$ = pipe(
         ops$,
@@ -114,8 +122,8 @@ const queriesOnlyExchange = (): Exchange => {
 
       // Merge streams back into one, then forward ONCE
       return pipe(merge(queries$, others$), forward);
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -125,11 +133,12 @@ Modify operations before forwarding:
 
 ```typescript
 import { pipe, map } from '@mearie/core/stream';
-import { type Exchange, type RequestOperation } from '@mearie/react';
+import { type Exchange } from '@mearie/react';
 
 const addMetadataExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'addMetadata',
+    io: (ops$) => {
       return pipe(
         ops$,
         map((op) => {
@@ -147,8 +156,8 @@ const addMetadataExchange = (): Exchange => {
         }),
         forward,
       );
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -161,8 +170,9 @@ import { pipe, map } from '@mearie/core/stream';
 import { type Exchange } from '@mearie/react';
 
 const timestampExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'timestamp',
+    io: (ops$) => {
       return pipe(
         ops$,
         forward,
@@ -174,8 +184,8 @@ const timestampExchange = (): Exchange => {
           },
         })),
       );
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -190,8 +200,9 @@ import { type Exchange } from '@mearie/react';
 const performanceExchange = (): Exchange => {
   const timings = new Map<string, number>();
 
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'performance',
+    io: (ops$) => {
       return pipe(
         ops$,
         tap((op) => {
@@ -209,8 +220,8 @@ const performanceExchange = (): Exchange => {
           }
         }),
       );
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -223,8 +234,9 @@ import { pipe, filter, merge, tap } from '@mearie/core/stream';
 import { type Exchange } from '@mearie/react';
 
 const splitExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'split',
+    io: (ops$) => {
       // Split mutations from other operations
       const mutations$ = pipe(
         ops$,
@@ -246,8 +258,8 @@ const splitExchange = (): Exchange => {
           }
         }),
       );
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -256,34 +268,47 @@ const splitExchange = (): Exchange => {
 Handle async operations with `mergeMap`:
 
 ```typescript
-import { pipe, mergeMap } from '@mearie/core/stream';
-import { type Exchange } from '@mearie/react';
+import { pipe, filter, map, mergeMap, takeUntil, fromPromise, fromValue, type Source } from '@mearie/core/stream';
+import { type Exchange, type Operation } from '@mearie/react';
 
 const authExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'auth',
+    io: (ops$) => {
       return pipe(
         ops$,
-        mergeMap(async (op) => {
-          if (op.variant === 'request') {
+        mergeMap((op): Source<Operation> => {
+          if (op.variant === 'teardown') return fromValue(op);
+
+          return pipe(
             // Fetch token asynchronously
-            const token = await getAuthToken();
-            return {
-              ...op,
-              metadata: {
-                ...op.metadata,
-                authToken: token,
-              },
-            };
-          }
-          return op;
+            fromPromise(getAuthToken()),
+            map((token) => ({ ...op, metadata: { ...op.metadata, authToken: token } })),
+            // Drop the request if it is torn down before the token arrives
+            takeUntil(
+              pipe(
+                ops$,
+                filter((other) => other.variant === 'teardown' && other.key === op.key),
+              ),
+            ),
+          );
         }),
         forward,
       );
-    };
-  };
+    },
+  });
 };
 ```
+
+The function passed to `mergeMap` must return a source. `fromPromise` turns a promise into one. If the promise rejects, the source completes without a value and the operation never gets a result, so handle errors inside the promise.
+
+::: warning
+A teardown does not wait for the promise. Without `takeUntil`, it would pass the waiting request, which would then be sent and never aborted.
+:::
+
+::: tip
+To send a token in a header, you don't need an exchange. Pass a function as `headers` to [`httpExchange`](/exchanges/http#headers).
+:::
 
 ## Splitting and Merging Streams
 
@@ -294,8 +319,9 @@ import { pipe, filter, merge } from '@mearie/core/stream';
 import { type Exchange } from '@mearie/react';
 
 const smartExchange = (): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'smart',
+    io: (ops$) => {
       // Split stream into multiple parts
       const mutations$ = pipe(
         ops$,
@@ -317,8 +343,8 @@ const smartExchange = (): Exchange => {
 
       // Forward the merged stream ONCE
       return pipe(merged$, forward);
-    };
-  };
+    },
+  });
 };
 ```
 
@@ -333,8 +359,9 @@ import { pipe, filter, mergeMap, fromValue, merge } from '@mearie/core/stream';
 import { type Exchange } from '@mearie/react';
 
 const mockExchange = (mockData: Record<string, unknown>): Exchange => {
-  return ({ forward }) => {
-    return (ops$) => {
+  return ({ forward }) => ({
+    name: 'mock',
+    io: (ops$) => {
       // Handle queries with mock data
       const queries$ = pipe(
         ops$,
@@ -355,8 +382,8 @@ const mockExchange = (mockData: Record<string, unknown>): Exchange => {
       );
 
       return merge(queries$, others$);
-    };
-  };
+    },
+  });
 };
 
 // Usage for testing

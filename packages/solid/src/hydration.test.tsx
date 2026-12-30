@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Client, Exchange, OperationResult } from '@mearie/core';
+import type { Client, Exchange, FetchPolicy, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
   cacheExchange,
@@ -933,6 +933,25 @@ describe('server errors', () => {
     const { requests } = await openFinished('error cache-first');
 
     expect(requests).toEqual([]);
+  });
+
+  it('keeps a server error while an option loads again and turns out the same', async () => {
+    const { requests, root, serverText } = await openFinished('error changing policy');
+    const answer = Promise.withResolvers<FetchPolicy>();
+
+    // Solid waits for a promise that a memo returns, so the option loads like one that comes from an async memo.
+    controls.setFetchPolicy(answer.promise as unknown as FetchPolicy);
+    await tick();
+    expect(root.textContent).toBe(serverText);
+
+    answer.resolve('cache-first');
+    await tick();
+    await tick();
+    expect(root.textContent).toBe(serverText);
+    expect(requests).toEqual([]);
+
+    await controls.refetch();
+    expect(root.textContent).toBe('Name of x');
   });
 
   it.each(['error cache-and-network', 'error network-only', 'error without cache'] as const)(

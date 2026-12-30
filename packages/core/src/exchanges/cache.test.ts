@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { cacheExchange } from './cache.ts';
+import { httpExchange } from './http.ts';
 import { makeTestOperation, makeTestForward, testExchange, makeTestClient } from './test-utils.ts';
 import type { SchemaMeta, Artifact, FragmentRefs, Selection } from '@mearie/shared';
 import type { Operation, RequestOperation, Exchange, ExchangeIO, OperationResult } from '../exchange.ts';
@@ -18,7 +19,7 @@ import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromPromise } from '../stream/sources/from-promise.ts';
 import type { Source } from '../stream/types.ts';
 import { fromValue } from '../stream/index.ts';
-import { applyPatchesMutable } from '../cache/patch.ts';
+import { applyPatchesImmutable, applyPatchesMutable } from '../cache/patch.ts';
 
 const schema: SchemaMeta = {
   entities: {
@@ -2510,6 +2511,122 @@ describe('cacheExchange', () => {
 
       sub();
       vi.useRealTimers();
+    });
+
+    describe('in a client', () => {
+      const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      /** A client with a query that shows "Alice". Each mutation is answered by hand. */
+      const setup = async () => {
+        const answers: ((response: unknown) => void)[] = [];
+        const client = new Client({
+          schema: { ...schema, scalars: {} },
+          exchanges: [
+            cacheExchange(),
+            httpExchange({
+              url: '/',
+              fetch: async (_, init) => {
+                if ((init!.body as string).includes('GetUser')) {
+                  return Response.json({ data: { user: { __typename: 'User', id: '1', name: 'Alice' } } });
+                }
+                const answer = Promise.withResolvers<unknown>();
+                init!.signal!.addEventListener('abort', () => answer.reject(init!.signal!.reason));
+                answers.push(answer.resolve);
+                return (await answer.promise) as Response;
+              },
+            }),
+          ],
+        });
+        let data: { user: { name: string } } | null | undefined;
+        const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections: userSelections };
+        pipe(
+          client.executeQuery(query, {}),
+          subscribe({
+            next: (result) => {
+              const patches = result.metadata?.cache?.patches;
+              data = patches ? applyPatchesImmutable(data, patches) : (result.data as typeof data);
+            },
+          }),
+        );
+        await flush();
+
+        const rename = (name: string) => {
+          const controller = new AbortController();
+          const mutation: Artifact<'mutation'> = {
+            kind: 'mutation',
+            name: 'UpdateUser',
+            body: '',
+            selections: mutationSelections,
+          };
+          const optimisticResponse = { updateUser: { __typename: 'User', id: '1', name } };
+          const result = client.mutation(mutation, {}, {
+            signal: controller.signal,
+            metadata: { cache: { optimisticResponse } },
+          } as never);
+          return { result, signal: controller.signal, abort: () => controller.abort() };
+        };
+
+        return { answers, rename, name: () => data?.user.name };
+      };
+
+      it('should show the previous data again when a mutation is aborted before its response', async () => {
+        const { rename, name } = await setup();
+        const mutation = rename('Bob');
+        await flush();
+        expect(name()).toBe('Bob');
+
+        mutation.abort();
+
+        await expect(mutation.result).rejects.toThrow('aborted');
+        expect(name()).toBe('Alice');
+      });
+
+      it('should show the previous data again when a mutation is aborted while its body is read', async () => {
+        const { answers, rename, name } = await setup();
+        const mutation = rename('Bob');
+        await flush();
+        const body = Promise.withResolvers<never>();
+        mutation.signal.addEventListener('abort', () => body.reject(mutation.signal.reason));
+        answers[0]!({ ok: true, json: () => body.promise });
+        await flush();
+        expect(name()).toBe('Bob');
+
+        mutation.abort();
+
+        await expect(mutation.result).rejects.toThrow('aborted');
+        expect(name()).toBe('Alice');
+      });
+
+      it.each([
+        ['first', 0, 'Carol'],
+        ['second', 1, 'Bob'],
+      ])('should keep the data of the other mutation when the %s of two is aborted', async (_, index, other) => {
+        const { rename, name } = await setup();
+        const mutations = [rename('Bob'), rename('Carol')];
+        for (const { result } of mutations) result.catch(() => {});
+        await flush();
+
+        mutations[index]!.abort();
+        await flush();
+        expect(name()).toBe(other);
+
+        mutations[1 - index]!.abort();
+        await flush();
+        expect(name()).toBe('Alice');
+      });
+
+      it('should keep the response of a mutation that finished', async () => {
+        const { answers, rename, name } = await setup();
+        const mutation = rename('Bob');
+        await flush();
+
+        answers[0]!(Response.json({ data: { updateUser: { __typename: 'User', id: '1', name: 'Robert' } } }));
+        await mutation.result;
+        mutation.abort();
+        await flush();
+
+        expect(name()).toBe('Robert');
+      });
     });
 
     it('should forward mutations without optimisticResponse normally', async () => {

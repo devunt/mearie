@@ -292,6 +292,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         const teardown$ = pipe(
           ops$,
           filter((op) => op.variant === 'teardown'),
+          // A mutation that is torn down before its result gets none, so its optimistic response is removed here.
+          tap((op) => cache.removeOptimistic(op.key)),
         );
 
         const forward$ = pipe(

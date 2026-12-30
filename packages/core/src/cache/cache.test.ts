@@ -7145,11 +7145,17 @@ describe('Cache', () => {
   });
 
   describe('several changes to an object without a key', () => {
-    const field = (name: string, selections?: Selection[], type = 'String'): Selection => ({
+    const field = (
+      name: string,
+      selections?: Selection[],
+      type = 'String',
+      extra?: Partial<FieldSelection>,
+    ): Selection => ({
       kind: 'Field',
       name,
       type,
       ...(selections && { selections }),
+      ...extra,
     });
     const spread = (name: string, selections: Selection[]): Selection => ({ kind: 'FragmentSpread', name, selections });
     const inline = (selections: Selection[], on?: string): Selection => ({
@@ -7410,6 +7416,31 @@ describe('Cache', () => {
 
       const value = { color: 'blue', owner: userData('8', { name: 'Name 1' }) };
       expect(listener.mock.calls).toEqual([[{ type: 'patch', patches: [{ type: 'set', path: ['theme'], value }] }]]);
+    });
+
+    it.each([
+      [
+        'two aliases',
+        [
+          field('theme', [field('color')], 'Theme', { alias: 'first' }),
+          field('theme', [field('size')], 'Theme', { alias: 'second' }),
+        ],
+        { first: { color: 'blue' }, second: { size: 2 } },
+      ],
+      [
+        'a fragment and a field',
+        [spread('Header', [field('theme', [field('color')])]), field('theme', [field('size')])],
+        { theme: { color: 'blue', size: 2 } },
+      ],
+    ])('notices the new part when %s write a known and a new part of an object', (_, selections, data) => {
+      const cache = new Cache(schema);
+      cache.writeQuery(colorAndSize, {}, { theme: null });
+      const observed = observe(cache, colorAndSize);
+      setTheme([field('color')], { color: 'blue' })(cache);
+
+      cache.writeQuery(createArtifact('query', 'GetParts', selections), {}, data);
+
+      expect(observed.copied).toEqual({ theme: { color: 'blue', size: 2 } });
     });
 
     it('tracks an entity that came into a list of lists', () => {

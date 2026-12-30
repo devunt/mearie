@@ -4,10 +4,11 @@ import { cacheExchange } from './cache.ts';
 import { makeTestOperation, makeTestForward, testExchange } from './test-utils.ts';
 import { applyPatchesImmutable } from '../cache/patch.ts';
 import { createClient } from '../client.ts';
-import { GraphQLError, isExchangeError } from '../errors.ts';
+import { type AggregatedError, GraphQLError, isExchangeError } from '../errors.ts';
 import { initObserverState, reduceObserverResult } from '../observer.ts';
 import { pipe } from '../stream/pipe.ts';
 import { filter } from '../stream/operators/filter.ts';
+import { map } from '../stream/operators/map.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { subscribe } from '../stream/sinks/subscribe.ts';
 import { fromPromise } from '../stream/sources/from-promise.ts';
@@ -164,6 +165,74 @@ describe('requiredExchange', () => {
       expect(results).toHaveLength(1);
       expect(results[0]!.data).toEqual({ name: 'Alice' });
       expect(results[0]!.errors).toBeUndefined();
+    });
+  });
+
+  describe('results with errors', () => {
+    const query: Artifact<'query'> = {
+      kind: 'query',
+      name: 'Viewer',
+      body: '',
+      selections: [
+        {
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          directives: [{ name: 'required', args: { action: 'THROW' } }],
+          selections: [{ kind: 'Field', name: 'name', type: 'String' }],
+        },
+      ],
+    };
+
+    const setup = (...responses: Partial<OperationResult>[]) =>
+      createClient({
+        schema: { entities: {}, inputs: {}, scalars: {} },
+        exchanges: [
+          () => ({
+            name: 'server',
+            io: (ops$) =>
+              pipe(
+                ops$,
+                filter((op) => op.variant === 'request'),
+                map((operation) => ({ operation, ...responses.shift() })),
+              ),
+          }),
+        ],
+      });
+
+    it('should report why the server left a @required field null', async () => {
+      const notAllowed = new GraphQLError('Not allowed', { path: ['user'] });
+      const client = setup({ data: { user: null }, errors: [notAllowed] });
+
+      const error = await client.query(query, {}).catch((error_: unknown) => error_);
+
+      expect((error as AggregatedError).errors).toEqual([notAllowed]);
+    });
+
+    it('should keep the previous data and the errors of the server when a refetch fails', () => {
+      const data = { user: { name: 'Alice' } };
+      const notAllowed = new GraphQLError('Not allowed', { path: ['user'] });
+      const client = setup({ data }, { data: { user: null }, errors: [notAllowed] });
+      let state = initObserverState<unknown>();
+
+      const run = () =>
+        pipe(
+          client.executeQuery(query, {}),
+          subscribe({ next: (result) => void (state = reduceObserverResult(state, 'Viewer', result)) }),
+        );
+      run();
+      run();
+
+      expect(state.emission?.data).toEqual(data);
+      expect(state.emission?.error?.errors).toEqual([notAllowed]);
+    });
+
+    it('should report a null @required field when the list of errors is empty', async () => {
+      const client = setup({ data: { user: null }, errors: [] });
+
+      const error = await client.query(query, {}).catch((error_: unknown) => error_);
+
+      expect((error as AggregatedError).errors.map((item) => isExchangeError(item, 'required'))).toEqual([true]);
     });
   });
 

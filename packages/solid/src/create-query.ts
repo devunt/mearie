@@ -61,7 +61,8 @@ export type Query<T extends Artifact<'query'>, TData = DataOf<T>> = {
   /**
    * Requests the query again, whatever is in the cache. For the browser only: on the server it always rejects.
    * @returns A promise that resolves once the new result can be read from `data`, and rejects with an `AggregatedError`
-   * if there was none. It may be ignored. It also resolves when the component is gone.
+   * if there was none. If the `signal` of the options is aborted, it rejects with the reason of that, which is an
+   * `AbortError` by default. It may be ignored. It also resolves when the component is gone.
    */
   refetch: () => Promise<void>;
 };

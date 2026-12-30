@@ -757,9 +757,12 @@ describe('createQuery errors', () => {
     expect(page.root.textContent).toBe('Name of 1');
   });
 
-  it('sends a cache-only miss to the error boundary', async () => {
+  it.each([
+    ['fetchPolicy', { fetchPolicy: 'cache-only' }],
+    ['metadata', { metadata: { cache: { fetchPolicy: 'cache-only' } } }],
+  ] as const)('sends a cache-only miss to the error boundary: %s', async (_name, options) => {
     const server = createServer();
-    const page = openUser(server.client, () => ({ fetchPolicy: 'cache-only' }));
+    const page = openUser(server.client, () => options);
     await tick();
 
     expect(page.root.textContent).toBe('failed');
@@ -1070,6 +1073,25 @@ describe('createQuery re-execution dependencies', () => {
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).toHaveBeenCalledTimes(1);
     dispose();
+  });
+
+  it('does not re-execute when a reactive value that the client reads changes', async () => {
+    const [token, setToken] = createSignal('old');
+    const tokens: string[] = [];
+    const { client } = createTestClient({
+      exchanges: withoutCache,
+      resolve: (operation) => {
+        tokens.push(token());
+        return answerUser(operation);
+      },
+    });
+    const { root } = openUser(client);
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 7');
+
+    setToken('new');
+    await tick();
+    expect(tokens).toEqual(['old']);
   });
 
   it('does not re-execute when the variables are a new object with the same content', () => {

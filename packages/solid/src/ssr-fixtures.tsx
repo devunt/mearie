@@ -86,6 +86,7 @@ const Profile = (props: { id: string } & Policy) => {
     () => ({ id: props.id }),
     () => ({ fetchPolicy: props.fetchPolicy }),
   );
+  controls.refetch = query.refetch;
   const readBalance = () => {
     const balance = query.data.user?.balance;
     balances.push(balance);
@@ -142,6 +143,29 @@ const Likes = (props: { id: string }) => {
   const query = createQuery(GetUserLikes, () => ({ id: props.id }));
 
   return <p>{`${query.data.user?.id} likes: ${query.data.user?.likes}`}</p>;
+};
+
+const Preload = (props: { id: string }) => {
+  createQuery(GetUserLikes, () => ({ id: props.id }));
+
+  return <p>preloaded</p>;
+};
+
+/** Creates a component before it reads what is still loading, so Solid drops the component and creates it again. */
+const NameAndPreload = (props: { id: string }) => {
+  const query = createQuery(GetUser, () => ({ id: props.id }));
+  const content = createMemo(() => {
+    const preload = <Preload id={props.id} />;
+    const name = query.data.user?.name;
+    return (
+      <>
+        <h2>{name}</h2>
+        {preload}
+      </>
+    );
+  });
+
+  return <>{content()}</>;
 };
 
 const NextUser = (props: { id: string }) => {
@@ -646,6 +670,17 @@ export const fixtures = {
   dedup: {
     ...streaming,
     exchanges: (http) => [dedupExchange(), cacheExchange(), http],
+  },
+  // The first query for the likes is gone once the user has loaded, and never gets an answer.
+  'dropped query': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <NameAndPreload id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
   },
   // The likes grow from 6 to 7 on the server between the answers, so the second piece carries them again.
   late: {

@@ -268,23 +268,8 @@ const splitExchange = (): Exchange => {
 Handle async operations with `mergeMap`:
 
 ```typescript
-import { pipe, mergeMap, fromPromise } from '@mearie/core/stream';
+import { pipe, filter, map, mergeMap, takeUntil, fromPromise, fromValue, type Source } from '@mearie/core/stream';
 import { type Exchange, type Operation } from '@mearie/react';
-
-const addToken = async (op: Operation): Promise<Operation> => {
-  if (op.variant === 'request') {
-    // Fetch token asynchronously
-    const token = await getAuthToken();
-    return {
-      ...op,
-      metadata: {
-        ...op.metadata,
-        authToken: token,
-      },
-    };
-  }
-  return op;
-};
 
 const authExchange = (): Exchange => {
   return ({ forward }) => ({
@@ -292,7 +277,22 @@ const authExchange = (): Exchange => {
     io: (ops$) => {
       return pipe(
         ops$,
-        mergeMap((op) => fromPromise(addToken(op))),
+        mergeMap((op): Source<Operation> => {
+          if (op.variant === 'teardown') return fromValue(op);
+
+          return pipe(
+            // Fetch token asynchronously
+            fromPromise(getAuthToken()),
+            map((token) => ({ ...op, metadata: { ...op.metadata, authToken: token } })),
+            // Drop the request if it is torn down before the token arrives
+            takeUntil(
+              pipe(
+                ops$,
+                filter((other) => other.variant === 'teardown' && other.key === op.key),
+              ),
+            ),
+          );
+        }),
         forward,
       );
     },
@@ -301,6 +301,14 @@ const authExchange = (): Exchange => {
 ```
 
 The function passed to `mergeMap` must return a source. `fromPromise` turns a promise into one. If the promise rejects, the source completes without a value and the operation never gets a result, so handle errors inside the promise.
+
+::: warning
+A teardown does not wait for the promise. Without `takeUntil`, it would pass the waiting request, which would then be sent and never aborted.
+:::
+
+::: tip
+To send a token in a header, you don't need an exchange. Pass a function as `headers` to [`httpExchange`](/exchanges/http#headers).
+:::
 
 ## Splitting and Merging Streams
 

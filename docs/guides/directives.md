@@ -58,7 +58,7 @@ During code generation, Mearie analyzes your directives and generates appropriat
 ```typescript
 // Without @required
 type UserQuery$data = {
-  name: string | null;
+  name?: string | null;
 };
 
 // With @required

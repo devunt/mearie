@@ -115,7 +115,7 @@ const source$ = fromValue(42);
 Creates a source that emits each array element then completes.
 
 ```typescript
-fromArray<T>(array: readonly T[]): Source<T>
+fromArray<T>(array: T[]): Source<T>
 ```
 
 **Example:**

@@ -7035,12 +7035,14 @@ describe('Cache', () => {
       });
 
       it('gives the same data as reading the query again when an optimistic layer comes and goes', () => {
+        // The rollback puts back the record from `hydrate`, which is not marked as normalized.
         const server = new Cache(schema);
         server.writeQuery(query, {}, data(red));
         const cache = new Cache(schema);
         cache.hydrate(server.extract());
         const observed = observe(cache, query);
 
+        // A layer that only sets `null` replaces the record and leaves it as it is.
         cache.writeOptimistic('layer', mutation, {}, data(null));
         expect(observed.data).toEqual(cache.readQuery(query, {}).data);
         const patchCount = observed.patchCount;

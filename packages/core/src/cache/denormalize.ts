@@ -147,7 +147,7 @@ export const denormalize = (
     return fields;
   };
 
-  const storageKey = options?.storageKey === undefined ? RootFieldKey : options.storageKey;
+  const { storageKey = RootFieldKey } = options ?? {};
   const data = denormalizeField(storageKey, selections, value, []);
 
   return { data, partial };

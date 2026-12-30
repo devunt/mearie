@@ -1,14 +1,14 @@
 import { createMemo, from, untrack, type Accessor } from 'solid-js';
 import { isServer } from '@solidjs/web';
-import type {
-  VariablesOf,
-  DataOf,
-  Artifact,
-  SubscriptionOptions,
-  OperationResult,
+import type { VariablesOf, DataOf, Artifact, SubscriptionOptions, OperationResult } from '@mearie/core';
+import {
   AggregatedError,
+  ExchangeError,
+  acceptResult,
+  computeObserverKey,
+  initObserverState,
+  reduceObserverResult,
 } from '@mearie/core';
-import { computeObserverKey, initObserverState, reduceObserverResult } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { useClient } from './client-provider.ts';
 import { shouldThrow, type Emission } from './emission.ts';
@@ -49,24 +49,23 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
 
   // Ahead of `result`, which gets an event only after the callbacks, and not at all if one of them ends the
   // subscription.
-  let state = initObserverState<Data>();
+  let last: Emission<Data> | undefined;
 
   const result = createMemo<Emission<Data>>(() => {
     const { key, variables: current } = request();
     const isSkipped = skip();
     const currentOptions = readOptions();
 
-    // An error without data is not kept, as it would bring back the error boundary that this change has just closed.
-    const last = state.emission;
+    // An emission that throws is not kept, as it would bring back the error boundary that this change has just closed.
+    // Nor is the event before a violation of `@required`, as it is out of date.
     const shown: Emission<Data> =
-      last?.key === key && last.data !== undefined
-        ? last
-        : { key, data: undefined, error: undefined, metadata: undefined };
+      last?.key === key && !shouldThrow(last) ? last : { key, data: undefined, error: undefined, metadata: undefined };
 
     // Solid serializes what comes from a source into the page, but not a plain value.
     if (isServer || isSkipped) return shown;
 
     return from<Emission<Data>>((next, fail) => {
+      let state = acceptResult(initObserverState<Data>(), shown);
       let isClosed = false;
       let unsubscribe: (() => void) | undefined;
 
@@ -83,6 +82,7 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
             next: (operationResult) => {
               state = reduceObserverResult(state, key, operationResult);
               const emission = state.emission!;
+              last = emission;
               next(emission);
 
               const callbacks = readOptions();
@@ -93,9 +93,25 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
         );
       };
 
+      const report = (error: unknown): void => {
+        fail(error);
+
+        // The error boundary gets the error only if something reads the data.
+        const callbacks = readOptions();
+        if (!callbacks?.onError) {
+          console.error(error);
+          return;
+        }
+
+        const message = error instanceof Error ? error.message : String(error);
+        callbacks.onError(
+          new AggregatedError([new ExchangeError(message, { exchangeName: 'subscription', cause: error })]),
+        );
+      };
+
       // Not earlier, for two reasons. While this memo runs, Solid forbids the callbacks to write to signals, and events
       // may arrive at once. And while the page is hydrated, the data has to be what the server rendered.
-      void Promise.resolve().then(start).catch(fail);
+      void Promise.resolve().then(start).catch(report);
 
       return () => {
         isClosed = true;

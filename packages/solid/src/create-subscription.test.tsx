@@ -376,6 +376,8 @@ describe('createSubscription data ownership', () => {
     await tick();
     expect(page.root.textContent).toBe('a: First');
     expect(server.log).toEqual(['open a', 'close a', 'open a']);
+    await server.fail('a');
+    expect(page.root.textContent).toBe('a: First');
 
     setSkip(true);
     setId('b');
@@ -704,18 +706,142 @@ describe('createSubscription errors', () => {
     dispose();
   });
 
-  it('sends what executing the subscription throws to the error boundary', async () => {
+  it.each(['variables', 'skip'])(
+    'does not bring a @required violation back when a subscription starts over: %s',
+    async (change) => {
+      const { client, subjects } = createMockClient();
+      const [ch, setCh] = createSignal('a');
+      const [skip, setSkip] = createSignal(false);
+      const { result, dispose } = renderPrimitive(
+        () =>
+          createSubscription(
+            mockSubscription as MockSubscriptionWithVars,
+            () => ({ ch: ch() }),
+            () => ({ skip: skip() }),
+          ),
+        client,
+      );
+      await tick();
+      subjects.subscription.next(makeResult({ seq: 1 }));
+      subjects.subscription.next({
+        ...makeResult({ seq: 2 }),
+        errors: [new ExchangeError('Required', { exchangeName: 'required' })],
+      });
+      await tick();
+      expect(() => result.current.data).toThrow('1 error(s) occurred');
+
+      if (change === 'variables') setCh('b');
+      else setSkip(true);
+      await tick();
+      expect(result.current.data).toBeUndefined();
+
+      setCh('a');
+      setSkip(false);
+      await tick();
+      expect(result.current.data).toBeUndefined();
+
+      // Nor does the event before the violation return, which would hide this error.
+      subjects.subscription.next(makeResult(undefined, { errors: [{ message: 'Boom' }] }));
+      await tick();
+      expect(() => result.current.data).toThrow('1 error(s) occurred');
+
+      subjects.subscription.next(makeResult({ seq: 3 }));
+      await tick();
+      expect(result.current.data).toEqual({ seq: 3 });
+      dispose();
+    },
+  );
+});
+
+describe('createSubscription failed starts', () => {
+  /** A subscription whose variable cannot be serialized, on a real client. */
+  const createFailing = (options?: CreateSubscriptionOptions<Artifact<'subscription'>>) => {
+    const PriceChanged: Artifact<'subscription', 'PriceChanged', unknown, { price: Money }> = {
+      kind: 'subscription',
+      name: 'PriceChanged',
+      body: 'subscription PriceChanged($price: Money!) { priceChanged(price: $price) }',
+      selections: [],
+      variableDefs: [{ name: 'price', type: 'Money' }],
+    };
+    // An own property would already fail when the variables are compared.
+    const price = Object.create({
+      get amount(): number {
+        throw new RangeError('Invalid price');
+      },
+    }) as Money;
+
+    return createSubscription(
+      PriceChanged,
+      () => ({ price }),
+      () => options ?? {},
+    );
+  };
+
+  it('reports to onError even if nothing reads the data', async () => {
+    const errors: AggregatedError[] = [];
+    const { dispose } = renderPrimitive(() => {
+      createFailing({ onError: (error) => void errors.push(error) });
+    }, createServer().client);
+    await tick();
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(AggregatedError);
+    const [error] = errors[0]!.errors;
+    expect(isExchangeError(error, 'subscription')).toBe(true);
+    expect(error!.message).toBe('Invalid price');
+    expect(error!.cause).toBeInstanceOf(RangeError);
+    dispose();
+  });
+
+  it('logs the error if there is no onError', async () => {
+    const log = vitest.spyOn(console, 'error').mockImplementation(() => {});
+    cleanups.push(() => log.mockRestore());
+    const { dispose } = renderPrimitive(() => {
+      createFailing();
+    }, createServer().client);
+    await tick();
+
+    expect(log.mock.calls).toEqual([[expect.any(RangeError)]]);
+    dispose();
+  });
+
+  it('reports an error that onData throws for an event that arrives at once', async () => {
+    const onError = vitest.fn<(error: AggregatedError) => void>();
+    const { client } = createSyncClient([makeResult({ seq: 1 })]);
+    const { dispose } = renderPrimitive(() => {
+      createSubscription(mockSubscription, undefined, () => ({
+        onData: () => {
+          throw new Error('Bug in the app');
+        },
+        onError,
+      }));
+    }, client);
+    await tick();
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]![0].errors[0]!.message).toBe('Bug in the app');
+    dispose();
+  });
+
+  it('sends the error to the error boundary, and leaves it when the variables change', async () => {
+    const onError = vitest.fn();
     const { client, subjects } = createMockClient();
     vitest.mocked(client).executeSubscription.mockImplementationOnce(() => {
       throw new RangeError('Invalid time value');
     });
     const [ch, setCh] = createSignal('a');
     const { result, dispose } = renderPrimitive(
-      () => createSubscription(mockSubscription as MockSubscriptionWithVars, () => ({ ch: ch() })),
+      () =>
+        createSubscription(
+          mockSubscription as MockSubscriptionWithVars,
+          () => ({ ch: ch() }),
+          () => ({ onError }),
+        ),
       client,
     );
     await tick();
     expect(() => result.current.data).toThrow('Invalid time value');
+    expect(onError).toHaveBeenCalledTimes(1);
 
     setCh('b');
     await tick();

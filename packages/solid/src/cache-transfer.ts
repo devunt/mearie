@@ -4,6 +4,7 @@ import type { Artifact, CacheSnapshot, Client, ClientOptions, OperationResult, S
 import { cacheExchange, createClient } from '@mearie/core';
 import { peek, pipe } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
+import { isPlainObject } from './emission.ts';
 
 /** What a `CacheSnapshot` holds at runtime: the values of the fields of each entity, before scalars are parsed. */
 type Storage = Record<string, Record<string, unknown>>;
@@ -190,9 +191,8 @@ export const getReplica = (client: Client): Client | undefined => inboxes.get(cl
 export const blankInstances = (value: unknown): unknown => {
   if (typeof value !== 'object' || value === null) return value;
   if (Array.isArray(value)) return value.map((item) => blankInstances(item));
+  if (!isPlainObject(value)) return {};
 
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return {};
   return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, blankInstances(item)]));
 };
 

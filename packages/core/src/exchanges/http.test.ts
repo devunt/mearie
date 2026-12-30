@@ -9,6 +9,7 @@ import { isExchangeError, isGraphQLError } from '../errors.ts';
 import type { Operation } from '../exchange.ts';
 import { pipe } from '../stream/pipe.ts';
 import { subscribe } from '../stream/sinks/subscribe.ts';
+import { dedupExchange } from './dedup.ts';
 
 describe('httpExchange', () => {
   const mockFetch = vi.fn();
@@ -604,5 +605,28 @@ describe('httpExchange', () => {
       const callArgs = mockFetch.mock.calls[0]!;
       expect((callArgs[1] as { credentials: string }).credentials).toBe('include');
     });
+  });
+
+  it('should report a bigint in the variables that has no transformer as an error of the query', async () => {
+    const client = createClient({
+      schema: { entities: {}, inputs: {}, scalars: {} },
+      exchanges: [
+        dedupExchange(),
+        cacheExchange(),
+        httpExchange({ url: 'https://api.example.com/graphql', fetch: mockFetch }),
+      ],
+    });
+    const query = {
+      kind: 'query',
+      name: 'Account',
+      body: '',
+      selections: [{ kind: 'Field', name: 'account', type: 'String', args: { id: { kind: 'variable', name: 'id' } } }],
+      variableDefs: [],
+    } as const;
+
+    await expect(client.query(query as never, { id: 1n } as never)).rejects.toMatchObject({
+      errors: [{ exchangeName: 'http', cause: expect.any(TypeError) as unknown }],
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });

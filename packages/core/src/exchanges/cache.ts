@@ -3,6 +3,7 @@ import type { Exchange, RequestOperation, OperationResult } from '../exchange.ts
 import type { FetchPolicy } from '../client.ts';
 import type { CacheNotification, CacheOperations, CacheSnapshot, InvalidateTarget, Patch } from '../cache/types.ts';
 import { Cache } from '../cache/cache.ts';
+import { applyPatchesImmutable } from '../cache/patch.ts';
 import { pipe } from '../stream/pipe.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromValue } from '../stream/sources/from-value.ts';
@@ -227,6 +228,23 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
 
             const listener = (notification: CacheNotification) => {
               if (notification.type === 'patch') {
+                // A cache-only query has no request that brings its first data. Once all of it is cached, a patch replaces
+                // the whole data.
+                if (
+                  operationFetchPolicy === 'cache-only' &&
+                  notification.patches.some(({ path }) => path.length === 0)
+                ) {
+                  const { stale } = cache.readQuery(op.artifact, op.variables);
+                  subscriptionHasData.set(op.key, true);
+                  results.next({
+                    operation: op,
+                    data: applyPatchesImmutable<unknown>(null, notification.patches),
+                    ...(stale && { metadata: { cache: { stale: true } } }),
+                    errors: [],
+                  });
+                  return;
+                }
+
                 if (!subscriptionHasData.get(op.key)) return;
                 results.next({
                   operation: op,

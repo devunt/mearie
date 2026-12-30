@@ -1,4 +1,4 @@
-import { Errored, Loading, NoHydration, Show, createMemo, createSignal, untrack } from 'solid-js';
+import { Errored, Loading, NoHydration, Show, createMemo, createSignal, getOwner, untrack } from 'solid-js';
 import { generateHydrationScript, isServer, renderToStream, renderToString, type JSX } from '@solidjs/web';
 import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
@@ -437,23 +437,25 @@ const NextUserTab = (props: { isOpen?: boolean }) => {
 };
 
 const UnreadUser = () => {
+  const ownerId = getOwner()?.id;
   createQuery(GetUser, () => ({ id: 'x' }));
 
-  return <b>unread</b>;
+  return <b>{`[${ownerId}]`}</b>;
 };
 
 /** Its boundary is inside, so that it takes the place of another component before it has its data. */
 const NewLikes = (props: { id: string }) => {
+  const ownerId = getOwner()?.id;
   const query = createQuery(GetUserLikes, () => ({ id: props.id }));
 
   return (
-    <Boundary name="new">
+    <Boundary name={`${ownerId}`}>
       <p>{`${query.data.user?.id} likes: ${query.data.user?.likes}`}</p>
     </Boundary>
   );
 };
 
-/** Solid gives the queries of both components the same id, as one takes the place of the other. */
+/** Solid gives both components the same id, as one takes the place of the other. Both show it until there is data. */
 const Replaced = () => {
   const [next, setNext] = createSignal<Promise<string>>();
   controls.replaceWith = (id) => void setNext(() => id);

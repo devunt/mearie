@@ -854,12 +854,14 @@ describe('when Solid ends hydration before the server has answered', () => {
     const root = page.hydrate(client);
     await tick();
 
+    const unreadId = root.querySelector('b')!.textContent;
     const id = Promise.withResolvers<string>();
     controls.replaceWith(id.promise);
     await tick();
     await page.feedNext();
     await tick();
-    expect(root.textContent).toBe('[new]slow likes: 7');
+    // Without the same id, the new query could not take the data of the old one by mistake.
+    expect(root.textContent).toBe(`${unreadId}slow likes: 7`);
     expect(requests).toEqual([]);
 
     // Hydration has ended by now, and the server still loads the data of the query that is gone.

@@ -1,4 +1,4 @@
-import { Errored, Loading, NoHydration, createMemo, createSignal } from 'solid-js';
+import { Errored, Loading, NoHydration, Show, createMemo, createSignal, untrack } from 'solid-js';
 import { generateHydrationScript, isServer, renderToStream, renderToString, type JSX } from '@solidjs/web';
 import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
@@ -60,6 +60,10 @@ export const controls: {
   reset: () => void;
   setFetchPolicy: (fetchPolicy: FetchPolicy) => void;
   setId: (id: string) => void;
+  /** Removes or adds the component. */
+  setMounted: (isMounted: boolean) => void;
+  /** Opens or closes the tab. */
+  setOpen: (isOpen: boolean) => void;
   setSkip: (skip: boolean) => void;
 } = {
   like: () => Promise.reject(new Error('No component was created')),
@@ -68,6 +72,8 @@ export const controls: {
   reset: () => {},
   setFetchPolicy: () => {},
   setId: () => {},
+  setMounted: () => {},
+  setOpen: () => {},
   setSkip: () => {},
 };
 
@@ -353,6 +359,96 @@ const Failing = (props: { client: Client } & Policy) => (
     </Errored>
   </ClientProvider>
 );
+
+/** Shows its children only while it is open. */
+const Tab = (props: { isOpen?: boolean; children: JSX.Element }) => {
+  const [isOpen, setOpen] = createSignal(untrack(() => props.isOpen ?? false));
+  controls.setOpen = setOpen;
+
+  return (
+    <Show when={isOpen()} fallback={<b>closed</b>}>
+      <Errored
+        fallback={(error, reset) => {
+          controls.reset = reset;
+          return <p>{describeError(error())}</p>;
+        }}
+      >
+        <Boundary name="a">{props.children}</Boundary>
+      </Errored>
+    </Show>
+  );
+};
+
+type TabProps = { isOpen?: boolean; id?: string } & Policy;
+
+/** Queries a user that only the tab shows. */
+const UserTab = (props: TabProps) => {
+  const [id, setId] = createSignal(untrack(() => props.id ?? 'x'));
+  controls.setId = setId;
+  const query = createQuery(
+    GetUser,
+    () => ({ id: id() }),
+    () => ({ fetchPolicy: props.fetchPolicy }),
+  );
+  controls.refetch = query.refetch;
+
+  return (
+    <Tab isOpen={props.isOpen}>
+      <p>{`${query.data.user?.name} likes: ${query.data.user?.likes} balance: ${query.data.user?.balance.format()}`}</p>
+    </Tab>
+  );
+};
+
+const LikesTab = () => {
+  const query = createQuery(GetUserLikes, () => ({ id: 'x' }));
+
+  return (
+    <Tab>
+      <p>{`likes: ${query.data.user?.likes}`}</p>
+    </Tab>
+  );
+};
+
+const TwoUsersTab = () => {
+  const first = createQuery(GetUser, () => ({ id: 'x' }));
+  const second = createQuery(GetUserLikes, () => ({ id: 'slow' }));
+
+  return (
+    <Tab>
+      <p>{first.data.user?.name}</p>
+      <p>{`likes: ${second.data.user?.likes}`}</p>
+    </Tab>
+  );
+};
+
+/** The variables of the second query come from the first one. */
+const NextUserTab = (props: { isOpen?: boolean }) => {
+  const query = createQuery(GetUser, () => ({ id: 'x' }));
+  const next = createQuery(GetUserLikes, () => ({ id: `${query.data.user?.id}-next` }));
+
+  return (
+    <Tab isOpen={props.isOpen}>
+      <p>{`${query.data.user?.name}, ${next.data.user?.id} likes: ${next.data.user?.likes}`}</p>
+    </Tab>
+  );
+};
+
+const tab = (Content: () => JSX.Element, rest?: Partial<Fixture>): Fixture => ({
+  App: (props) => {
+    const [isMounted, setMounted] = createSignal(true);
+    controls.setMounted = setMounted;
+
+    return (
+      <ClientProvider client={props.clients[0]!}>
+        <Show when={isMounted()}>
+          <Content />
+        </Show>
+      </ClientProvider>
+    );
+  },
+  steps: [['GetUser:x']],
+  ...rest,
+});
 
 /** Answers with the user that has the requested id. A group consists of the user with its id and another one. */
 export const answerUser = (
@@ -652,6 +748,39 @@ export const fixtures = {
     ),
     steps: [['GetUser:x'], ['GetUserLikes:x-next']],
   },
+  'open tab': tab(() => <UserTab isOpen />),
+  tab: tab(() => <UserTab />),
+  'tab cache-and-network': tab(() => <UserTab fetchPolicy="cache-and-network" />),
+  'tab network-only': tab(() => <UserTab fetchPolicy="network-only" />),
+  'tab dedup': tab(() => <UserTab />, { exchanges: (http) => [dedupExchange(), cacheExchange(), http] }),
+  'tab without cache': tab(() => <LikesTab />, { steps: [['GetUserLikes:x']], exchanges: withoutCache }),
+  'tab two users': tab(() => <TwoUsersTab />, { steps: [['GetUser:x'], ['GetUserLikes:slow']] }),
+  // The server does not get to the second query, as nothing reads it there.
+  'tab waterfall': tab(() => <NextUserTab />),
+  'open tab waterfall': tab(() => <NextUserTab isOpen />, { steps: [['GetUser:x'], ['GetUserLikes:x-next']] }),
+  // The variables differ between the server and the browser, as with a value that depends on the device.
+  'tab error for another user': tab(() => <UserTab id={isServer ? 'server' : 'x'} />, {
+    steps: [['GetUser:server']],
+    answer: answerGraphQLError,
+  }),
+  // The first query fails while the second one still loads.
+  'tab error and slow user': tab(() => <TwoUsersTab />, {
+    steps: [['GetUser:x'], ['GetUserLikes:slow']],
+    answer: (operation) =>
+      operation.artifact.name === 'GetUser' ? answerGraphQLError(operation) : answerUser(operation),
+  }),
+  // The tab is in a boundary that is hydrated late, while the server still loads the data for the tab.
+  'late tab': tab(
+    () => (
+      <Boundary name="b">
+        <Likes id="slow" />
+        <UserTab />
+      </Boundary>
+    ),
+    { steps: [['GetUserLikes:slow'], ['GetUser:x']] },
+  ),
+  'tab error': tab(() => <UserTab />, { answer: answerGraphQLError }),
+  'error open tab': tab(() => <UserTab isOpen />, { answer: answerGraphQLError }),
   mutation: {
     App: (props) => (
       <ClientProvider client={props.clients[0]!}>

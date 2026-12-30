@@ -5,15 +5,17 @@ import {
   createSignal,
   from,
   getOwner,
+  isHydrating,
   latest,
   onCleanup,
+  onHydrationEnd,
   refresh,
   runWithOwner,
   untrack,
   until,
   type Accessor,
 } from 'solid-js';
-import { isServer } from '@solidjs/web';
+import { isServer, takeHydrationValue } from '@solidjs/web';
 import type {
   Artifact,
   DataOf,
@@ -170,6 +172,27 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   /** The answer of a refetch that `result` has yet to show, and the source that it came from. */
   let refetched: { key: string; answer: OperationResult; source: Source<OperationResult> } | undefined;
 
+  /** The key of the first run, which is the one that the server has rendered. */
+  let servedKey: string | undefined;
+
+  let isHydrated = false;
+  if (isHydrating()) {
+    onHydrationEnd(() => {
+      isHydrated = true;
+    });
+  }
+
+  /**
+   * Takes the tag that the server has yet to send. Solid ends hydration once no `<Loading>` waits, and then runs
+   * `result` for real, even if the server is still loading a query that nothing on the page reads.
+   */
+  const takeServed = (): Promise<Tag> | undefined => {
+    // Solid keeps the value of a memo under the id of that memo.
+    const served = takeHydrationValue<Tag>(getOwner()!.id!);
+    if (served?.status === 'pending') return served.promise;
+    return served?.status === 'resolved' ? Promise.resolve(served.value) : undefined;
+  };
+
   // While hydrating, Solid runs this once to find what it depends on, drops what it returns and uses the tag from the
   // server instead. So nothing may be requested before the source is subscribed to. Solid runs it again once the page
   // is hydrated, with the tag as `previous`, and that run subscribes.
@@ -179,6 +202,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     void fetchPolicy();
     const currentOptions = readOptions();
     const isSameKey = previous?.key === key;
+    servedKey ??= key;
 
     if (refetched?.key !== key) refetched = undefined;
     const refetch = refetched;
@@ -196,8 +220,9 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
     const policy = getFetchPolicy(currentOptions);
     const owner = getOwner();
+    const served = isHydrated && !previous && key === servedKey ? takeServed() : undefined;
 
-    return from<Emission<Data> | Tag>((next) => {
+    return from<Emission<Data> | Tag>((next, fail) => {
       let state = initObserverState<Data>();
       if (shown) state = acceptResult(state, shown);
 
@@ -229,27 +254,55 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         next(createTag(emission, emission.error ? 'error' : client.maybeExtension('cache') ? 'cache' : 'data'));
       };
 
-      let source = refetch?.source ?? execute(current, currentOptions);
-      if (refetch && isSubscribedToCache(currentOptions)) {
-        // The cache has the answer, too, and tells about its updates.
-        source = execute(current, toOwnOptions(currentOptions, policy === 'cache-only' ? 'cache-only' : 'cache-first'));
-      } else if (refetch) {
-        accept(refetch.answer);
+      let unsubscribe: (() => void) | undefined;
+      let isClosed = false;
+
+      const start = (): void => {
+        if (isClosed) return;
+
+        let source = refetch?.source ?? execute(current, currentOptions);
+        if (refetch && isSubscribedToCache(currentOptions)) {
+          // The cache has the answer, too, and tells about its updates.
+          source = execute(
+            current,
+            toOwnOptions(currentOptions, policy === 'cache-only' ? 'cache-only' : 'cache-first'),
+          );
+        } else if (refetch) {
+          accept(refetch.answer);
+        }
+
+        unsubscribe = untrack(() =>
+          pipe(
+            source,
+            subscribe({
+              next: (operationResult) => {
+                accept(policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult);
+              },
+            }),
+          ),
+        );
+      };
+
+      if (served) {
+        // It is rejected when the response is cut off.
+        served
+          .then((tag) => {
+            if (tag.key === key) {
+              const emission = toEmission(tag);
+              if (emission) state = acceptResult(state, emission);
+              next(tag);
+              if (keepsError(tag, currentOptions)) return;
+            }
+            start();
+          }, start)
+          .catch(fail);
+      } else {
+        start();
       }
 
-      const unsubscribe = untrack(() =>
-        pipe(
-          source,
-          subscribe({
-            next: (operationResult) => {
-              accept(policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult);
-            },
-          }),
-        ),
-      );
-
       return () => {
-        unsubscribe();
+        isClosed = true;
+        unsubscribe?.();
         send?.();
       };
     });

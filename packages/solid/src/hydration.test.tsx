@@ -1421,6 +1421,18 @@ describe('server errors', () => {
     expect(root.textContent).toBe('Name of x');
   });
 
+  it('leaves a cache-only miss of the server once the browser has the data, without a request', async () => {
+    const { client, requests, root, serverText } = await openFinished('error cache-only');
+    expect(serverText).toBe('failed: 1 error(s) occurred, Query data not found in cache');
+    expect(root.textContent).toBe(serverText);
+    expect(requests).toEqual([]);
+
+    await client.query(GetUser, { id: 'x' }, { fetchPolicy: 'network-only' });
+    await tick();
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+  });
+
   it.each(['error cache-and-network', 'error network-only', 'error without cache'] as const)(
     'requests once after a server error for policies that request after hydration: %s',
     async (fixture) => {

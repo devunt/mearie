@@ -1,0 +1,407 @@
+import { Errored, Loading } from 'solid-js';
+import { generateHydrationScript, renderToStream, renderToString, type JSX } from '@solidjs/web';
+import type { Client, Exchange, FetchPolicy, Operation, OperationResult } from '@mearie/core';
+import {
+  AggregatedError,
+  ExchangeError,
+  GraphQLError,
+  cacheExchange,
+  dedupExchange,
+  isAggregatedError,
+} from '@mearie/core';
+import { pipe, tap } from '@mearie/core/stream';
+import { ClientProvider } from './client-provider.ts';
+import { createQuery } from './create-query.ts';
+import { GetUser, GetUserLikes } from './test-schema.ts';
+import { createTestClient } from './test-utils.tsx';
+
+type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
+type RequestOperation = Parameters<Resolve>[0];
+type Policy = { fetchPolicy?: FetchPolicy };
+
+type Fixture = {
+  App: (props: { clients: Client[] }) => JSX.Element;
+  /** The requests the server answers, as `name:id`. Those of one step are answered together. */
+  steps: string[][];
+  answer?: Resolve;
+  exchanges?: (http: Exchange) => Exchange[];
+  /** The number of clients on the page. */
+  clients?: number;
+};
+
+/** The error the innermost `<Errored>` of the page was given last. */
+export const caught: { error: unknown } = { error: undefined };
+
+const Profile = (props: { id: string } & Policy) => {
+  const query = createQuery(
+    GetUser,
+    () => ({ id: props.id }),
+    () => ({ fetchPolicy: props.fetchPolicy }),
+  );
+
+  return (
+    <p>
+      {`${query.data.user?.name} likes: ${query.data.user?.likes} balance: ${query.data.user?.balance.constructor.name} ${query.data.user?.balance.amount}`}
+    </p>
+  );
+};
+
+const Name = (props: { id: string } & Policy) => {
+  const query = createQuery(
+    GetUser,
+    () => ({ id: props.id }),
+    () => ({ fetchPolicy: props.fetchPolicy }),
+  );
+
+  return <p>{query.data.user?.name}</p>;
+};
+
+const Likes = (props: { id: string }) => {
+  const query = createQuery(GetUserLikes, () => ({ id: props.id }));
+
+  return <p>{`${query.data.user?.id} likes: ${query.data.user?.likes}`}</p>;
+};
+
+const NextUser = (props: { id: string }) => {
+  const query = createQuery(GetUser, () => ({ id: props.id }));
+  const next = createQuery(GetUserLikes, () => ({ id: `${query.data.user?.id}-next` }));
+
+  return <p>{`${query.data.user?.name}, ${next.data.user?.id} likes: ${next.data.user?.likes}`}</p>;
+};
+
+const Boundary = (props: { name: string; children: JSX.Element }) => (
+  <Loading fallback={<i>{`[${props.name}]`}</i>}>{props.children}</Loading>
+);
+
+const describeError = (error: unknown): string =>
+  isAggregatedError(error)
+    ? `failed: ${error.message}, ${error.errors.map((item) => item.message).join(', ')}`
+    : `unexpected: ${String(error)}`;
+
+const Failing = (props: { client: Client } & Policy) => (
+  <ClientProvider client={props.client}>
+    <Errored
+      fallback={(error) => {
+        caught.error = error();
+        return <p>{describeError(error())}</p>;
+      }}
+    >
+      <Boundary name="a">
+        <Name id="x" fetchPolicy={props.fetchPolicy} />
+      </Boundary>
+    </Errored>
+  </ClientProvider>
+);
+
+/** Answers with the user that has the requested id. */
+export const answerUser = (
+  operation: RequestOperation,
+  user: { name?: string; likes?: number } = {},
+): OperationResult => {
+  const { id } = operation.variables as { id: string };
+  const { name = `Name of ${id}`, likes = 7 } = user;
+  const field = operation.artifact.name === 'LikeUser' ? 'likeUser' : 'user';
+
+  const data: Record<string, unknown> = { __typename: 'User', id, likes };
+  if (operation.artifact.name === 'GetUser') {
+    data.name = name;
+    data.balance = 100;
+  }
+
+  return { operation, data: { [field]: data } };
+};
+
+const answerGraphQLError: Resolve = (operation) => ({
+  operation,
+  errors: [
+    new GraphQLError('No such user', {
+      path: ['user'],
+      locations: [{ line: 1, column: 2 }],
+      extensions: { code: 'NOT_FOUND' },
+    }),
+  ],
+});
+
+const single = (policy: Policy): Fixture => ({
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <Boundary name="a">
+        <Name id="x" fetchPolicy={policy.fetchPolicy} />
+      </Boundary>
+    </ClientProvider>
+  ),
+  steps: [['GetUser:x']],
+});
+
+const failing = (policy: Policy, rest?: Partial<Fixture>): Fixture => ({
+  App: (props) => <Failing client={props.clients[0]!} fetchPolicy={policy.fetchPolicy} />,
+  steps: [['GetUser:x']],
+  answer: answerGraphQLError,
+  ...rest,
+});
+
+const withoutCache = (http: Exchange): Exchange[] => [http];
+
+const streaming: Fixture = {
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <h1>Users</h1>
+      <Boundary name="a">
+        <Profile id="x" />
+      </Boundary>
+      <Boundary name="b">
+        <Profile id="y" />
+        <Likes id="z" />
+      </Boundary>
+    </ClientProvider>
+  ),
+  steps: [['GetUser:x'], ['GetUser:y'], ['GetUserLikes:z']],
+};
+
+export const fixtures = {
+  streaming,
+  // Boundary b depends on the entity that was sent for boundary a, which is still waiting for its other query.
+  shared: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Name id="x" />
+          <Name id="slow" />
+        </Boundary>
+        <Boundary name="b">
+          <Likes id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x'], ['GetUserLikes:x'], ['GetUser:slow']],
+  },
+  duplicate: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Name id="x" />
+          <Name id="x" />
+        </Boundary>
+        <Boundary name="b">
+          <Name id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
+  },
+  dedup: {
+    ...streaming,
+    exchanges: (http) => [dedupExchange(), cacheExchange(), http],
+  },
+  // The likes grow from 6 to 7 on the server between the answers, so the second piece carries them again.
+  late: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Profile id="1" />
+        </Boundary>
+        <Boundary name="b">
+          <Likes id="1" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:1'], ['GetUserLikes:1']],
+    answer: (operation) => answerUser(operation, { likes: operation.artifact.name === 'GetUser' ? 6 : 7 }),
+  },
+  // The variables of the second query come from the first one.
+  waterfall: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <NextUser id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x'], ['GetUserLikes:x-next']],
+  },
+  // The shell waits for a query that is not inside <Loading>.
+  blocking: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Name id="x" />
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
+  },
+  'cache-first': single({ fetchPolicy: 'cache-first' }),
+  'cache-and-network': single({ fetchPolicy: 'cache-and-network' }),
+  'network-only': single({ fetchPolicy: 'network-only' }),
+  error: failing({}),
+  'error cache-first': failing({ fetchPolicy: 'cache-first' }),
+  'error cache-and-network': failing({ fetchPolicy: 'cache-and-network' }),
+  'error network-only': failing({ fetchPolicy: 'network-only' }),
+  'error without cache': failing({}, { exchanges: withoutCache }),
+  'exchange error': failing(
+    {},
+    {
+      answer: (operation) => ({
+        operation,
+        errors: [new ExchangeError('Bad gateway', { exchangeName: 'gateway', extensions: { upstream: '10.0.0.1' } })],
+      }),
+    },
+  ),
+  // The data goes into the page as it is, so it must not contain class scalars.
+  'without cache': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Likes id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUserLikes:x']],
+    exchanges: withoutCache,
+  },
+  'two clients': {
+    App: (props) => (
+      <>
+        <ClientProvider client={props.clients[0]!}>
+          <Boundary name="a">
+            <Name id="1" />
+          </Boundary>
+        </ClientProvider>
+        <ClientProvider client={props.clients[1]!}>
+          <Boundary name="b">
+            <Name id="1" />
+          </Boundary>
+        </ClientProvider>
+      </>
+    ),
+    steps: [['GetUser:1']],
+    clients: 2,
+  },
+  'nested provider': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Name id="x" />
+        </Boundary>
+        <ClientProvider client={props.clients[0]!}>
+          <Boundary name="b">
+            <Likes id="y" />
+          </Boundary>
+        </ClientProvider>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x'], ['GetUserLikes:y']],
+  },
+} satisfies Record<string, Fixture>;
+
+export type FixtureName = keyof typeof fixtures;
+
+export type RenderOptions = { mode?: 'stream' | 'string'; abortAfterShell?: boolean };
+
+export type ServerRender = {
+  fixture: FixtureName;
+  head: string;
+  chunks: string[];
+  requests: string[];
+  errors: string[];
+  activeOperations: number;
+};
+
+/** Lets the timers and the microtasks of a render run until nothing is left but the answers it waits for. */
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+};
+
+/**
+ * Renders a fixture. Runs in the server build only, see `ssr-harness.ts`.
+ * @param name - The fixture.
+ * @param options - The options.
+ * @param options.mode - Whether to use `renderToStream` or `renderToString`.
+ * @param options.abortAfterShell - Whether to abort the response once the shell is out.
+ * @returns What the server sent, requested and reported, and how many operations it left open.
+ */
+export const renderFixture = async (
+  name: FixtureName,
+  { mode = 'stream', abortAfterShell = false }: RenderOptions = {},
+): Promise<ServerRender> => {
+  const { App, steps, answer = answerUser, exchanges, clients: clientCount = 1 }: Fixture = fixtures[name];
+
+  const active = new Set<string>();
+  const trackOperations: Exchange = ({ forward }) => ({
+    name: 'track',
+    io: (ops$) =>
+      pipe(
+        ops$,
+        tap((operation: Operation) => {
+          if (operation.variant === 'teardown') active.delete(operation.key);
+          else active.add(operation.key);
+        }),
+        forward,
+      ),
+  });
+
+  const waiting: { id: string; release: () => void }[] = [];
+  const testClients = Array.from({ length: clientCount }, (_, index) =>
+    createTestClient({
+      resolve: (operation) =>
+        new Promise((resolve) => {
+          const { id } = operation.variables as { id: string };
+          waiting.push({
+            id: `${operation.artifact.name}:${id}`,
+            release: () => {
+              const result =
+                clientCount > 1 ? answerUser(operation, { name: `Name from ${index}` }) : answer(operation);
+              resolve(result);
+            },
+          });
+        }),
+      exchanges: (http) => [trackOperations, ...(exchanges?.(http) ?? [cacheExchange(), http])],
+    }),
+  );
+
+  const chunks: string[] = [];
+  const errors: string[] = [];
+  const onError = (error: unknown): void => {
+    errors.push(error instanceof AggregatedError ? describeError(error) : String(error));
+  };
+  const code = () => <App clients={testClients.map(({ client }) => client)} />;
+  const finish = (): ServerRender => ({
+    fixture: name,
+    head: generateHydrationScript(),
+    chunks,
+    requests: testClients.flatMap(({ requests }) => requests),
+    errors,
+    activeOperations: active.size,
+  });
+
+  if (mode === 'string') {
+    chunks.push(renderToString(code, { onError }));
+    await settle();
+    return finish();
+  }
+
+  const controller = new AbortController();
+  const ended = Promise.withResolvers<void>();
+  renderToStream(code, { onError, signal: controller.signal }).pipe({
+    write: (chunk) => void chunks.push(chunk),
+    end: () => ended.resolve(),
+  });
+  await settle();
+
+  if (abortAfterShell) {
+    controller.abort();
+  } else {
+    for (const step of steps) {
+      for (const id of step) {
+        const requests = waiting.filter((request) => request.id === id);
+        if (requests.length === 0) throw new Error(`The server did not request ${id}`);
+        for (const { release } of requests) release();
+      }
+      await settle();
+    }
+  }
+
+  await ended.promise;
+  await settle();
+  return finish();
+};

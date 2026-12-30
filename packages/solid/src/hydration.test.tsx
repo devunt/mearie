@@ -1,0 +1,430 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Exchange } from '@mearie/core';
+import {
+  AggregatedError,
+  cacheExchange,
+  dedupExchange,
+  isAggregatedError,
+  isExchangeError,
+  isGraphQLError,
+} from '@mearie/core';
+import { pipe, tap } from '@mearie/core/stream';
+import { getClientId } from './client-provider.ts';
+import { answerUser, caught, type FixtureName } from './ssr-fixtures.tsx';
+import { openPage, renderOnServer } from './ssr-harness.ts';
+import { LikeUser } from './test-schema.ts';
+import { createTestClient, tick } from './test-utils.tsx';
+
+type Options = Parameters<typeof createTestClient>[0];
+
+const GET_X = 'GetUser:{"id":"x"}';
+
+const withoutCache = (http: Exchange): Exchange[] => [http];
+
+const createBrowserClient = (options?: Partial<Options>) => createTestClient({ resolve: answerUser, ...options });
+
+let cleanups: (() => void)[] = [];
+
+/** Runs a step in which Solid has to report something, once per given pattern. Anything else fails the test. */
+const expectReports = async <T,>(patterns: RegExp[], step: () => Promise<T>): Promise<T> => {
+  const reports: unknown[] = [];
+  const record = (message: unknown) => void reports.push(message);
+  const spies = [
+    vi.spyOn(console, 'warn').mockImplementation(record),
+    vi.spyOn(console, 'error').mockImplementation(record),
+  ];
+
+  try {
+    const value = await step();
+    expect(reports).toEqual(patterns.map((pattern) => expect.stringMatching(pattern) as unknown));
+    return value;
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+};
+
+const open = async (fixture: FixtureName) => {
+  const isFailing = fixture === 'exchange error' || fixture.startsWith('error');
+  const render = await expectReports(isFailing ? [/^\[SSR_RENDER_ERROR_CONTAINED\]/] : [], () =>
+    renderOnServer(fixture),
+  );
+  const page = openPage(render);
+
+  return {
+    render,
+    ...page,
+    hydrate: (...clients: Parameters<typeof page.hydrate>) => {
+      const hydrated = page.hydrate(...clients);
+      cleanups.push(hydrated.dispose);
+      return hydrated.root;
+    },
+  };
+};
+
+/** Opens a page whose stream has ended, and hydrates it. */
+const openFinished = async (fixture: FixtureName, options?: Partial<Options>) => {
+  const page = await open(fixture);
+  await page.feedAll();
+  const serverText = document.body.textContent;
+
+  const { client, requests } = createBrowserClient(options);
+  const root = page.hydrate(client);
+  await tick();
+  await tick();
+
+  return { ...page, serverText, client, requests, root };
+};
+
+beforeEach(() => {
+  caught.error = undefined;
+});
+
+afterEach(() => {
+  for (const cleanup of cleanups) cleanup();
+  cleanups = [];
+});
+
+describe('cache transfer', () => {
+  it('hydrates a finished stream without requests', async () => {
+    const page = await open('streaming');
+    await page.feedAll();
+    const serverText = document.body.textContent;
+    const serverNodes = [...document.querySelectorAll('p')];
+    expect(serverText).toContain('Name of x likes: 7');
+    expect(serverNodes).toHaveLength(3);
+
+    const { client, requests } = createBrowserClient();
+    const root = page.hydrate(client);
+    await tick();
+    await tick();
+
+    expect(root.textContent).toBe(serverText);
+    expect([...root.querySelectorAll('p')]).toEqual(serverNodes);
+    expect(requests).toEqual([]);
+    expect(page.render.requests).toEqual([GET_X, 'GetUser:{"id":"y"}', 'GetUserLikes:{"id":"z"}']);
+  });
+
+  it('hydrates while chunks are still arriving', async () => {
+    const page = await open('streaming');
+    const { client, requests } = createBrowserClient();
+    const root = page.hydrate(client);
+    await tick();
+    expect(root.textContent).toBe('Users[a][b]');
+
+    await page.feedNext();
+    expect(root.textContent).toContain('Name of x likes: 7');
+    expect(root.textContent).toContain('[b]');
+
+    await page.feedAll();
+    await tick();
+    expect(root.textContent).not.toContain('[b]');
+    expect(root.textContent).toContain('Name of y likes: 7');
+    expect(root.textContent).toContain('z likes: 7');
+    expect(requests).toEqual([]);
+  });
+
+  it('reads an entity delivered with a boundary that has not hydrated yet', async () => {
+    const page = await open('shared');
+    const { client, requests } = createBrowserClient();
+    const root = page.hydrate(client);
+    await tick();
+
+    while (!root.textContent.includes('x likes: 7') && (await page.feedNext()));
+    expect(root.textContent).toBe('[a]x likes: 7');
+
+    await page.feedAll();
+    await tick();
+    expect([...root.querySelectorAll('p')].map((node) => node.textContent)).toEqual([
+      'Name of x',
+      'Name of slow',
+      'x likes: 7',
+    ]);
+    expect(requests).toEqual([]);
+  });
+
+  it('hydrates a query whose variables come from another query', async () => {
+    const page = await open('waterfall');
+    const { client, requests } = createBrowserClient();
+    const root = page.hydrate(client);
+    await page.feedAll();
+    await tick();
+
+    expect(root.textContent).toBe('Name of x, x-next likes: 7');
+    expect(requests).toEqual([]);
+  });
+
+  it('hydrates a query outside of <Loading>', async () => {
+    const { render, requests, root } = await openFinished('blocking');
+
+    expect(render.chunks[0]).toContain('Name of x</p>');
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([]);
+  });
+
+  it('sends a shared entity once', async () => {
+    const { chunks } = await renderOnServer('shared');
+
+    expect(chunks.join('').match(/"name@\{\}":"Name of x"/g)).toHaveLength(1);
+    expect(chunks.join('').match(/"name@\{\}":"Name of slow"/g)).toHaveLength(1);
+  });
+
+  it('does not request again when two components use the same query', async () => {
+    const { requests, root } = await openFinished('duplicate');
+
+    expect(root.textContent).toBe('Name of xName of xName of x');
+    expect(requests).toEqual([]);
+  });
+
+  it('restores class scalars', async () => {
+    const { render, root } = await openFinished('streaming');
+
+    expect(root.textContent).toContain('balance: Money 100');
+    expect(render.errors).toEqual([]);
+  });
+
+  it('hydrates with an exchange in front of the cache that answers later', async () => {
+    const page = await open('dedup');
+    const { client, requests } = createBrowserClient({
+      resolve: (operation) => answerUser(operation, { likes: 8 }),
+      exchanges: (http) => [dedupExchange(), cacheExchange(), http],
+    });
+    const root = page.hydrate(client);
+    await page.feedAll();
+    await tick();
+    await tick();
+
+    expect(root.textContent).toContain('Name of x likes: 7 balance: Money 100');
+    expect(root.textContent).toContain('z likes: 7');
+    expect(requests).toEqual([]);
+
+    await client.mutation(LikeUser, { id: 'z' });
+    await tick();
+    expect(root.textContent).toContain('z likes: 8');
+  });
+
+  it('keeps two clients on one page apart', async () => {
+    const page = await open('two clients');
+    await page.feedAll();
+    const first = createBrowserClient();
+    const second = createBrowserClient();
+    const root = page.hydrate(first.client, second.client);
+    await tick();
+    await tick();
+
+    expect(root.textContent).toBe('Name from 0Name from 1');
+    expect([...first.requests, ...second.requests]).toEqual([]);
+  });
+
+  it('knows a client by the same id on both sides when a nested provider is given the same one', async () => {
+    const { client, render, requests, root } = await openFinished('nested provider');
+
+    const serverIds = [...render.chunks.join('').matchAll(/"mearie:(.+?):\d+"/g)].map(([, id]) => id);
+    expect(serverIds).toEqual([getClientId(client), getClientId(client)]);
+    expect(root.textContent).toBe('Name of xy likes: 7');
+    expect(requests).toEqual([]);
+  });
+
+  it('requests what the server rendered but did not send', async () => {
+    const page = await open('cache-first');
+    await page.feedAll();
+    const registry = (globalThis as unknown as { _$HY: { r: Record<string, unknown> } })._$HY.r;
+    const piece = Object.keys(registry).filter((key) => key.startsWith('mearie:'));
+    expect(piece).toHaveLength(1);
+    delete registry[piece[0]!];
+
+    const { client, requests } = createBrowserClient();
+    const root = await expectReports([/^Hydration key miss/], async () => {
+      const hydrated = page.hydrate(client);
+      await tick();
+      await tick();
+      return hydrated;
+    });
+
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+  });
+});
+
+describe('after hydration', () => {
+  it('subscribes to each query once, and only when its part of the page is hydrated', async () => {
+    const active = new Set<string>();
+    let executed = 0;
+    const trackOperations: Exchange = ({ forward }) => ({
+      name: 'track',
+      io: (ops$) =>
+        pipe(
+          ops$,
+          tap((operation) => {
+            if (operation.variant === 'teardown') {
+              active.delete(operation.key);
+            } else {
+              active.add(operation.key);
+              executed += 1;
+            }
+          }),
+          forward,
+        ),
+    });
+
+    const page = await open('streaming');
+    const { client } = createBrowserClient({ exchanges: (http) => [trackOperations, cacheExchange(), http] });
+    page.hydrate(client);
+    await tick();
+    expect(executed).toBe(0);
+
+    await page.feedAll();
+    await tick();
+    await tick();
+    expect(executed).toBe(3);
+    expect(active.size).toBe(3);
+
+    for (const cleanup of cleanups.splice(0)) cleanup();
+    await tick();
+    expect(active.size).toBe(0);
+  });
+
+  it('keeps updating from the cache after hydration', async () => {
+    const { client, requests, root } = await openFinished('streaming', {
+      resolve: (operation) => answerUser(operation, { likes: 8 }),
+    });
+    expect(root.textContent).toContain('Name of x likes: 7');
+
+    await client.mutation(LikeUser, { id: 'x' });
+    await tick();
+
+    expect(root.textContent).toContain('Name of x likes: 8');
+    expect(root.textContent).toContain('Name of y likes: 7');
+    expect(requests).toEqual(['LikeUser:{"id":"x"}']);
+  });
+
+  it('keeps a newer browser value when a late chunk arrives', async () => {
+    const page = await open('late');
+    const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes: 8 }) });
+    const root = page.hydrate(client);
+    while (!root.textContent.includes('likes: 6') && (await page.feedNext()));
+    expect(root.textContent).toBe('Name of 1 likes: 6 balance: Money 100[b]');
+    expect(page.render.chunks.at(-1)).toContain('"likes@{}":7');
+
+    await client.mutation(LikeUser, { id: '1' });
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 8 balance: Money 100[b]');
+
+    await page.feedAll();
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 8 balance: Money 1001 likes: 8');
+    expect(requests).toEqual(['LikeUser:{"id":"1"}']);
+  });
+
+  it.each(['cache-and-network', 'network-only'] as const)('requests once after hydration for %s', async (fixture) => {
+    const gate = Promise.withResolvers<void>();
+    const { requests, root } = await openFinished(fixture, {
+      resolve: (operation) => gate.promise.then(() => answerUser(operation, { name: 'Newer' })),
+    });
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+
+    gate.resolve();
+    await tick();
+    expect(root.textContent).toBe('Newer');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('keeps the data from the server when the request after hydration fails', async () => {
+    const { requests, root } = await openFinished('network-only', {
+      resolve: () => Promise.reject(new Error('Offline')),
+    });
+
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('serializes data and requests once without cacheExchange', async () => {
+    const gate = Promise.withResolvers<void>();
+    const { render, requests, root } = await openFinished('without cache', {
+      exchanges: withoutCache,
+      resolve: (operation) => gate.promise.then(() => answerUser(operation, { likes: 9 })),
+    });
+
+    expect(render.chunks.join('')).not.toContain('mearie:');
+    expect(root.textContent).toBe('x likes: 7');
+    expect(requests).toEqual(['GetUserLikes:{"id":"x"}']);
+
+    gate.resolve();
+    await tick();
+    expect(root.textContent).toBe('x likes: 9');
+    expect(requests).toHaveLength(1);
+  });
+});
+
+describe('server errors', () => {
+  it('hydrates a server error into the error boundary', async () => {
+    const { render, serverText, requests, root } = await openFinished('error');
+
+    expect(render.errors).toEqual(['failed: 1 error(s) occurred, No such user']);
+    expect(serverText).toBe('failed: 1 error(s) occurred, No such user');
+    expect(root.textContent).toBe(serverText);
+
+    const error = caught.error as AggregatedError;
+    expect(isAggregatedError(error)).toBe(true);
+    expect(isGraphQLError(error.errors[0])).toBe(true);
+    expect(error.errors[0]).toMatchObject({
+      message: 'No such user',
+      path: ['user'],
+      locations: [{ line: 1, column: 2 }],
+      extensions: { code: 'NOT_FOUND' },
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it('does not request after a server error for cache-first', async () => {
+    const { requests } = await openFinished('error cache-first');
+
+    expect(requests).toEqual([]);
+  });
+
+  it.each(['error cache-and-network', 'error network-only', 'error without cache'] as const)(
+    'requests once after a server error for policies that request after hydration: %s',
+    async (fixture) => {
+      const { requests, root } = await openFinished(fixture, {
+        ...(fixture === 'error without cache' && { exchanges: withoutCache }),
+      });
+
+      expect(requests).toEqual([GET_X]);
+      expect(root.textContent).toBe('Name of x');
+    },
+  );
+
+  it('sends only the message of errors other than GraphQL errors', async () => {
+    const { render, root } = await openFinished('exchange error');
+
+    expect(render.chunks.join('')).toContain('Bad gateway');
+    expect(render.chunks.join('')).not.toContain('10.0.0.1');
+    expect(root.textContent).toBe('failed: 1 error(s) occurred, Bad gateway');
+    const [error] = (caught.error as AggregatedError).errors;
+    expect(isExchangeError(error, 'hydration')).toBe(true);
+  });
+});
+
+describe('server render', () => {
+  it('does not throw in renderToString', async () => {
+    const { chunks, requests, errors, activeOperations } = await renderOnServer('streaming', { mode: 'string' });
+
+    expect(chunks.join('')).toContain('[a]');
+    expect(chunks.join('')).not.toContain('mearie:');
+    expect(errors).toEqual([]);
+    // Solid swallows what a query throws here, but such a query would not get to its request.
+    expect(requests).toHaveLength(3);
+    expect(activeOperations).toBe(0);
+  });
+
+  it('tears down operations when the response is aborted', async () => {
+    const aborted = await renderOnServer('streaming', { abortAfterShell: true });
+    expect(aborted.requests).toHaveLength(3);
+    expect(aborted.chunks.join('')).not.toContain('Name of x');
+    expect(aborted.activeOperations).toBe(0);
+
+    const finished = await renderOnServer('streaming');
+    expect(finished.requests).toHaveLength(3);
+    expect(finished.activeOperations).toBe(0);
+  });
+});

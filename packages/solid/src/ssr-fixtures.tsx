@@ -37,8 +37,9 @@ export const caught: { error: unknown } = { error: undefined };
 export const balances: unknown[] = [];
 
 /** What the component of the page that was created last can do. */
-export const controls: { refetch: () => Promise<void>; setSkip: (skip: boolean) => void } = {
+export const controls: { refetch: () => Promise<void>; reset: () => void; setSkip: (skip: boolean) => void } = {
   refetch: () => Promise.reject(new Error('No component was created')),
+  reset: () => {},
   setSkip: () => {},
 };
 
@@ -293,6 +294,25 @@ export const fixtures = {
       </ClientProvider>
     ),
     steps: [['GetUserCard:x']],
+  },
+  // The ref does not come from a query, so the server does not have its data.
+  'error fragment': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <Name id="x" />
+        </Boundary>
+        <Errored
+          fallback={(error, reset) => {
+            controls.reset = reset;
+            return <p>{describeError(error())}</p>;
+          }}
+        >
+          <Card user={{ __fragmentRef: 'User:gone' } as unknown as FragmentRefs<'UserCard'>} />
+        </Errored>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
   },
   // As in `late`, with a fragment in the second piece. The stream goes on after it.
   'late fragment': {

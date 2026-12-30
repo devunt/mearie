@@ -88,13 +88,14 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
         );
       });
 
-    // The cache does not answer at all for a single ref whose data is missing, and waiting for it would never end. So
-    // missing data is a value too, `undefined`, and the reader throws.
+    // The cache does not answer at all for a single ref whose data is missing, and waiting for it would never end. The
+    // error of this memo reaches every reader, and resetting the error boundary runs it again.
     const read = (source: Client): Emission<unknown> => {
       let answer: Partial<OperationResult> = {};
       execute(source, (value) => {
         answer = value;
       })();
+      if (answer.data === undefined) throw new Error('Fragment data not found');
       return { key, data: answer.data, error: undefined, metadata: answer.metadata };
     };
 
@@ -130,20 +131,12 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     { key: itemKey },
   );
 
-  const assertFound = (data: unknown): void => {
-    if (data === undefined) throw new Error('Fragment data not found');
-  };
-
   return {
     get data() {
-      const { data } = store;
-      assertFound(data);
-      return data;
+      return store.data;
     },
     get metadata() {
-      const { data, metadata } = result();
-      assertFound(data);
-      return metadata;
+      return result().metadata;
     },
   };
 }) as unknown as CreateFragmentFn;

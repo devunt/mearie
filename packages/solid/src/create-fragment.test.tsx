@@ -222,7 +222,7 @@ describe('createFragment ref transitions', () => {
     setTarget(createIdentityRef('Entity:b'));
     flush();
 
-    // the miss belongs to the reader and must fire on every read, never the data of the previous ref
+    // every read must throw, and never see the data of the previous ref
     expect(() => result.current.data).toThrow('Fragment data not found');
     expect(() => result.current.data).toThrow('Fragment data not found');
     expect(() => result.current.metadata).toThrow('Fragment data not found');
@@ -495,14 +495,15 @@ afterEach(() => {
 /** Renders a page between `<Errored>` and `<Loading>`, and counts how often the fallback was created. */
 const openPage = (client: Client, View: () => JSX.Element) => {
   const root = document.createElement('div');
-  const page = { root, fallbacks: 0, error: undefined as unknown, dispose: () => {} };
+  const page = { root, fallbacks: 0, error: undefined as unknown, reset: () => {}, dispose: () => {} };
 
   page.dispose = render(
     () => (
       <ClientProvider client={client}>
         <Errored
-          fallback={(error) => {
+          fallback={(error, reset) => {
             page.error = error();
+            page.reset = reset;
             return <p>failed</p>;
           }}
         >
@@ -816,6 +817,80 @@ describe('createFragment with a real cache', () => {
     setRef(createCardRef('1'));
     flush();
     expect(page.root.textContent).toBe('Name of 1 likes: 1 balance: 100');
+  });
+
+  it.each([
+    ['a single ref', false],
+    ['a list', true],
+  ])('reads the cache again when the error boundary is reset: %s', async (_name, isList) => {
+    const { client, active, write, like } = createServer();
+    await write(GetUserCard, { id: '1' }, { user: createUser('1') });
+
+    const Cards = () => {
+      const cards = createFragment(UserCard, () => [createCardRef('1'), createCardRef('2')]);
+      return <p>{cards.data.map((card) => showCard(card)).join(', ')}</p>;
+    };
+    const page = openPage(client, () => (isList ? <Cards /> : <Card user={createCardRef('2')} />));
+    expect(page.root.textContent).toBe('failed');
+
+    page.reset();
+    await tick();
+    expect(page.root.textContent).toBe('failed');
+    expect(page.error).toMatchObject({ message: 'Fragment data not found' });
+    expect(active.size).toBe(0);
+
+    await write(GetUserCard, { id: '2' }, { user: createUser('2') });
+    expect(page.root.textContent).toBe('failed');
+
+    page.reset();
+    await tick();
+    const others = isList ? 'Name of 1 likes: 1 balance: 100, ' : '';
+    expect(page.root.textContent).toBe(`${others}Name of 2 likes: 1 balance: 100`);
+    expect(page.fallbacks).toBe(0);
+
+    await like('2', 5);
+    expect(page.root.textContent).toBe(`${others}Name of 2 likes: 5 balance: 100`);
+    expect(active.size).toBe(1);
+
+    page.dispose();
+    await tick();
+    expect(active.size).toBe(0);
+  });
+
+  it('does not throw when nothing reads a fragment without data', async () => {
+    const { client } = createServer();
+    const [ref, setRef] = createSignal(createCardRef('missing'));
+    const page = openPage(client, () => {
+      createFragment(UserCard, ref);
+      createFragment(UserCard, () => [ref()]);
+      return <p>unread</p>;
+    });
+    expect(page.root.textContent).toBe('unread');
+
+    setRef(createCardRef('also missing'));
+    await tick();
+    expect(page.root.textContent).toBe('unread');
+  });
+
+  it('keeps the data on the screen when the entity is invalidated, and marks it as stale', async () => {
+    const { client, write } = createServer();
+    await write(GetUserCard, { id: '1' }, { user: createUser('1') });
+
+    const page = openPage(client, () => {
+      const card = createFragment(UserCard, () => createCardRef('1'));
+      const cards = createFragment(UserCard, () => [createCardRef('1')]);
+      const isStale = () => [card, cards].map(({ metadata }) => metadata?.cache?.stale ?? false).join(', ');
+      return <p>{`${showCard(card.data)}, ${cards.data.map((data) => showCard(data)).join(', ')} (${isStale()})`}</p>;
+    });
+    const shown = 'Name of 1 likes: 1 balance: 100, Name of 1 likes: 1 balance: 100';
+    expect(page.root.textContent).toBe(`${shown} (false, false)`);
+
+    client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+    await tick();
+    expect(page.root.textContent).toBe(`${shown} (true, true)`);
+
+    await write(GetUserCard, { id: '1' }, { user: createUser('1') });
+    expect(page.root.textContent).toContain(shown);
   });
 
   it('updates only the readers of the patched field', async () => {

@@ -630,6 +630,40 @@ describe('server errors', () => {
     },
   );
 
+  it.each([
+    ['the browser does not have it either', false],
+    ['the browser has it', true],
+  ])('hydrates a fragment without data into the error boundary until it is reset: %s', async (_name, isCached) => {
+    const page = await open('error fragment');
+    await page.feedAll();
+    const { client, requests } = createBrowserClient({
+      resolve: (operation) => answerUser(operation, { likes: operation.artifact.name === 'LikeUser' ? 8 : 7 }),
+    });
+    if (isCached) await client.query(GetUserCard, { id: 'gone' });
+    const before = [...requests];
+
+    const root = page.hydrate(client);
+    await tick();
+    await tick();
+    const texts = () => [...root.querySelectorAll('p')].map((node) => node.textContent);
+    expect(texts()).toEqual(['Name of x', 'unexpected: Error: Fragment data not found']);
+    expect(requests).toEqual(before);
+
+    if (!isCached) {
+      controls.reset();
+      await tick();
+      expect(texts()).toEqual(['Name of x', 'unexpected: Error: Fragment data not found']);
+      await client.query(GetUserCard, { id: 'gone' });
+    }
+    controls.reset();
+    await tick();
+    expect(texts()).toEqual(['Name of x', 'Name of gone likes: 7 balance: 100']);
+
+    await client.mutation(LikeUser, { id: 'gone' });
+    await tick();
+    expect(texts()).toEqual(['Name of x', 'Name of gone likes: 8 balance: 100']);
+  });
+
   it('sends only the message of errors other than GraphQL errors', async () => {
     const { render, root } = await openFinished('exchange error');
 

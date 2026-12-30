@@ -1,13 +1,14 @@
-import { type JSX, splitProps } from 'solid-js';
+import { omit } from 'solid-js';
+import type { JSX } from '@solidjs/web';
 
 interface CardProps extends JSX.HTMLAttributes<HTMLDivElement> {}
 
 export function Card(props: CardProps) {
-  const [local, others] = splitProps(props, ['class', 'children']);
+  const others = omit(props, 'class', 'children');
 
   return (
-    <div class={`border border-neutral-200 bg-white p-6 ${local.class || ''}`} {...others}>
-      {local.children}
+    <div class={`border border-neutral-200 bg-white p-6 ${props.class || ''}`} {...others}>
+      {props.children}
     </div>
   );
 }

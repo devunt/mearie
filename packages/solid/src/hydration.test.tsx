@@ -708,6 +708,38 @@ describe('refetch after hydration', () => {
   });
 });
 
+describe('refetch after a server error', () => {
+  it.each([
+    ['cacheExchange', undefined],
+    ['dedupExchange', (http: Exchange) => [dedupExchange(), cacheExchange(), http]],
+  ])('settles when the fetch policy changes meanwhile: %s', async (_name, exchanges) => {
+    for (let delay = 0; delay < 16; delay += 1) {
+      const answer = Promise.withResolvers<void>();
+      const { root } = await openFinished('error changing policy', {
+        ...(exchanges && { exchanges }),
+        resolve: (operation) => answer.promise.then(() => answerUser(operation)),
+      });
+      expect(root.textContent).toContain('failed');
+
+      let state = 'waiting';
+      const refetched = controls.refetch().then(() => {
+        state = 'resolved';
+      });
+      await tick();
+      await tick();
+      answer.resolve();
+      for (let i = 0; i < delay; i += 1) await Promise.resolve();
+      controls.setFetchPolicy('cache-only');
+      await tick();
+      await tick();
+
+      expect(state).toBe('resolved');
+      await refetched;
+      expect(root.textContent).toBe('Name of x');
+    }
+  });
+});
+
 describe('server errors', () => {
   it('hydrates a server error into the error boundary', async () => {
     const { render, serverText, requests, root } = await openFinished('error');

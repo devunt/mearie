@@ -2,8 +2,10 @@ import {
   createMemo,
   createProjection,
   createRoot,
+  createSignal,
   from,
   getOwner,
+  latest,
   onCleanup,
   refresh,
   runWithOwner,
@@ -22,15 +24,17 @@ import type {
   VariablesOf,
 } from '@mearie/core';
 import {
+  AggregatedError,
   ExchangeError,
   acceptResult,
   applyPatchesImmutable,
   computeObserverKey,
   initObserverState,
+  isExchangeError,
   reduceObserverResult,
   trackInitialData,
 } from '@mearie/core';
-import { collect, filter, pipe, subscribe, take } from '@mearie/core/stream';
+import { pipe, subscribe, type Source } from '@mearie/core/stream';
 import { drainTransfer, openTransfer, readTransfer } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
 import { createTag, isTag, itemKey, keepScalars, readTag, shouldThrow, type Emission, type Tag } from './emission.ts';
@@ -81,27 +85,14 @@ const rejectCacheMiss = (result: OperationResult): OperationResult =>
     ? { ...result, errors: [new ExchangeError('Query data not found in cache', { exchangeName: 'cache' })] }
     : result;
 
-/**
- * Tells whether a result holds an answer. The others are updates to an earlier one. Behind `dedupExchange`, a query also
- * receives those that are meant for another component with the same query.
- */
-const isAnswer = (result: OperationResult): boolean => result.data !== undefined || !!result.errors?.length;
-
-/** The options that send a request, whatever is in the cache and whatever `dedupExchange` is waiting for. */
-const toRequestOptions = <T extends Artifact<'query'>>(options: QueryOptions<T> | undefined): QueryOptions<T> => ({
+/** The options for an operation of a refetch, which may not share the request of another component. */
+const toOwnOptions = <T extends Artifact<'query'>>(
+  options: QueryOptions<T> | undefined,
+  fetchPolicy: FetchPolicy,
+): QueryOptions<T> => ({
   ...options,
   metadata: { ...options?.metadata, dedup: { skip: true } } as QueryOptions<T>['metadata'],
-  fetchPolicy: 'network-only',
-});
-
-/** Tells whether a result answers such a request, and not a query of another component or an older one. */
-const isRequestAnswer = (result: OperationResult): boolean =>
-  isAnswer(result) && result.operation.metadata.dedup?.skip === true;
-
-/** The options that read the answer to such a request from the cache, without another request. */
-const toFollowOptions = <T extends Artifact<'query'>>(options: QueryOptions<T> | undefined): QueryOptions<T> => ({
-  ...options,
-  fetchPolicy: getFetchPolicy(options) === 'cache-only' ? 'cache-only' : 'cache-first',
+  fetchPolicy,
 });
 
 export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
@@ -169,17 +160,15 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
   let lastInitialData: InitialDataRef | undefined;
 
-  /** The variables of the last run of `result`. Those on the screen may be older, as they wait for its data. */
-  let latest: { key: string; variables: VariablesOf<T> | undefined } | undefined;
+  const execute = (
+    current: VariablesOf<T> | undefined,
+    executeOptions: QueryOptions<T> | undefined,
+  ): Source<OperationResult> =>
+    // @ts-expect-error - conditional signature makes this hard to type correctly
+    untrack(() => client.executeQuery(query, current, executeOptions));
 
-  /** The refetch that the next run of `result` is for, with the answer if it was requested before the run. */
-  let refetching: { key: string; answer: OperationResult | undefined } | undefined;
-
-  /** The first emission of the last run of `result` that holds an answer, or `undefined` until there is one. */
-  let answered: Emission<Data> | undefined;
-
-  /** The key of the data that the last run of `result` got from its subscription. */
-  let followedKey: string | undefined;
+  /** The answer of a refetch that `result` has yet to show, and the source that it came from. */
+  let refetched: { key: string; answer: OperationResult; source: Source<OperationResult> } | undefined;
 
   // While hydrating, Solid runs this once to find what it depends on, drops what it returns and uses the tag from the
   // server instead. So nothing may be requested before the source is subscribed to. Solid runs it again once the page
@@ -191,12 +180,8 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     const currentOptions = readOptions();
     const isSameKey = previous?.key === key;
 
-    const refetch = refetching?.key === key ? refetching : undefined;
-    const wasFollowing = followedKey === key;
-    refetching = undefined;
-    answered = undefined;
-    followedKey = undefined;
-    latest = { key, variables: current };
+    if (refetched?.key !== key) refetched = undefined;
+    const refetch = refetched;
 
     // A request that fails must not take away the data that is already shown for the same variables.
     const shown = isSameKey ? toEmission(previous) : readInitialData(key);
@@ -204,27 +189,19 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
     // Waiting for data that nothing asks for would hold back every update made together with this one.
     if (isSkipped && !refetch) {
-      answered = shown?.data === undefined ? { key, data: undefined, error: undefined, metadata: undefined } : shown;
-      return answered;
+      return shown?.data === undefined ? { key, data: undefined, error: undefined, metadata: undefined } : shown;
     }
 
-    if (!refetch && isSameKey && keepsError(previous, currentOptions)) {
-      answered = shown;
-      return previous;
-    }
+    if (!refetch && isSameKey && keepsError(previous, currentOptions)) return previous;
 
     const policy = getFetchPolicy(currentOptions);
-    const isRequest = refetch !== undefined && refetch.answer === undefined;
-    const toOptions = isRequest ? toRequestOptions : toFollowOptions;
-    const executeOptions = refetch ? toOptions(currentOptions) : currentOptions;
     const owner = getOwner();
 
     return from<Emission<Data> | Tag>((next) => {
       let state = initObserverState<Data>();
       if (shown) state = acceptResult(state, shown);
 
-      // The data stays readable while it is requested again, and does not hold back other updates.
-      if (shown && (refetch || !isSameKey)) {
+      if (shown && !isSameKey) {
         // The browser asks for the result once it is hydrated.
         if (isServer) {
           next(createTag(shown, 'initial'));
@@ -236,12 +213,11 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
       const send = isServer ? runWithOwner(owner, () => openTransfer(client)) : undefined;
 
       const accept = (operationResult: OperationResult): void => {
-        const hasAnswer = isAnswer(operationResult);
-        if (!hasAnswer && state.emission?.data === undefined) return;
+        // Not earlier, as another change may run this memo again before there is a result.
+        if (refetched === refetch) refetched = undefined;
 
         state = reduceObserverResult(state, key, operationResult, { applyPatches: applyPatchesImmutable });
         const emission = state.emission!;
-        if (isRequest ? isRequestAnswer(operationResult) : hasAnswer) answered ??= emission;
 
         if (!isServer) {
           next(emission);
@@ -253,22 +229,20 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         next(createTag(emission, emission.error ? 'error' : client.maybeExtension('cache') ? 'cache' : 'data'));
       };
 
-      // A failure is not in the cache, so it is passed on from here. The cache is followed again only if it has data, as
-      // a query without data would send another request.
-      if (refetch?.answer?.errors?.length) {
+      let source = refetch?.source ?? execute(current, currentOptions);
+      if (refetch && isSubscribedToCache(currentOptions)) {
+        // The cache has the answer, too, and tells about its updates.
+        source = execute(current, toOwnOptions(currentOptions, policy === 'cache-only' ? 'cache-only' : 'cache-first'));
+      } else if (refetch) {
         accept(refetch.answer);
-        if (!wasFollowing) return () => {};
       }
 
       const unsubscribe = untrack(() =>
         pipe(
-          // @ts-expect-error - conditional signature makes this hard to type correctly
-          client.executeQuery(query, current, executeOptions),
+          source,
           subscribe({
-            next: (operationResult: OperationResult) => {
-              const received = policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult;
-              if (!received.errors?.length) followedKey = key;
-              accept(received);
+            next: (operationResult) => {
+              accept(policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult);
             },
           }),
         ),
@@ -304,55 +278,53 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
   const sendRefetch = async (): Promise<void> => {
     const signal = readOptions()?.signal;
-    signal?.throwIfAborted();
-
-    let isAsked = false;
-    // Solid would wait forever for a memo that is gone, or for a request that was aborted.
-    const abort = signal ? AbortSignal.any([disposal.signal, signal]) : disposal.signal;
+    const end = new AbortController();
+    const ends = AbortSignal.any([disposal.signal, end.signal, ...(signal ? [signal] : [])]);
     const waitFor = <V>(read: () => V) => {
-      const value = runWithOwner(refetchOwner, () => until(read, { signal: abort }));
+      const value = runWithOwner(refetchOwner, () => until(read, { signal: ends }));
       value.catch(() => {});
       return value;
     };
+    let unsubscribe: (() => void) | undefined;
 
     // Within an action, only a reader that was created in it sees the data before the action ends, and the action may
-    // wait for this very promise. So these have to be created here, before anything is awaited. Solid does not track
-    // the two variables. That works because `answered` changes only together with `result`, which it does track.
-    const answer = waitFor(() => {
-      result();
-      return isAsked && answered;
-    });
-    const hasVariables = latest ? undefined : waitFor(request);
+    // wait for this very promise. So both are created here, before anything is awaited.
+    const [isHandedOver, setHandedOver] = createSignal(false);
+    const isReadable = waitFor(() => isHandedOver() && (result(), true));
+    const hasVariables = waitFor(request);
 
-    // Variables that were set right before take effect in a microtask, unless they are still loading themselves.
-    await hasVariables;
+    try {
+      // Variables that were set right before take effect in a microtask, unless they are still loading themselves.
+      await hasVariables;
 
-    const { key, variables: current } = latest!;
-    const currentOptions = readOptions();
+      const { key, variables: current } = latest(request);
+      const source = execute(current, toOwnOptions(readOptions(), 'network-only'));
+      const answer = await Promise.race([
+        new Promise<OperationResult>((resolve) => {
+          unsubscribe = pipe(source, subscribe({ next: resolve }));
+        }),
+        // Ends the wait when the component is gone or the signal is aborted. It does not resolve before the handover.
+        isReadable as Promise<never>,
+      ]);
 
-    // A query that reads the cache subscribes to it again, as `dedupExchange` stops passing updates to a query once the
-    // same query is sent again. Until then, it stays subscribed as it is.
-    // `answer` ends the wait when the component is gone or the signal is aborted. It cannot resolve before `isAsked`.
-    const received = isSubscribedToCache(currentOptions)
-      ? await Promise.race([
-          pipe(
-            // @ts-expect-error - conditional signature makes this hard to type correctly
-            client.executeQuery(query, current, toRequestOptions(currentOptions)),
-            filter(isRequestAnswer),
-            take(1),
-            collect,
-          ),
-          answer as Promise<never>,
-        ])
-      : undefined;
-    if (latest!.key !== key) return;
+      const errors = answer.errors ?? [];
+      // A violation of `@required` is an answer, too. A query that follows the cache gets it from there.
+      const isFollowing = isSubscribedToCache(readOptions()) && !untrack(skip);
+      const isAnswer =
+        errors.length === 0 || (!isFollowing && errors.some((error) => isExchangeError(error, 'required')));
 
-    refetching = { key, answer: received };
-    isAsked = true;
-    void refresh(result);
+      if (isAnswer && latest(request).key === key) {
+        refetched = { key, answer, source };
+        setHandedOver(true);
+        void refresh(result);
+        await isReadable;
+      }
 
-    const { key: answeredKey, error } = await answer;
-    if (error && answeredKey === key) throw error;
+      if (errors.length > 0) throw new AggregatedError(errors);
+    } finally {
+      end.abort();
+      unsubscribe?.();
+    }
   };
 
   return {
@@ -367,8 +339,6 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
       const promise = sendRefetch().catch((error: unknown) => {
         if (disposal.signal.aborted) return;
-        // The request may end before `answer` rejects with the reason.
-        readOptions()?.signal?.throwIfAborted();
         throw error;
       });
       promise.catch(() => {});

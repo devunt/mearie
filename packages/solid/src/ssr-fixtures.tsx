@@ -40,11 +40,13 @@ export const balances: unknown[] = [];
 export const controls: {
   refetch: () => Promise<void>;
   reset: () => void;
+  setFetchPolicy: (fetchPolicy: FetchPolicy) => void;
   setId: (id: string) => void;
   setSkip: (skip: boolean) => void;
 } = {
   refetch: () => Promise.reject(new Error('No component was created')),
   reset: () => {},
+  setFetchPolicy: () => {},
   setId: () => {},
   setSkip: () => {},
 };
@@ -207,6 +209,13 @@ const OuterCard = (props: { id: string }) => {
       <p>{`${card.data?.name} likes: ${card.data?.likes}`}</p>
     </Boundary>
   );
+};
+
+const PolicyName = () => {
+  const [fetchPolicy, setFetchPolicy] = createSignal<FetchPolicy>('cache-first');
+  controls.setFetchPolicy = setFetchPolicy;
+
+  return <Name id="x" fetchPolicy={fetchPolicy()} />;
 };
 
 const Boundary = (props: { name: string; children: JSX.Element }) => (
@@ -552,6 +561,19 @@ export const fixtures = {
   'error cache-and-network': failing({ fetchPolicy: 'cache-and-network' }),
   'error network-only': failing({ fetchPolicy: 'network-only' }),
   'error without cache': failing({}, { exchanges: withoutCache }),
+  'error changing policy': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Errored fallback={(error) => <p>{describeError(error())}</p>}>
+          <Boundary name="a">
+            <PolicyName />
+          </Boundary>
+        </Errored>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
+    answer: answerGraphQLError,
+  },
   'exchange error': failing(
     {},
     {

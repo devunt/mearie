@@ -23,8 +23,8 @@ import type {
   OperationResult,
   VariablesOf,
 } from '@mearie/core';
-import { AggregatedError, cacheExchange, dedupExchange, isExchangeError, stringify } from '@mearie/core';
-import { fromValue } from '@mearie/core/stream';
+import { AggregatedError, GraphQLError, cacheExchange, dedupExchange, isExchangeError, stringify } from '@mearie/core';
+import { fromValue, pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
@@ -1237,7 +1237,7 @@ describe.each(policyNames)('refetch: %s', (name) => {
     const { server, page } = await openLoadedUser(name);
 
     const refetched = page.query.refetch();
-    await tick();
+    server.waiting.push(await server.next());
     page.dispose();
 
     // It does not wait for the server any longer.
@@ -1262,7 +1262,6 @@ describe('refetch', () => {
     },
   );
 
-  // `dedupExchange` stops passing updates to a query once the same query is sent again, so it has to subscribe again.
   it.each(['cache-first', 'cache-and-network', 'cache-only', 'dedupExchange in front of the cache'] as const)(
     'keeps receiving cache updates after a failed refetch: %s',
     async (name) => {
@@ -1424,27 +1423,281 @@ describe('refetch', () => {
     }
   });
 
-  it('settles both promises when refetch is called twice', async () => {
-    // Without a cache, both ask for one run of the query, which sends one request.
-    for (const [exchanges, requests] of [
-      [withCache, 2],
-      [withoutCache, 1],
-    ] as const) {
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+    ['dedupExchange', withDedup],
+  ])('gives each of two refetches its own answer: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    const page = openUser(server.client);
+    await server.respond();
+
+    const first = page.query.refetch();
+    const second = page.query.refetch();
+    server.user.likes = 8;
+    await server.respond();
+    expect(await settledState(first)).toBe('resolved');
+    expect(await settledState(second)).toBe('waiting');
+    expect(page.root.textContent).toBe('Name of 1 likes: 8');
+
+    server.user.likes = 9;
+    await server.respond();
+    expect(await settledState(second)).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+    expect(server.requests).toHaveLength(3);
+  });
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+    ['dedupExchange', withDedup],
+  ])('keeps two answers apart that arrive at the same time: %s', async (_name, exchanges) => {
+    for (const failing of [0, 1]) {
       const server = createServer(exchanges);
       const page = openUser(server.client);
       await server.respond();
-      server.requests.length = 0;
 
-      const first = page.query.refetch();
-      const second = page.query.refetch();
-      await tick();
-      expect(server.requests).toHaveLength(requests);
+      const refetches = [page.query.refetch(), page.query.refetch()];
+      const requests = [await server.next(), await server.next()];
       server.user.likes = 9;
-      while (server.waiting.length > 0) await server.respond();
+      for (const [index, { operation, answer }] of requests.entries()) {
+        if (index === failing) answer.reject(new Error('Offline'));
+        else answer.resolve(answerUser(operation, server.user));
+      }
 
-      expect(await settledState(Promise.all([first, second]))).toBe('resolved');
+      expect(await settledState(refetches[failing]!)).toBe('rejected');
+      expect(await settledState(refetches[1 - failing]!)).toBe('resolved');
       expect(page.root.textContent).toBe('Name of 1 likes: 9');
     }
+  });
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+    ['dedupExchange', withDedup],
+  ])('leaves a first load that is still out alone when it fails: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    const page = openUser(server.client);
+    const load = await server.next();
+
+    const refetched = page.query.refetch();
+    await server.fail();
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+    expect(page.root.textContent).toBe('loading');
+
+    server.waiting.push(load);
+    await server.respond();
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it('leaves a first load that is still out alone when it fails with a violation of @required, too', async () => {
+    const server = createServer();
+    const page = openPage(
+      server.client,
+      () => createQuery(GetRequiredUser, () => ({ id: '1' })),
+      (data) => data.user?.name,
+    );
+    const load = await server.next();
+
+    const refetched = page.query.refetch();
+    const { operation, answer } = await server.next();
+    answer.resolve({
+      operation,
+      data: { user: { __typename: 'User', id: '1', name: null } },
+      errors: [new GraphQLError('No name', { path: ['user', 'name'] })],
+    });
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+
+    server.waiting.push(load);
+    await server.respond({ user: { __typename: 'User', id: '1', name: 'Alice' } });
+    expect(page.root.textContent).toBe('Alice');
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['dedupExchange', withDedup],
+  ])('leaves an update that is still out alone when it fails: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    await server.query(GetUser, { id: '1' });
+    const page = openUser(server.client, () => ({ fetchPolicy: 'cache-and-network' }));
+    const load = await server.next();
+
+    const refetched = page.query.refetch();
+    await server.fail();
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+
+    server.user.likes = 9;
+    server.waiting.push(load);
+    await server.respond();
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+  });
+
+  it.each(['network-only', 'no cacheExchange', 'cache-first', 'dedupExchange in front of the cache'] as const)(
+    'settles when the query is skipped meanwhile: %s',
+    async (name) => {
+      const { fetchPolicy, exchanges }: { fetchPolicy?: FetchPolicy; exchanges?: (http: Exchange) => Exchange[] } =
+        policies[name];
+      // Before the request, before its answer, and while the answer is on its way.
+      for (let delay = -2; delay < 12; delay += 1) {
+        const server = createServer(exchanges);
+        const [skip, setSkip] = createSignal(false);
+        const page = openUser(server.client, () => ({ fetchPolicy, skip: skip() }));
+        await server.respond();
+
+        server.user.likes = 9;
+        const refetched = page.query.refetch();
+        if (delay === -2) setSkip(true);
+        const { operation, answer } = await server.next();
+        if (delay === -1) {
+          setSkip(true);
+          await tick();
+        }
+        answer.resolve(answerUser(operation, server.user));
+        for (let i = 0; i < delay; i += 1) await Promise.resolve();
+        setSkip(true);
+        await tick();
+
+        expect(await settledState(refetched)).toBe('resolved');
+        expect(page.root.textContent).toBe('Name of 1 likes: 9');
+        page.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['dedupExchange', withDedup],
+  ])('keeps the screen when a violation of @required comes with a GraphQL error: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    const page = openPage(
+      server.client,
+      () => createQuery(GetRequiredUser, () => ({ id: '1' })),
+      (data) => data.user?.name,
+    );
+    await server.respond({ user: { __typename: 'User', id: '1', name: 'Alice' } });
+
+    const refetched = page.query.refetch();
+    const { operation, answer } = await server.next();
+    answer.resolve({
+      operation,
+      data: { user: { __typename: 'User', id: '1', name: null } },
+      errors: [new GraphQLError('No name', { path: ['user', 'name'] })],
+    });
+
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+    await tick();
+    expect(page.root.textContent).toBe('Alice');
+  });
+
+  it('leaves nothing behind when variables change meanwhile', async () => {
+    for (const exchanges of [withCache, withoutCache, withDedup]) {
+      const server = createServer(exchanges);
+      const [id, setId] = createSignal('1');
+      const page = openUser(server.client, undefined, id);
+      await server.respond();
+      const add = vi.spyOn(AbortSignal.prototype, 'addEventListener');
+      const remove = vi.spyOn(AbortSignal.prototype, 'removeEventListener');
+
+      const refetched = page.query.refetch();
+      const refetch = await server.next();
+      setId('2');
+      await server.respond();
+      server.waiting.push(refetch);
+      await server.respond();
+      await refetched;
+
+      const removed = new Set(remove.mock.calls.map(([, listener]) => listener));
+      expect(add).toHaveBeenCalled();
+      expect(add.mock.calls.filter(([, listener]) => !removed.has(listener))).toEqual([]);
+      expect(page.root.textContent).toBe('Name of 2 likes: 1');
+      add.mockRestore();
+      remove.mockRestore();
+    }
+  });
+
+  it('requests again as usual after it when the fetch policy changes', async () => {
+    const server = createServer();
+    const [fetchPolicy, setFetchPolicy] = createSignal<FetchPolicy>('cache-first');
+    const page = openUser(server.client, () => ({ fetchPolicy: fetchPolicy() }));
+    await server.respond();
+    const refetched = page.query.refetch();
+    await server.respond();
+    await refetched;
+
+    setFetchPolicy('cache-and-network');
+    server.user.likes = 9;
+    await server.respond();
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+  });
+
+  it('does not lose its answer to an older request that pushes a result at the same time', async () => {
+    for (let delay = 0; delay < 12; delay += 1) {
+      const { client, subjects } = createMockClient();
+      const execute = vi.spyOn(client, 'executeQuery');
+      const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
+      subjects.query.next(makeResult({ id: 'a', name: 'first' }));
+      await tick();
+
+      const refetched = result.current.refetch();
+      await tick();
+      subjects.query.next(makeResult({ id: 'a', name: 'second' }));
+      for (let i = 0; i < delay; i += 1) await Promise.resolve();
+      subjects.query.next(makeResult({ id: 'a', name: 'third' }));
+      await refetched;
+      await tick();
+
+      expect(execute).toHaveBeenCalledTimes(2);
+      dispose();
+    }
+  });
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+  ])('cancels its request when the component is gone: %s', async (_name, exchanges) => {
+    const running = new Set<string>();
+    const record: Exchange = ({ forward }) => ({
+      name: 'record',
+      io: (operations) =>
+        pipe(
+          operations,
+          tap(({ variant, key }) => {
+            if (variant === 'teardown') running.delete(key);
+            else running.add(key);
+          }),
+          forward,
+        ),
+    });
+    const server = createServer((http) => [record, ...exchanges(http)]);
+    const page = openUser(server.client);
+    await server.respond();
+
+    const refetched = page.query.refetch();
+    await server.next();
+    expect(running.size).toBe(2);
+    page.dispose();
+    await refetched;
+    expect(running.size).toBe(0);
+  });
+
+  it('applies list updates once after it, behind dedupExchange', async () => {
+    const server = createServer(withDedup);
+    const [first, second] = ['a', 'b'].map((name) => ({ __typename: 'Cast' as const, id: name, name }));
+    const page = openPage(
+      server.client,
+      () => createQuery(GetCredits, () => ({ id: '1' })),
+      (data) => data.credits.map((credit) => credit.name).join(','),
+    );
+    await server.respond({ credits: [first] });
+
+    const refetched = page.query.refetch();
+    await server.respond({ credits: [first] });
+    await refetched;
+    await server.query(GetCredits, { id: '1' }, { credits: [first!, second!] });
+
+    expect(page.root.textContent).toBe('a,b');
   });
 
   it('uses the variables that were set right before it', async () => {
@@ -1638,12 +1891,32 @@ describe('refetch', () => {
     await server.respond();
 
     const refetched = page.query.refetch();
-    await server.next();
+    const refetch = await server.next();
     setId('2');
     await server.fail();
+    expect(page.root.textContent).toBe('failed');
 
+    server.waiting.push(refetch);
+    await server.respond();
     expect(await settledState(refetched)).toBe('resolved');
     expect(page.root.textContent).toBe('failed');
+  });
+
+  it('rejects when it fails after the variables changed', async () => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const page = openUser(server.client, undefined, id);
+    await server.respond();
+
+    const refetched = page.query.refetch();
+    const refetch = await server.next();
+    setId('2');
+    await server.respond();
+    server.waiting.push(refetch);
+    await server.fail();
+
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+    expect(page.root.textContent).toBe('Name of 2 likes: 1');
   });
 
   it('never shows the error of a refetch for other variables, whenever they change', async () => {
@@ -1783,7 +2056,7 @@ describe('refetch', () => {
 
     for (const [exchanges, expected] of [
       // The second one reads the answer from the cache.
-      [withCache, [requested, { ...options, fetchPolicy: 'cache-first' }]],
+      [withCache, [requested, { ...requested, fetchPolicy: 'cache-first' }]],
       [withoutCache, [requested]],
     ] as const) {
       const server = createServer(exchanges);
@@ -1801,10 +2074,6 @@ describe('refetch', () => {
   });
 });
 
-/**
- * Once a query is sent again, `dedupExchange` gives the cache updates of its earlier subscribers to the newest one. So a
- * refetch receives updates that are meant for others.
- */
 describe('refetch behind dedupExchange', () => {
   const openBoth = async (first: FetchPolicy, second: FetchPolicy) => {
     const server = createServer(withDedup);
@@ -1827,7 +2096,7 @@ describe('refetch behind dedupExchange', () => {
     ['network-only', 'cache-first'],
     ['network-only', 'network-only'],
   ] as const)('shows the answer when another component has the same query: %s, %s', async (first, second) => {
-    const { server, page } = await openBoth(first, second);
+    const { server, page, other } = await openBoth(first, second);
 
     server.user.likes = 9;
     const read = page.query.refetch().then(() => page.query.data?.user?.likes);
@@ -1841,6 +2110,23 @@ describe('refetch behind dedupExchange', () => {
     const again = page.query.refetch().then(() => page.query.data?.user?.likes);
     await server.respond();
     expect(await again).toBe(10);
+    expect(other.root.textContent).toBe(`Name of 1 likes: ${first === 'network-only' ? 1 : 10}`);
+  });
+
+  it('gets its answer when another component starts the same query after an update', async () => {
+    const { server, page } = await openBoth('cache-first', 'cache-first');
+
+    const refetched = page.query.refetch();
+    const request = await server.next();
+    await server.like('1');
+    openUser(server.client, () => ({ fetchPolicy: 'cache-and-network' }));
+    server.waiting.push(await server.next(), request);
+    server.user.likes = 9;
+    await server.respond();
+    await server.respond();
+
+    expect(await settledState(refetched)).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
   });
 
   it.each([
@@ -1864,7 +2150,7 @@ describe('refetch behind dedupExchange', () => {
           : undefined,
       );
       expect(await settledState(refetched)).toBe('waiting');
-      expect(page.query.data?.user?.name).toBe('Name of 1');
+      expect(page.root.textContent).toBe(`Name of 1 likes: ${fetchPolicy === 'network-only' ? 1 : 2}`);
 
       server.user.likes = 9;
       server.waiting.push(request);

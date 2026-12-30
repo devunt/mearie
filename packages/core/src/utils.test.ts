@@ -51,6 +51,21 @@ describe('stringify', () => {
     const obj = { a: null, b: undefined, c: 0, d: false, e: '' };
     expect(stringify(obj)).toBe('{"a":null,"c":0,"d":false,"e":""}');
   });
+
+  it('should stringify values with toJSON as JSON.stringify does', () => {
+    const from = new Date('2026-01-01');
+    const invalid = new Date(Number.NaN);
+    expect(stringify({ range: [from], invalid })).toBe(JSON.stringify({ invalid, range: [from] }));
+  });
+
+  it('should sort the keys of an object that toJSON returns', () => {
+    const point = { toJSON: () => ({ y: 1, x: 2 }) };
+    expect(stringify(point)).toBe('{"x":2,"y":1}');
+  });
+
+  it('should treat a toJSON that is not a function as data', () => {
+    expect(stringify({ toJSON: 'a' })).toBe('{"toJSON":"a"}');
+  });
 });
 
 describe('deepAssign', () => {

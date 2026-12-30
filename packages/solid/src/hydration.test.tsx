@@ -11,9 +11,17 @@ import {
 } from '@mearie/core';
 import { fromValue, makeSubject, merge, pipe, tap } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
-import { answerUser, balances, caught, controls, type FixtureName } from './ssr-fixtures.tsx';
+import {
+  answerPrice,
+  answerUser,
+  balances,
+  caught,
+  controls,
+  type FixtureName,
+  priceFallbacks,
+} from './ssr-fixtures.tsx';
 import { openPage, renderOnServer } from './ssr-harness.ts';
-import { GetUser, GetUserCard, LikeUser, Money } from './test-schema.ts';
+import { GetPrice, GetUser, GetUserCard, LikeUser, Money } from './test-schema.ts';
 import { createTestClient, makeResult, tick } from './test-utils.tsx';
 
 type Options = Parameters<typeof createTestClient>[0];
@@ -475,6 +483,65 @@ describe('after hydration', () => {
     expect(root.textContent).toBe('Name of x likes: 7 balance: undefined');
     expect(root.querySelector('p')).toBe(serverNode);
     expect(page.render.chunks.join('').match(/Name of x/g)).toHaveLength(2);
+  });
+
+  describe('with a ref that holds class scalars itself', () => {
+    const hour = () => new Date('2026-12-30T08:00:00Z').getHours();
+
+    const zone = process.env.TZ;
+
+    afterEach(() => {
+      vi.stubEnv('TZ', zone);
+    });
+
+    it.each(['zoned price', 'utc price', 'plain price', 'date price'] as const)(
+      'hydrates in place although the browser is in another time zone: %s',
+      async (fixture) => {
+        vi.stubEnv('TZ', 'UTC');
+        expect(hour()).toBe(8);
+        const page = await open(fixture);
+        await page.feedAll();
+        const serverNodes = [...document.querySelectorAll('p')];
+        const serverText = document.body.textContent;
+
+        vi.stubEnv('TZ', 'Asia/Seoul');
+        expect(hour()).toBe(17);
+        priceFallbacks.count = 0;
+        const { client, requests } = createBrowserClient();
+        const root = page.hydrate(client);
+        await tick();
+        await tick();
+
+        expect(root.textContent).toBe(serverText);
+        expect(root.textContent).toBe(`Price5 at ${Date.UTC(2026, 11, 30, 8)}slow likes: 7`);
+        expect([...root.querySelectorAll('p')]).toEqual(serverNodes);
+        expect(priceFallbacks.count).toBe(0);
+        expect(requests).toEqual([]);
+      },
+    );
+
+    const time = Date.UTC(2026, 11, 30, 8);
+
+    it.each([
+      ['a plain field changed', 'zoned price', 'zoned', 6, `6 at ${time}`],
+      ['the server had no time', 'price without times', 'zoned', 5, `5 at ${time}`],
+      ['the browser has no time', 'zoned price', null, 5, '5 at null'],
+    ] as const)('notices a change before hydration: %s', async (_name, fixture, kind, amount, text) => {
+      const page = await open(fixture);
+      const { client } = createBrowserClient({ resolve: (operation) => answerPrice(operation, kind, { amount }) });
+      const root = page.hydrate(client);
+      while (!root.textContent.includes('[price]') && (await page.feedNext()));
+
+      await client.query(GetPrice, { id: 'x' }, { fetchPolicy: 'network-only' });
+      await tick();
+      expect(root.textContent).toBe('Price[price]');
+
+      await expectReports([/^Hydration key miss/], async () => {
+        await page.feedAll();
+        await tick();
+      });
+      expect(root.querySelector('p')!.textContent).toBe(text);
+    });
   });
 
   it.each(['late card', 'late cards'] as const)('hydrates a late fragment in place: %s', async (fixture) => {

@@ -389,6 +389,20 @@ describe('createFragment ref transitions', () => {
     dispose();
   });
 
+  it('re-keys a keyless ref when nothing but a class scalar in it changes', () => {
+    const createRef = (amount: number) => ({ id: '1', balance: new Money(amount), ...createFragmentRef() });
+    const { client } = createTestClient({ resolve: answerUser });
+    const [ref, setRef] = createSignal(createRef(1));
+    const { result, dispose } = renderPrimitive(() => createFragment(mockFragment, ref), client);
+    const readBalance = () => (result.current.data as { balance: Money }).balance.format();
+    expect(readBalance()).toBe('1');
+
+    setRef(createRef(2));
+    flush();
+    expect(readBalance()).toBe('2');
+    dispose();
+  });
+
   it('keys a list by element identity and order', () => {
     const { client, executeFragment } = withFragmentMock();
     executeFragment.mockImplementation((_fragment: unknown, refValue: unknown) =>

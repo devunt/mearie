@@ -20,7 +20,7 @@ import {
   reduceFragmentResult,
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
-import { getReplica, matchRendered, sendRendered } from './cache-transfer.ts';
+import { blankInstances, getReplica, matchRendered, sendRendered } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
 import { itemKey, keepScalars, shouldThrow, type Emission } from './emission.ts';
 
@@ -86,10 +86,14 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   // The ref is usually a node of the parent query's store, so what this memo reads is what it depends on: the identity
   // touches only the two ref keys, while the content is read deeply. That is the right grain for a keyless ref, whose
   // only update channel is the parent handing down new content.
-  const currentKey = createMemo(() => {
+  const readKey = (readContent: (ref: object) => unknown) => {
     const ref = fragmentRef();
-    return ref == null ? null : computeObserverKey(fragment, readRefIdentity(ref, fragment.name) ?? ref);
-  });
+    return ref == null ? null : computeObserverKey(fragment, readRefIdentity(ref, fragment.name) ?? readContent(ref));
+  };
+  const currentKey = createMemo(() => readKey((ref) => ref));
+
+  // Not tracked, as `currentKey` tells about every change.
+  const readRenderedKey = () => untrack(() => readKey(blankInstances));
 
   const result = createMemo<Emission<unknown>>(() => {
     const key = currentKey();
@@ -126,7 +130,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     };
 
     if (isServer) {
-      sendRendered(id, key);
+      sendRendered(id, readRenderedKey());
       // Solid serializes what comes from a source, but not a plain value.
       return read(client);
     }
@@ -134,7 +138,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     // Solid does not compare the markup with the data, so only a change after hydration updates it. Thus what the server
     // rendered hydrates with what the server sent, and anything else arrives after that: what the browser holds by
     // now, and all of it if the ref has changed.
-    const isSame = matchRendered(id, key);
+    const isSame = matchRendered(id, readRenderedKey);
     const replica = isSame ? getReplica(client) : undefined;
     const first = read(replica ?? client);
 

@@ -18,6 +18,69 @@ export class Money {
   }
 }
 
+/** `toJSON` and the enumerable fields depend on the time zone. */
+class ZonedTime {
+  readonly ts: number;
+  readonly c: { hour: number };
+
+  constructor(date: Date) {
+    this.ts = date.getTime();
+    this.c = { hour: date.getHours() };
+  }
+
+  valueOf(): number {
+    return this.ts;
+  }
+
+  toJSON(): string {
+    return `${this.c.hour}:00${new Date(this.ts).getTimezoneOffset()}`;
+  }
+}
+
+/** The enumerable fields depend on the time zone, but `toJSON` does not. */
+class UtcTime {
+  readonly $d: Date;
+  readonly $H: number;
+
+  constructor(date: Date) {
+    this.$d = date;
+    this.$H = date.getHours();
+  }
+
+  valueOf(): number {
+    return this.$d.getTime();
+  }
+
+  toJSON(): string {
+    return this.$d.toISOString();
+  }
+}
+
+class PlainTime {
+  readonly hour: number;
+  readonly ts: number;
+
+  constructor(date: Date) {
+    this.hour = date.getHours();
+    this.ts = date.getTime();
+  }
+
+  valueOf(): number {
+    return this.ts;
+  }
+}
+
+const times = {
+  zoned: (date: Date) => new ZonedTime(date),
+  utc: (date: Date) => new UtcTime(date),
+  plain: (date: Date) => new PlainTime(date),
+  date: (date: Date) => date,
+};
+
+export type TimeKind = keyof typeof times;
+
+type Time = ReturnType<(typeof times)[TimeKind]>;
+
 type User = {
   __typename: 'User';
   id: string;
@@ -31,13 +94,13 @@ type UserVariables = { id: string };
 type Credit = { __typename: 'Cast' | 'Crew'; id: string; name: string };
 
 type TestSchemaMeta = SchemaMeta<{
-  scalars: { Money: Money };
+  scalars: { Money: Money; Time: Time };
   entities: {
     User: { keyFields: { id: string }; fields: 'id' | 'name' | 'likes' | 'balance' };
     Cast: { keyFields: { id: string }; fields: 'id' | 'name' };
     Crew: { keyFields: { id: string }; fields: 'id' | 'name' };
   };
-  queryFields: 'user' | 'users' | 'credits';
+  queryFields: 'user' | 'users' | 'credits' | 'price';
 }>;
 
 export const schema: TestSchemaMeta = {
@@ -51,6 +114,14 @@ export const scalars: ClientOptions<TestSchemaMeta>['scalars'] = {
   Money: {
     parse: (value) => new Money(value as number),
     serialize: (value) => value.amount,
+  },
+  // The server sends the kind of object that the time is parsed into, such as `utc 2026-12-30T08:00:00Z`.
+  Time: {
+    parse: (value) => {
+      const [kind, date] = (value as string).split(' ') as [TimeKind, string];
+      return times[kind](new Date(date));
+    },
+    serialize: (value) => new Date(Number(value)).toISOString(),
   },
 };
 
@@ -173,6 +244,46 @@ export const GetUserCards: Artifact<'query', 'GetUserCards', { users: UserCardRe
   name: 'GetUserCards',
   body: `query GetUserCards($id: ID!) { users(id: $id) { __typename id ...UserCard } } ${UserCard.body}`,
   selections: [userField('users', [typename, id, userCardSpread], { array: true })],
+  variableDefs: idVariableDefs,
+};
+
+type Price = {
+  amount: number;
+  at: Time | null;
+  sale: { until: Time | null };
+  history: { at: Time | null }[];
+};
+
+const time = (fieldName: string): Selection => ({ kind: 'Field', name: fieldName, type: 'Time', nullable: true });
+
+const priceCardSelections: Selection[] = [
+  { kind: 'Field', name: 'amount', type: 'Int' },
+  time('at'),
+  { kind: 'Field', name: 'sale', type: 'Sale', selections: [time('until')] },
+  { kind: 'Field', name: 'history', type: 'PastPrice', array: true, selections: [time('at')] },
+];
+
+export const PriceCard: Artifact<'fragment', 'PriceCard', Price> = {
+  kind: 'fragment',
+  name: 'PriceCard',
+  body: 'fragment PriceCard on Price { amount at sale { until } history { at } }',
+  selections: priceCardSelections,
+};
+
+/** An object without a key, so that a ref to it holds the data itself. */
+export const GetPrice: Artifact<'query', 'GetPrice', { price: FragmentRefs<'PriceCard'> }, UserVariables> = {
+  kind: 'query',
+  name: 'GetPrice',
+  body: `query GetPrice($id: ID!) { price(id: $id) { ...PriceCard } } ${PriceCard.body}`,
+  selections: [
+    {
+      kind: 'Field',
+      name: 'price',
+      type: 'Price',
+      args: { id: { kind: 'variable', name: 'id' } },
+      selections: [{ kind: 'FragmentSpread', name: 'PriceCard', selections: priceCardSelections }],
+    },
+  ],
   variableDefs: idVariableDefs,
 };
 

@@ -180,6 +180,22 @@ export const drainTransfer = (client: Client): void => {
  */
 export const getReplica = (client: Client): Client | undefined => inboxes.get(client)?.replica;
 
+/**
+ * Replaces each class instance in a ref that holds the data itself, so that the server and the browser get the same key
+ * for the same data. The fields of a parsed scalar may depend on the time zone, and so may its `toJSON`.
+ * @internal
+ * @param value - The ref, or a value in it.
+ * @returns The value with an empty object in place of each instance, which still differs from `null`.
+ */
+export const blankInstances = (value: unknown): unknown => {
+  if (typeof value !== 'object' || value === null) return value;
+  if (Array.isArray(value)) return value.map((item) => blankInstances(item));
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return {};
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, blankInstances(item)]));
+};
+
 // FNV-1a. The key itself grows with the list, and for a ref without identity it consists of parsed data.
 const digest = (key: string | null): number => {
   let hash = 0x81_1c_9d_c5;
@@ -202,12 +218,12 @@ export const sendRendered = (id: string, key: string | null): void => {
  * renders after that is not hydrated.
  * @internal
  * @param id - The hydration id of the fragment.
- * @param key - The key of the fragment, or `null` if there is no ref.
+ * @param readKey - Reads the key of the fragment, or `null` if there is no ref.
  * @returns Whether the key is the same, or `undefined` if there is nothing to hydrate.
  */
-export const matchRendered = (id: string, key: string | null): boolean | undefined => {
+export const matchRendered = (id: string, readKey: () => string | null): boolean | undefined => {
   const rendered = takeHydrationValue<number>(`mearie:${id}`);
-  return rendered?.status === 'resolved' ? rendered.value === digest(key) : undefined;
+  return rendered?.status === 'resolved' ? rendered.value === digest(readKey()) : undefined;
 };
 
 /**

@@ -923,6 +923,24 @@ describe('createQuery errors', () => {
         if (exchanges === withDedup) for (let i = 0; i < 4; i += 1) await tick();
         expect(page.root.textContent).toBe('failed');
 
+        // First in an action, as a load outside of one would hide that the error is lost while the action is open.
+        const { promise, resolve } = Promise.withResolvers<void>();
+        gate = promise;
+        const end = Promise.withResolvers<void>();
+        const save = action(function* () {
+          setOther('d');
+          yield end.promise;
+        });
+        const saved = save();
+        for (let i = 0; i < 2; i += 1) await tick();
+        resolve();
+        for (let i = 0; i < 2; i += 1) await tick();
+        expect(page.root.textContent).toBe('failed');
+        end.resolve();
+        await saved;
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+
         for (const id of ['b', 'c']) {
           const { promise, resolve } = Promise.withResolvers<void>();
           gate = promise;
@@ -947,6 +965,86 @@ describe('createQuery errors', () => {
         expect(page.root.textContent).toBe('Alice');
       },
     );
+  });
+});
+
+describe('createQuery with a condition directly in <Errored>', () => {
+  type UserQuery = Query<typeof GetUser>;
+
+  /** Shows a query whose first load has failed. */
+  const openFailed = async (hasLoading: boolean) => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const root = document.createElement('div');
+    let query!: UserQuery;
+    let reset!: () => void;
+
+    const Boundary = (props: { children: JSX.Element }) => (
+      <Errored
+        fallback={(_error, resetError) => {
+          reset = resetError;
+          return <p>failed</p>;
+        }}
+      >
+        {hasLoading ? <Loading fallback={<p>loading</p>}>{props.children}</Loading> : props.children}
+      </Errored>
+    );
+    const View = () => {
+      query = createQuery(GetUser, () => ({ id: id() }));
+      // Not within an element, which would read the data in another way.
+      return <Boundary>{query.data.user ? <p>{query.data.user.name}</p> : <p>nobody</p>}</Boundary>;
+    };
+    cleanups.push(
+      render(
+        () => (
+          <ClientProvider client={server.client}>
+            <Loading fallback={<p>page</p>}>
+              <View />
+            </Loading>
+          </ClientProvider>
+        ),
+        root,
+      ),
+    );
+    flush();
+    expect(root.textContent).toBe(hasLoading ? 'loading' : 'page');
+    await server.fail();
+    expect(root.textContent).toBe('failed');
+
+    return { server, root, setId, query, reset: () => reset() };
+  };
+
+  describe.each([false, true])('within <Loading>: %s', (hasLoading) => {
+    it('leaves the error with a refetch', async () => {
+      const { server, root, query } = await openFailed(hasLoading);
+
+      const refetched = query.refetch();
+      await server.respond();
+      await refetched;
+      expect(root.textContent).toBe('Name of 1');
+    });
+
+    it('leaves the error with new variables', async () => {
+      const { server, root, setId } = await openFailed(hasLoading);
+
+      setId('2');
+      await tick();
+      await server.respond();
+      expect(root.textContent).toBe('Name of 2');
+    });
+
+    it('leaves the error with a refetch after a reset', async () => {
+      const { server, root, query, reset } = await openFailed(hasLoading);
+
+      reset();
+      await tick();
+      expect(root.textContent).toBe('failed');
+
+      const refetched = query.refetch();
+      await server.respond();
+      await refetched;
+      expect(root.textContent).toBe('Name of 1');
+    });
   });
 });
 

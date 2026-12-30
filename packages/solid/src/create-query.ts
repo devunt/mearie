@@ -333,6 +333,15 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     { key: itemKey },
   );
 
+  // If the store fails while a computation reads it for the first time, Solid does not subscribe that computation to it,
+  // and it keeps the error forever, as a condition directly in `<Errored>` would. This memo is there before the store
+  // fails, so it hears of the recovery, and whatever reads the data depends on it instead.
+  const data = createMemo(() => {
+    // The store alone is not enough, as it loses its error in the way described above.
+    store.failure?.();
+    return store.data;
+  });
+
   const disposal = new AbortController();
   onCleanup(() => disposal.abort());
 
@@ -390,9 +399,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
   return {
     get data() {
-      // The store alone is not enough, as it loses its error in the way described above.
-      store.failure?.();
-      return store.data;
+      return data();
     },
     get metadata() {
       return toEmission(result())?.metadata;

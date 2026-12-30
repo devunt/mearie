@@ -61,6 +61,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         const subscriptionHasData = new Map<string, boolean>();
         const subscriptionIds = new Map<string, number>();
         const refetch$ = makeSubject<RequestOperation<'query'>>();
+        // The queries with a request that has no result yet, and those that wait for one because a rollback took data away.
+        const requested = new Set<string>();
+        const lost = new Set<string>();
 
         const fragment$ = pipe(
           ops$,
@@ -230,6 +233,19 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                   metadata: { cache: { patches: notification.patches } },
                   errors: [],
                 });
+              } else if (notification.type === 'lost') {
+                const hadData = subscriptionHasData.get(op.key);
+
+                if (operationFetchPolicy === 'cache-only') {
+                  cache.resetData(subId);
+                  if (hadData) results.next({ operation: op, data: null, errors: [] });
+                  return;
+                }
+
+                if (!hadData) return;
+                lost.add(op.key);
+                results.next({ operation: op, metadata: { cache: { patches: [], stale: true } }, errors: [] });
+                if (!requested.has(op.key)) refetch$.next(op);
               } else {
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);
@@ -260,6 +276,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 unsubscribe();
                 subscriptionHasData.delete(op.key);
                 subscriptionIds.delete(op.key);
+                requested.delete(op.key);
+                lost.delete(op.key);
                 results.complete();
               }),
             );
@@ -303,22 +321,33 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         );
 
         const forward$ = pipe(
-          merge(nonCache$, network$, teardown$, refetch$.source),
+          merge(
+            nonCache$,
+            pipe(
+              merge(network$, refetch$.source),
+              tap((op) => requested.add(op.key)),
+            ),
+            teardown$,
+          ),
           forward,
           mergeMap((result) => {
-            if (
+            requested.delete(result.operation.key);
+            const wasLost = lost.delete(result.operation.key);
+
+            const layer =
               result.operation.variant === 'request' &&
               result.operation.artifact.kind === 'mutation' &&
               result.operation.metadata?.cache?.optimisticResponse
-            ) {
-              cache.removeOptimistic(result.operation.key);
-            }
+                ? result.operation.key
+                : undefined;
 
             const hasErrors = !!result.errors && result.errors.length > 0;
 
             // A field that failed is null in the data, which the cache could not tell from a field that is null.
             if (result.operation.variant === 'request' && result.data && !hasErrors) {
-              cache.writeQuery(result.operation.artifact, result.operation.variables, result.data);
+              cache.writeQuery(result.operation.artifact, result.operation.variables, result.data, layer);
+            } else if (layer !== undefined) {
+              cache.removeOptimistic(layer);
             }
 
             if (
@@ -337,7 +366,10 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 result.operation.variables,
               );
               if (data !== null) {
-                return empty();
+                // The patches have brought the data. If it is the same as before, there were none to end `stale`.
+                return wasLost
+                  ? fromValue({ operation: result.operation, metadata: { cache: { patches: [] } }, errors: [] })
+                  : empty();
               }
 
               return fromValue({
@@ -365,6 +397,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             );
             if (data !== null) {
               return fromValue({ ...result, data });
+            }
+
+            // A callback made the query incomplete while the result was written. It has no data that patches could change.
+            if (subId !== undefined) {
+              cache.resetData(subId);
             }
 
             return fromValue({

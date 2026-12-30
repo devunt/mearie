@@ -114,9 +114,10 @@ export type Subscription = {
 };
 
 /**
- * Notification sent to subscription listeners.
+ * Notification sent to subscription listeners. `lost` means that a rollback took fields away that the subscription shows,
+ * and that the cache has no other value for them.
  */
-export type CacheNotification = { type: 'patch'; patches: Patch[] } | { type: 'stale' };
+export type CacheNotification = { type: 'patch'; patches: Patch[] } | { type: 'stale' } | { type: 'lost' };
 
 /**
  * Information about a stalled subscription waiting for missing dependencies.
@@ -128,12 +129,13 @@ export type StalledInfo = {
 };
 
 /**
- * An entry in the optimistic stack tracking CoW field changes.
+ * A field that optimistic layers have written: its value from before them, and the writes since then in their order.
+ * The writes of a result have no key.
  * @internal
  */
-export type OptimisticEntry = {
-  key: string;
-  changes: Map<DependencyKey, { old: FieldValue; new: FieldValue }>;
+export type OptimisticField = {
+  base: FieldValue;
+  writes: { key: string | null; value: FieldValue }[];
 };
 
 /**

@@ -462,3 +462,30 @@ describe('mergeFields', () => {
     expect(other).toEqual({ theme: { shade: 'dark', color: 'red', size: 1 } });
   });
 });
+
+describe('mergeFields', () => {
+  it('should not modify the values it merges', () => {
+    const existing = { color: 'red', accent: { size: 1 } };
+    const incoming = { accent: { size: 2 } };
+    const target = { theme: existing };
+
+    mergeFields(target, { theme: incoming }, true);
+
+    expect(target).toEqual({ theme: { color: 'red', accent: { size: 2 } } });
+    expect(existing).toEqual({ color: 'red', accent: { size: 1 } });
+    expect(incoming).toEqual({ accent: { size: 2 } });
+  });
+
+  it('should keep a normalized object normalized when unmarked data is merged into it', () => {
+    const existing = { color: 'red' };
+    markNormalized(existing);
+    const target = { theme: existing };
+
+    mergeFields(target, { theme: { size: 1 } }, true);
+
+    // Only a normalized object is merged into another one, others replace it.
+    const other = { theme: { shade: 'dark' } };
+    mergeFields(other, target);
+    expect(other).toEqual({ theme: { shade: 'dark', color: 'red', size: 1 } });
+  });
+});

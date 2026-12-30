@@ -3963,6 +3963,89 @@ describe('cacheExchange', () => {
     });
   });
 
+  describe('fragment on an object without a key', () => {
+    it('should answer with the new data after a mutation changes the object', async () => {
+      const colorFields: Selection[] = [{ kind: 'Field', name: 'color', type: 'String' }];
+      const selections: Selection[] = [
+        {
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          selections: [
+            { kind: 'Field', name: '__typename', type: 'String' },
+            { kind: 'Field', name: 'id', type: 'ID' },
+            {
+              kind: 'Field',
+              name: 'theme',
+              type: 'Theme',
+              selections: [{ kind: 'FragmentSpread', name: 'ThemeColor', selections: colorFields }],
+            },
+          ],
+        },
+      ];
+      const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections };
+      const mutation: Artifact<'mutation'> = { kind: 'mutation', name: 'SetTheme', body: '', selections };
+      const fragment: Artifact<'fragment'> = {
+        kind: 'fragment',
+        name: 'ThemeColor',
+        body: '',
+        selections: colorFields,
+      };
+
+      const http: Exchange = () => ({
+        name: 'http',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            filter((op): op is RequestOperation => op.variant === 'request'),
+            map((op) => ({
+              operation: op,
+              data: {
+                user: {
+                  __typename: 'User',
+                  id: '1',
+                  theme: { color: op.artifact.kind === 'mutation' ? 'blue' : 'red' },
+                },
+              },
+              errors: [],
+            })),
+          ),
+      });
+      const client = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), http] });
+
+      let data: unknown;
+      pipe(
+        client.executeQuery(query, {}),
+        subscribe({
+          next: (result) => {
+            const patches = result.metadata?.cache?.patches;
+            data = patches ? applyPatchesImmutable(data, patches) : result.data;
+          },
+        }),
+      );
+
+      const readColor = (): unknown => {
+        const ref = (data as { user: { theme: FragmentRefs<string> } }).user.theme;
+        let color: unknown = 'no answer';
+        pipe(
+          client.executeFragment(fragment, ref),
+          subscribe({
+            next: (result) => {
+              color = result.data;
+            },
+          }),
+        )();
+        return color;
+      };
+
+      await vi.waitFor(() => expect(readColor()).toEqual({ color: 'red' }));
+
+      await client.mutation(mutation, {});
+
+      expect(readColor()).toEqual({ color: 'blue' });
+    });
+  });
+
   describe('optimistic update of an object without a key', () => {
     it('should show the previous data again after the mutation fails', async () => {
       const selections: Selection[] = [

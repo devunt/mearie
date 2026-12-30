@@ -72,7 +72,9 @@ export const processScalarChanges = (
       let patchValue: unknown = change.newValue;
       if (entry.selections) {
         const mergedValue = storage[change.storageKey]?.[change.fieldKey] ?? change.newValue;
-        const { data } = denormalize(entry.selections, storage, mergedValue, sub.variables);
+        const { data } = denormalize(entry.selections, storage, mergedValue, sub.variables, undefined, {
+          storageKey: null,
+        });
         patchValue = data;
       }
 

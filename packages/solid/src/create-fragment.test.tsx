@@ -14,17 +14,8 @@ import {
 } from 'solid-js';
 import { isSafeError, render, type JSX } from '@solidjs/web';
 import { fromValue, makeSubject, pipe, tap, type Sink, type Subscription } from '@mearie/core/stream';
-import type {
-  AggregatedError,
-  Artifact,
-  Client,
-  DataOf,
-  Exchange,
-  FragmentRefs,
-  OperationResult,
-  VariablesOf,
-} from '@mearie/core';
-import { cacheExchange, isAggregatedError, isExchangeError } from '@mearie/core';
+import type { Artifact, Client, DataOf, Exchange, FragmentRefs, OperationResult, VariablesOf } from '@mearie/core';
+import { AggregatedError, ExchangeError, cacheExchange, isAggregatedError, isExchangeError } from '@mearie/core';
 import { ClientProvider } from './client-provider.ts';
 import { createFragment } from './create-fragment.ts';
 import { createQuery } from './create-query.ts';
@@ -115,6 +106,21 @@ describe('createFragment', () => {
     expect(read({ id: '1' })).toEqual({ id: '1' });
     // eslint-disable-next-line unicorn/no-useless-undefined
     expect(() => read(undefined)).toThrow('Fragment data not found');
+  });
+
+  it('should leave them out of the error of a violation, too', () => {
+    const violation = new ExchangeError("Required field '.name' is null", { exchangeName: 'required' });
+    const other = new ExchangeError('Bad gateway', { exchangeName: 'gateway', extensions: { upstream: '10.0.0.1' } });
+    const answer = { ...makeResult({ id: '1', name: null }), errors: [other, violation] };
+    const { client } = createSyncFragmentClient(answer);
+
+    const page = openPage(client, () => {
+      const fragment = createFragment(mockFragment, () => createFragmentRef());
+      return <p>{JSON.stringify(fragment.data)}</p>;
+    });
+
+    expect(page.root.textContent).toBe('failed');
+    expect((page.error as AggregatedError).errors).toEqual([violation]);
   });
 
   it('should update on patch-based changes', async () => {
@@ -1161,6 +1167,20 @@ describe('createFragment with a real cache', () => {
       await writeUser('1', { name: 'Repaired', likes: 3 });
       expect(page.root.textContent).toBe(`${shown[view]}Repaired likes: 3`);
       expect(page.fallbacks).toBe(0);
+    });
+
+    it('keeps the metadata readable and up to date', async () => {
+      const { client, writeUser } = await createUsers();
+      await writeUser('1', noName);
+      const { result, dispose } = renderPrimitive(() => createFragment(RequiredCard, () => refs('1')[0]!), client);
+      cleanups.push(dispose);
+      expect(() => result.current.data).toThrow('1 error(s) occurred');
+      expect(result.current.metadata?.cache?.stale).toBeUndefined();
+
+      client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+      await tick();
+      expect(() => result.current.data).toThrow('1 error(s) occurred');
+      expect(result.current.metadata?.cache?.stale).toBe(true);
     });
 
     it.each(['a single ref', 'a list'] as const)('fails again when it is reset without a repair: %s', async (view) => {

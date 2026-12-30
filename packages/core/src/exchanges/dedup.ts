@@ -32,7 +32,7 @@ type SharedRequest = {
 };
 
 /**
- * Prevents duplicate in-flight operations by deduplicating requests with identical artifact names and variables.
+ * Prevents duplicate in-flight operations by deduplicating identical requests.
  *
  * Operations are considered identical if they have the same artifact name and serialized variables, and queries also
  * need the same fetch policy. A query without one differs from a query that sets the default of the cache, which is not

@@ -168,6 +168,8 @@ export const client = createClient({
 
 See [Exchanges](/guides/exchanges) for more details on available exchanges and middleware.
 
+If your Solid app renders on the server, create a client for each request instead. See [Server-Side Rendering](/frameworks/solid#server-side-rendering).
+
 ## Set Up Provider
 
 Wrap your app with the client provider to make the GraphQL client available throughout your component tree:

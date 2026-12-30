@@ -151,7 +151,7 @@ const query = createQuery(
 
 ```tsx [Solid]
 // src/components/UserProfile.tsx
-import { type Component } from 'solid-js';
+import { type Component, Errored, Loading, Show } from 'solid-js';
 import { graphql } from '$mearie';
 import { createQuery } from '@mearie/solid';
 
@@ -176,17 +176,18 @@ export const UserProfile: Component<UserProfileProps> = (props) => {
     () => ({ id: props.userId }),
   );
 
-  if (query.loading) return <div>Loading...</div>;
-  if (query.error) return <div>Error: {query.error.message}</div>;
-
   return (
-    <div>
-      <img src={query.data.user.avatar} alt={query.data.user.name} />
-      <h1>{query.data.user.name}</h1>
-      {query.data.user.bio && <p>{query.data.user.bio}</p>}
-      <p>Email: {query.data.user.email}</p>
-      <p>Age: {query.data.user.age}</p>
-    </div>
+    <Errored fallback={(error) => <div>Error: {(error() as Error).message}</div>}>
+      <Loading fallback={<div>Loading...</div>}>
+        <img src={query.data.user.avatar} alt={query.data.user.name} />
+        <h1>{query.data.user.name}</h1>
+        <Show when={query.data.user.bio}>
+          <p>{query.data.user.bio}</p>
+        </Show>
+        <p>Email: {query.data.user.email}</p>
+        <p>Age: {query.data.user.age}</p>
+      </Loading>
+    </Errored>
   );
 };
 ```

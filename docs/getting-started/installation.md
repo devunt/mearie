@@ -113,6 +113,8 @@ deno add npm:@mearie/solid
 
 :::
 
+`@mearie/solid` needs Solid 2.0.6 or later and Node.js 22.12 or later. For Solid 1, install `@mearie/solid@0.5`.
+
 ## Next Steps
 
 - [Setup](/getting-started/setup) - Configure Mearie and create a client

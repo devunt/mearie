@@ -243,7 +243,7 @@ const query = createQuery(
 
 ```tsx [Solid]
 // src/pages/UserProfile.tsx
-import { type Component } from 'solid-js';
+import { type Component, Loading } from 'solid-js';
 import { graphql } from '$mearie';
 import { createQuery } from '@mearie/solid';
 import { UserCard } from '../components/UserCard';
@@ -264,7 +264,11 @@ export const UserProfile: Component<UserProfileProps> = (props) => {
     () => ({ id: props.userId }),
   );
 
-  return <UserCard user={query.data.user} />;
+  return (
+    <Loading fallback={<div>Loading...</div>}>
+      <UserCard user={query.data.user} />
+    </Loading>
+  );
 };
 ```
 

@@ -33,6 +33,5 @@ unsubscription
 urql
 vitepress
 vitest
-vinxi
 webp
 wonka

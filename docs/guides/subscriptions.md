@@ -138,6 +138,8 @@ const status = data ?? previousData;
 
 For subscriptions, `loading: true` means no event has arrived for the current variables yet, not that a request is in flight — a stream that stays quiet after opening keeps reporting `loading: true`.
 
+In Solid, a subscription has no `loading` or `previousData`: `data` is `undefined` until the first event for the current variables arrives. To keep earlier events, collect them in `onData`.
+
 `onData` and `onError` fire only on real emissions from the server. Releasing `data` on a variables change is not an emission, so it never invokes either callback.
 
 ## Latest State Only

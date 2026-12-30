@@ -165,7 +165,7 @@ Read `query.data` in JSX, not in the body of the component. In the browser, such
 Modify data with automatic cache updates:
 
 ```tsx
-import { type Component, createSignal } from 'solid-js';
+import { type Component, Show, createSignal } from 'solid-js';
 import { graphql } from '$mearie';
 import { createMutation } from '@mearie/solid';
 
@@ -188,7 +188,11 @@ export const EditUserForm: Component<EditUserFormProps> = (props) => {
 
   const handleSubmit = async (e: SubmitEvent) => {
     e.preventDefault();
-    await updateUser({ id: props.userId, name: name() });
+    try {
+      await updateUser({ id: props.userId, name: name() });
+    } catch {
+      // The form shows `mutation.error`.
+    }
   };
 
   return (
@@ -197,23 +201,13 @@ export const EditUserForm: Component<EditUserFormProps> = (props) => {
       <button type="submit" disabled={mutation.loading}>
         {mutation.loading ? 'Saving...' : 'Save'}
       </button>
+      <Show when={mutation.error}>{(error) => <p>Error: {error().message}</p>}</Show>
     </form>
   );
 };
 ```
 
-A mutation keeps its `data`, `loading` and `error` fields and never shows a `<Loading>` or `<Errored>` fallback. `updateUser()` returns a promise with the data, which rejects if the mutation fails. Catch that error, also if you show `mutation.error`:
-
-```tsx
-const handleSubmit = async (e: SubmitEvent) => {
-  e.preventDefault();
-  try {
-    await updateUser({ id: props.userId, name: name() });
-  } catch {
-    // The page shows `mutation.error`.
-  }
-};
-```
+A mutation keeps its `data`, `loading` and `error` fields and never shows a `<Loading>` or `<Errored>` fallback. `updateUser()` returns a promise with the data. It rejects if the mutation fails, so catch the error there, also if you show `mutation.error`.
 
 You can also call a mutation in an `action`. The three fields and the [optimistic response](/guides/mutations#optimistic-updates) show at once there, while Solid holds back your other changes until the action ends.
 
@@ -300,67 +294,16 @@ export const ChatMessages: Component<ChatMessagesProps> = (props) => {
 
 `subscription.data` holds the latest event only. It is `undefined` until the first event arrives and again after the variables change, and never shows a `<Loading>` fallback.
 
-To collect events, use `onData`. It gets each event before `subscription.data` changes:
-
-```tsx
-import { type Component, For, createSignal } from 'solid-js';
-import { graphql } from '$mearie';
-import { createSubscription, type DataOf } from '@mearie/solid';
-import type { ChatLogSubscription } from '$mearie';
-
-type Message = DataOf<ChatLogSubscription>['messageAdded'];
-
-export const ChatLog: Component<{ chatId: string }> = (props) => {
-  const [messages, setMessages] = createSignal<Message[]>([]);
-
-  createSubscription(
-    graphql(`
-      subscription ChatLogSubscription($chatId: ID!) {
-        messageAdded(chatId: $chatId) {
-          id
-          body
-        }
-      }
-    `),
-    () => ({ chatId: props.chatId }),
-    () => ({
-      onData: (data) => setMessages((previous) => [...previous, data.messageAdded]),
-      onError: (error) => console.error(error),
-    }),
-  );
-
-  return <For each={messages()}>{(message) => <p>{message.body}</p>}</For>;
-};
-```
+To collect events, use the `onData` option, as in [Accumulating Events](/guides/subscriptions#accumulating-events). It gets each event before `subscription.data` changes. Pass the options as a function here, like the variables.
 
 ## Loading States
 
 When variables change, the page keeps the previous variables and their data until the new result arrives. Then both change together. Use `isPending` to show that something is loading:
 
 ```tsx
-import { type Component, Loading, isPending } from 'solid-js';
-import { graphql } from '$mearie';
-import { createQuery } from '@mearie/solid';
-
-export const UserName: Component<{ userId: string }> = (props) => {
-  const query = createQuery(
-    graphql(`
-      query GetUserNameQuery($id: ID!) {
-        user(id: $id) {
-          id
-          name
-        }
-      }
-    `),
-    () => ({ id: props.userId }),
-  );
-
-  return (
-    <Loading fallback={<div>Loading...</div>}>
-      <h1 class={{ loading: isPending(() => query.data) }}>{query.data.user.name}</h1>
-    </Loading>
-  );
-};
+<Loading fallback={<div>Loading...</div>}>
+  <h1 class={{ loading: isPending(() => query.data) }}>{query.data.user.name}</h1>
+</Loading>
 ```
 
 To show the fallback for new variables instead, pass them to `on`:
@@ -412,7 +355,7 @@ While a query is skipped, it keeps the data it already has for the same variable
 
 ## Error Handling
 
-`<Errored>` gets an `AggregatedError`, as described in [Error Types](/guides/queries#error-types). To try again, call both `refetch` and `reset`:
+`<Errored>` gets an `AggregatedError`, as described in [Error Types](/guides/queries#error-types). To try again, call `refetch()`. It clears the error of that query once it succeeds:
 
 ```tsx
 import { type Component, Errored, For, Loading } from 'solid-js';
@@ -433,17 +376,10 @@ export const UserList: Component = () => {
 
   return (
     <Errored
-      fallback={(error, reset) => (
+      fallback={(error) => (
         <div>
           <p>Error: {(error() as Error).message}</p>
-          <button
-            onClick={() => {
-              void query.refetch();
-              reset();
-            }}
-          >
-            Try Again
-          </button>
+          <button onClick={() => void query.refetch()}>Try Again</button>
         </div>
       )}
     >
@@ -455,15 +391,16 @@ export const UserList: Component = () => {
 };
 ```
 
-`reset` alone sends no request and shows the same error again.
+`<Errored>` also passes a `reset` function. You need it for errors that do not come from a query, such as those of a subscription or of your own components. For a query, it sends no request and shows the same error again.
 
 Put at least one `<Errored>` around your app. Solid stops updating the page after an error that nothing catches.
 
 What else to expect:
 
-- **A request fails while its data is on the page:** the page stays as it is. `refetch()` rejects, but nothing tells you about a request that Mearie sent by itself, for example with `cache-and-network`. Use a [custom exchange](/exchanges/custom) to handle these errors.
+- **A request fails for variables that have data:** the page stays as it is. `refetch()` rejects, but nothing tells you about a request that Mearie sent by itself, for example with `cache-and-network`. Use a [custom exchange](/exchanges/custom) to handle these errors.
+- **A request for new variables fails:** `<Errored>` replaces the previous data. The error stays until `refetch()` succeeds or the result for other variables arrives.
 - **A field with [`@required(action: THROW)`](/directives/required) is null:** the error goes to `<Errored>`, for queries, fragments and subscriptions, also if there was data before.
-- **A `cache-only` query does not find its data in the cache when it starts:** the error goes to `<Errored>`. Such a query never sends a request, except when you call `refetch()`.
+- **A query with `fetchPolicy: 'cache-only'` does not find its data in the cache:** the error goes to `<Errored>`. It stays there even if the data gets into the cache later, until you call `refetch()`, which sends a request. If `cache-only` is the default of your `cacheExchange` instead, `data` is `null`.
 - **A subscription fails:** `onError` gets every error. `<Errored>` gets it only if there is no event for the current variables yet. `reset` clears the error, and `subscription.data` is `undefined` until the next event.
 
 ## Refetching
@@ -492,7 +429,7 @@ const handleRefresh = async () => {
 Keep the earlier pages in a signal, and set it together with the new cursor. The page shows both changes at once when the next result arrives:
 
 ```tsx
-import { type Component, For, Loading, Show, createMemo, createSignal, isPending } from 'solid-js';
+import { type Component, Errored, For, Loading, Show, createSignal, isPending, snapshot } from 'solid-js';
 import { graphql } from '$mearie';
 import { createQuery, type DataOf } from '@mearie/solid';
 import type { GetPostsQuery } from '$mearie';
@@ -523,61 +460,48 @@ export const PostList: Component = () => {
     () => ({ after: after(), first: 10 }),
   );
 
-  const posts = createMemo(() => [...earlierPosts(), ...query.data.posts.edges.map((edge) => edge.node)]);
-
   const loadMore = () => {
-    setEarlierPosts(posts());
-    setAfter(query.data.posts.pageInfo.endCursor ?? null);
+    const { edges, pageInfo } = snapshot(query.data.posts);
+    setEarlierPosts([...earlierPosts(), ...edges.map((edge) => edge.node)]);
+    setAfter(pageInfo.endCursor ?? null);
   };
 
   return (
-    <Loading fallback={<div>Loading...</div>}>
-      <For each={posts()}>{(post) => <div>{post.title}</div>}</For>
-      <Show when={query.data.posts.pageInfo.hasNextPage}>
-        <button onClick={loadMore} disabled={isPending(() => query.data)}>
-          Load More
-        </button>
-      </Show>
-    </Loading>
+    <>
+      <For each={earlierPosts()}>{(post) => <div>{post.title}</div>}</For>
+      <Errored fallback={<button onClick={() => void query.refetch()}>Try Again</button>}>
+        <Loading fallback={<div>Loading...</div>}>
+          <For each={query.data.posts.edges}>{(edge) => <div>{edge.node.title}</div>}</For>
+          <Show when={query.data.posts.pageInfo.hasNextPage}>
+            <button onClick={loadMore} disabled={isPending(() => query.data)}>
+              Load More
+            </button>
+          </Show>
+        </Loading>
+      </Errored>
+    </>
   );
 };
 ```
+
+If a page fails to load, the earlier posts stay, and the button requests the page again.
+
+The `snapshot` is what keeps them. As long as reading `query.data` throws an error, reading an object that you kept from it throws the same error. A `snapshot` can always be read, but it does not follow changes in the cache. Fragments still do, also if the reference you pass them comes from a `snapshot`.
 
 ## Server-Side Rendering
 
 Queries run on the server, and the page brings the cache along. The browser continues with that cache and does not request the data again.
 
-Turn on `ssr` in the Solid plugin:
-
-```typescript
-// vite.config.ts
-import { defineConfig } from 'vite';
-import solid from '@solidjs/vite-plugin';
-import mearie from 'mearie/vite';
-
-export default defineConfig({
-  plugins: [solid({ ssr: true }), mearie()],
-});
-```
+Set `solid({ start: true, ssr: true })` in your Vite config. The [Solid plugin](https://github.com/solidjs/solid-vite-plugin#readme) then renders the default export of `src/App.tsx` on the server, in development and in the build. With `ssr: true` alone, it only compiles your components for the server, and you write the server and both entry files yourself.
 
 Create the client in a function instead of a module variable, and call it in your root component. The server renders that component once for each request, so users never share a cache:
 
 ::: code-group
 
 ```typescript [src/lib/graphql-client.ts]
-import { createClient, httpExchange, cacheExchange, dedupExchange } from '@mearie/solid';
-import { schema } from '$mearie/schema';
-
 export const createGraphQLClient = () =>
   createClient({
-    schema,
-    exchanges: [
-      dedupExchange(),
-      cacheExchange(),
-      httpExchange({
-        url: 'https://api.example.com/graphql',
-      }),
-    ],
+    // The same options as before
   });
 ```
 
@@ -586,7 +510,7 @@ import { ClientProvider } from '@mearie/solid';
 import { createGraphQLClient } from './lib/graphql-client';
 import { UserProfile } from './components/UserProfile';
 
-export const App = () => {
+export default function App() {
   const client = createGraphQLClient();
 
   return (
@@ -594,12 +518,12 @@ export const App = () => {
       <UserProfile userId="1" />
     </ClientProvider>
   );
-};
+}
 ```
 
 :::
 
-Render the page with `renderToStream`. It sends the fallback of a `<Loading>` first and its content as soon as the data is there. With `renderToString`, the page contains only the fallback, and the browser requests the data.
+The plugin renders the page with `renderToStream`, which sends the fallback of a `<Loading>` first and its content as soon as the data is there. With `renderToString`, the page contains only the fallback, and the browser requests the data.
 
 - Queries with `cache-and-network` or `network-only` send one request after hydration, as their policy asks for.
 - If a query fails on the server, the page contains the fallback of `<Errored>`, and `cache-first` queries do not try again by themselves. The error is part of the page: GraphQL errors with `message`, `path`, `locations` and `extensions`, all others with their `message`.
@@ -633,8 +557,8 @@ Re-execution depends on exactly three things: the observer key (the document and
   </Loading>;
   ```
 
-- **An error disappears while an `action` is running.** This happens to a query that never had data if the action reloads something its variables depend on ([solidjs/solid#5833](https://github.com/solidjs/solid/issues/5833)). The error is back when the action ends.
-- **`reset` and `refetch` in an `action` show their result late.** After an error of `@required`, the repaired data shows when the action ends. Call them outside of an action to show it at once.
+- **Errors and retries in an open `action`.** An error can disappear until the action ends if the action reloads something that the variables of the query depend on ([solidjs/solid#5833](https://github.com/solidjs/solid/issues/5833)). After an error of `@required`, the repaired data only shows when the action ends. Call `refetch` and `reset` outside of an action to avoid this.
+- **A component that opens with cached data shows its `<Loading>` fallback for a moment.** This happens if `dedupExchange` comes before `cacheExchange`, as it passes queries on with a short delay.
 
 ## Migrating from 0.5
 
@@ -652,15 +576,14 @@ Version 0.6 needs Solid 2, so follow the [Solid 2 migration guide](https://githu
 | `subscription.data ?? subscription.previousData` | `subscription.data`, and [`onData`](#createsubscription) to keep earlier events |
 | `DefinedQuery`                                   | `Query`                                                                         |
 
-Mutations keep `data`, `loading` and `error`.
-
 These behave differently now:
 
 - `refetch()` always sends a request. Before, a `cache-first` query with its data in the cache did not.
 - A list of fragments throws `Fragment data not found` if the data of one item is missing. Before, `data` was `null`.
-- A `cache-only` query without data in the cache goes to `<Errored>`. Before, `data` was `null`.
-- A failed request leaves the page as it is if there is data for the current variables. Before, `error` was set next to `data`.
-- A fragment with a null field that has `@required(action: THROW)` goes to `<Errored>`. Before, this error was left out.
+- A query with `skip` in its options has the type `Query<T, DataOf<T> | undefined>`. It no longer fits where you expect a `Query<T>`.
+- When `skip` ends, the page shows this together with the first result. Before, it showed at once, with `loading` set.
+- If you call a mutation again before the first call has finished, `loading` stays `true` until all calls have finished. `data` and `error` belong to the call that started last.
+- Which failures show an error has changed. See [Error Handling](#error-handling).
 - Within `onData`, `subscription.data` is still the previous event. Use the argument instead.
 
 ## Next Steps

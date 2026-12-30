@@ -48,7 +48,7 @@ Available policies:
 - **cache-first** (default) - Use cache if available, otherwise fetch
 - **cache-and-network** - Return cached data immediately, then fetch and update
 - **network-only** - Always fetch from network, update cache
-- **cache-only** - Only use cache, never send a request. `data` is `null` if the cache lacks the data when the query starts
+- **cache-only** - Only use cache, never send a request. `data` is `null` if the cache lacks the data when the query starts. In Solid, a query that sets this policy itself goes to [`<Errored>`](/frameworks/solid#error-handling) instead
 
 ::: info
 Mutations and subscriptions always use `network-only` fetch policy, regardless of the configured default.

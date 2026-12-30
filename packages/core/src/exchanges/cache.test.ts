@@ -4193,6 +4193,24 @@ describe('cacheExchange', () => {
       });
     });
 
+    it('should not send a patch to a fragment that has started without data', () => {
+      const { cacheClient, write } = setup();
+      write(nameOnly, { user: userData('1', { name: 'Ann' }) });
+      const ref = { __fragmentRef: 'User:1' } as unknown as FragmentRefs<'Card'>;
+      const card = [field('__typename'), field('id'), field('name'), field('email')];
+      const results: OperationResult[] = [];
+      pipe(
+        cacheClient.executeFragment({ kind: 'fragment', name: 'Card', body: '', selections: card }, ref),
+        subscribe({ next: (result) => void results.push(result) }),
+      );
+
+      write(nameAndEmail, { user: userData('1', { name: 'Ann', email: 'a@example.com' }) });
+      write(nameAndEmail, { user: userData('1', { name: 'Anna', email: 'a@example.com' }) });
+      cacheClient.extension('cache').invalidate({ __typename: 'User', id: '1' });
+
+      expect(results).toEqual([]);
+    });
+
     it('should not request the data of a query that stops when it hears of the loss', () => {
       const { cacheClient, mutate, fail, requestsOf } = setup();
       mutate('SetUser', nameAndEmail, bob('optimistic'));

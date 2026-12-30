@@ -95,9 +95,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   // Not tracked, as `currentKey` tells about every change.
   const readRenderedKey = () => untrack(() => readKey(blankInstances));
 
-  const result = createMemo<Emission<unknown>>(() => {
-    const key = currentKey();
-
+  const follow = (key: string | null): Emission<unknown> | AsyncIterable<Emission<unknown>> => {
     // Nothing else that the ref or the options read may run this again, as that would replace a subscription that is
     // still right. The client reads the ref itself, too.
     const execute = (source: Client, next: (operationResult: OperationResult) => void) =>
@@ -165,12 +163,25 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
         pass();
       });
     });
+  };
+
+  // Once something that a failed memo depends on has loaded again and turns out the same, Solid drops the error without
+  // running the memo again. So what can fail is created anew for each key, and depends on nothing that loads.
+  const current = createMemo(() => {
+    const key = currentKey();
+    const result = createMemo(() => follow(key));
+    const check = createMemo(() => {
+      const emission = result();
+      if (shouldThrow(emission)) throw emission.error!;
+    });
+    return { result, check };
   });
 
   const store = createProjection<{ data: unknown }>(
     () => {
-      const emission = result();
-      if (shouldThrow(emission)) throw emission.error!;
+      const emission = current().result();
+      // The data stays as it is, and `check` throws.
+      if (shouldThrow(emission)) return;
 
       const { data } = emission;
       keepScalars(data);
@@ -182,10 +193,14 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
 
   return {
     get data() {
-      return store.data;
+      // First, as the server discards the part of the page if `check` throws while the store is still pending.
+      const { data } = store;
+      // Not in the projection, which would lose the error in the way described above.
+      current().check();
+      return data;
     },
     get metadata() {
-      return result().metadata;
+      return current().result().metadata;
     },
   };
 }) as unknown as CreateFragmentFn;

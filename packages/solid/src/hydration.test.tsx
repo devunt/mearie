@@ -1004,6 +1004,29 @@ describe('server errors', () => {
     expect(root.textContent).toBe('Repaired likes: 7');
   });
 
+  it.each([
+    ['missing data', 'error loading ref', 'gone', 'unexpected: Error: Fragment data not found'],
+    ['a violation', 'error required loading ref', 'x', "failed: 1 error(s) occurred, Required field '.name' is null"],
+  ] as const)('keeps an error from the server while the ref loads again: %s', async (_name, fixture, id, text) => {
+    const { render, serverText, client, requests, root } = await openFinished(fixture);
+    expect(serverText).toBe(text);
+    expect(render.errors).toEqual([text.replace('unexpected: ', '')]);
+    expect(root.textContent).toBe(text);
+
+    for (let round = 0; round < 2; round += 1) {
+      controls.reload();
+      await tick();
+      await tick();
+      expect(root.textContent).toBe(text);
+    }
+    expect(requests).toEqual([]);
+
+    await client.query(GetUserCard, { id }, { fetchPolicy: 'network-only' });
+    controls.reset();
+    await tick();
+    expect(root.textContent).toBe(`Name of ${id}`);
+  });
+
   it('replaces a @required violation from the server with what the browser held before hydration', async () => {
     const page = await open('error required fragment');
     await page.feedAll();

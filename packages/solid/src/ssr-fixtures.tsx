@@ -1,4 +1,4 @@
-import { Errored, Loading, NoHydration, createSignal } from 'solid-js';
+import { Errored, Loading, NoHydration, createMemo, createSignal } from 'solid-js';
 import { generateHydrationScript, isServer, renderToStream, renderToString, type JSX } from '@solidjs/web';
 import type { Client, DataOf, Exchange, FetchPolicy, FragmentRefs, Operation, OperationResult } from '@mearie/core';
 import {
@@ -16,13 +16,16 @@ import { createMutation } from './create-mutation.ts';
 import { createQuery } from './create-query.ts';
 import { createSubscription } from './create-subscription.ts';
 import {
+  GetPrice,
   GetUser,
   GetUserCard,
   GetUserCards,
   GetUserLikes,
   LikeUser,
   Money,
+  PriceCard,
   RequiredCard,
+  type TimeKind,
   UserCard,
   UserChanged,
 } from './test-schema.ts';
@@ -52,6 +55,8 @@ export const balances: unknown[] = [];
 export const controls: {
   like: () => Promise<unknown>;
   refetch: () => Promise<void>;
+  /** Loads the ref again, which stays the same. */
+  reload: () => void;
   reset: () => void;
   setFetchPolicy: (fetchPolicy: FetchPolicy) => void;
   setId: (id: string) => void;
@@ -59,6 +64,7 @@ export const controls: {
 } = {
   like: () => Promise.reject(new Error('No component was created')),
   refetch: () => Promise.reject(new Error('No component was created')),
+  reload: () => {},
   reset: () => {},
   setFetchPolicy: () => {},
   setId: () => {},
@@ -136,12 +142,12 @@ const NextUser = (props: { id: string }) => {
   return <p>{`${query.data.user?.name}, ${next.data.user?.id} likes: ${next.data.user?.likes}`}</p>;
 };
 
-/** Creates a mutation before its query, and calls it while the server renders. */
-const LikedUser = (props: { id: string }) => {
+/** Creates a mutation before its query, and calls it while the server renders, and if asked to in the browser, too. */
+const LikedUser = (props: { id: string; onCreation?: boolean }) => {
   const [likeUser, state] = createMutation(LikeUser);
   const query = createQuery(GetUser, () => ({ id: props.id }));
   controls.like = () => likeUser({ id: props.id });
-  if (isServer) void controls.like().then(() => {});
+  if (isServer || props.onCreation) void controls.like().then(() => {});
 
   return <p>{`${query.data.user?.name} likes: ${query.data.user?.likes}${state.loading ? ' liking' : ''}`}</p>;
 };
@@ -211,6 +217,26 @@ const RequiredCardOwner = (props: { id: string }) => {
   return <p>{`${card.data?.name} likes: ${card.data?.likes}`}</p>;
 };
 
+/** Shows a card whose ref comes from an async memo. */
+const LoadingRefCard = (props: { id: string }) => {
+  const query = createQuery(GetUserCard, () => ({ id: 'x' }));
+  const [version, setVersion] = createSignal(0);
+  controls.reload = () => {
+    setVersion((current) => current + 1);
+  };
+  const id = createMemo(() => {
+    void version();
+    void query.data.user;
+    return Promise.resolve(props.id);
+  });
+  const card = createFragment(
+    RequiredCard,
+    () => ({ __fragmentRef: `User:${id()}` }) as unknown as FragmentRefs<'RequiredCard'>,
+  );
+
+  return <p>{card.data.name}</p>;
+};
+
 const Cards = (props: { users: FragmentRefs<'UserCard'>[] }) => {
   const cards = createFragment(UserCard, () => props.users);
 
@@ -252,6 +278,35 @@ const LateCards = () => {
         <Cards users={query.data.users} />
         <Likes id="slow" />
       </Boundary>
+    </>
+  );
+};
+
+/** The number of times the page mounted the fallback around a price. The server counts its own. */
+export const priceFallbacks = { count: 0 };
+
+const PriceFallback = () => {
+  priceFallbacks.count += 1;
+  return <i>[price]</i>;
+};
+
+const PriceView = (props: { price: FragmentRefs<'PriceCard'> }) => {
+  const card = createFragment(PriceCard, () => props.price);
+
+  return <p>{`${card.data.amount} at ${card.data.at && Number(card.data.at)}`}</p>;
+};
+
+/** Hydrates the price once another query of the same boundary has its data, but the query for it with the heading. */
+const LatePrice = () => {
+  const query = createQuery(GetPrice, () => ({ id: 'x' }));
+
+  return (
+    <>
+      <h2>{query.data.price && 'Price'}</h2>
+      <Loading fallback={<PriceFallback />}>
+        <PriceView price={query.data.price} />
+        <Likes id="slow" />
+      </Loading>
     </>
   );
 };
@@ -329,6 +384,16 @@ export const answerUser = (
   return { operation, data: { [field]: data } };
 };
 
+/** Answers with a price whose times are parsed into objects of one kind, or are `null`. */
+export const answerPrice = (
+  operation: RequestOperation,
+  kind: TimeKind | null,
+  { amount = 5, date = '2026-12-30T08:00:00Z' }: { amount?: number; date?: string } = {},
+): OperationResult => {
+  const at = kind && `${kind} ${date}`;
+  return { operation, data: { price: { amount, at, sale: { until: at }, history: [{ at }] } } };
+};
+
 const answerGraphQLError: Resolve = (operation) => ({
   operation,
   errors: [
@@ -358,6 +423,19 @@ const failing = (policy: Policy, rest?: Partial<Fixture>): Fixture => ({
   ...rest,
 });
 
+const price = (kind: TimeKind | null): Fixture => ({
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <Boundary name="a">
+        <LatePrice />
+      </Boundary>
+    </ClientProvider>
+  ),
+  steps: [['GetPrice:x'], ['GetUserLikes:slow']],
+  answer: (operation) =>
+    operation.artifact.name === 'GetPrice' ? answerPrice(operation, kind) : answerUser(operation),
+});
+
 const withoutCache = (http: Exchange): Exchange[] => [http];
 
 const streaming: Fixture = {
@@ -375,6 +453,26 @@ const streaming: Fixture = {
   ),
   steps: [['GetUser:x'], ['GetUser:y'], ['GetUserLikes:z']],
 };
+
+/** The user x has no name, and there is no data of any other. */
+const loadingRef = (id: string): Fixture => ({
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <Errored
+        fallback={(error, reset) => {
+          controls.reset = reset;
+          return <p>{describeError(error())}</p>;
+        }}
+      >
+        <Boundary name="a">
+          <LoadingRefCard id={id} />
+        </Boundary>
+      </Errored>
+    </ClientProvider>
+  ),
+  steps: [['GetUserCard:x']],
+  answer: (operation) => answerUser(operation, { name: null }),
+});
 
 export const fixtures = {
   streaming,
@@ -475,6 +573,8 @@ export const fixtures = {
     steps: [['GetUserCard:x']],
     answer: (operation) => answerUser(operation, { name: null }),
   },
+  'error loading ref': loadingRef('gone'),
+  'error required loading ref': loadingRef('x'),
   // The card is hydrated with the last chunk. The user y is on the page as well, so that the server sends it.
   'late card': {
     App: (props) => (
@@ -557,6 +657,16 @@ export const fixtures = {
       <ClientProvider client={props.clients[0]!}>
         <Boundary name="a">
           <LikedUser id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x', 'LikeUser:x']],
+  },
+  'mutation on creation': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <LikedUser id="x" onCreation />
         </Boundary>
       </ClientProvider>
     ),
@@ -712,6 +822,11 @@ export const fixtures = {
     ),
     steps: [['GetUserCard:x']],
   },
+  'zoned price': price('zoned'),
+  'utc price': price('utc'),
+  'plain price': price('plain'),
+  'date price': price('date'),
+  'price without times': price(null),
   // The ref holds the data itself.
   'fragment without cache': {
     App: (props) => (

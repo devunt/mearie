@@ -28,7 +28,7 @@ import { fromValue, pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
-import { GetCredits, GetRequiredUser, GetUser, LikeUser, Money } from './test-schema.ts';
+import { GetCredits, GetRequiredUser, GetUser, GetUserLikes, LikeUser, Money } from './test-schema.ts';
 import { createMockClient, createTestClient, makeResult, mockQuery, renderPrimitive, tick } from './test-utils.tsx';
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
@@ -120,11 +120,12 @@ type Page<T extends Artifact<'query'>, TData = DataOf<T>> = {
   dispose: () => void;
 };
 
-/** Renders a query between `<Errored>` and `<Loading>`. */
+/** Renders a query between `<Errored>` and `<Loading>`. `<Loading>` is the inner one unless told otherwise. */
 const openPage = <T extends Artifact<'query'>, TData>(
   client: Client,
   create: () => Query<T, TData>,
   view: (data: TData) => JSX.Element,
+  isLoadingOutside = false,
 ): Page<T, TData> => {
   const root = document.createElement('div');
   const page = { root } as unknown as Page<T, TData>;
@@ -135,20 +136,35 @@ const openPage = <T extends Artifact<'query'>, TData>(
     return <p>{view(query.data)}</p>;
   };
 
+  const Failing = (props: { children: JSX.Element }) => (
+    <Errored
+      fallback={(error, reset) => {
+        page.error = error();
+        page.reset = reset;
+        return <p>failed</p>;
+      }}
+    >
+      {props.children}
+    </Errored>
+  );
+  const Waiting = (props: { children: JSX.Element }) => <Loading fallback={<p>loading</p>}>{props.children}</Loading>;
+
   page.dispose = render(
     () => (
       <ClientProvider client={client}>
-        <Errored
-          fallback={(error, reset) => {
-            page.error = error();
-            page.reset = reset;
-            return <p>failed</p>;
-          }}
-        >
-          <Loading fallback={<p>loading</p>}>
-            <View />
-          </Loading>
-        </Errored>
+        {isLoadingOutside ? (
+          <Waiting>
+            <Failing>
+              <View />
+            </Failing>
+          </Waiting>
+        ) : (
+          <Failing>
+            <Waiting>
+              <View />
+            </Waiting>
+          </Failing>
+        )}
       </ClientProvider>
     ),
     root,
@@ -775,6 +791,162 @@ describe('createQuery errors', () => {
     await server.respond();
 
     expect(root.textContent).toBe('Name of 2 likes: 1');
+  });
+
+  describe.each([
+    ['cacheExchange, <Loading> within <Errored>', withCache, false],
+    ['cacheExchange, <Errored> within <Loading>', withCache, true],
+    ['no cacheExchange, <Loading> within <Errored>', withoutCache, false],
+    ['no cacheExchange, <Errored> within <Loading>', withoutCache, true],
+    ['dedupExchange, <Loading> within <Errored>', withDedup, false],
+    ['dedupExchange, <Errored> within <Loading>', withDedup, true],
+  ])('while the variables load again and turn out the same: %s', (_name, exchanges, isLoadingOutside) => {
+    const alice = { user: { __typename: 'User', id: '1', name: 'Alice' } };
+
+    /** Opens a query whose variables load until the test answers with an id. */
+    const openWithLoadingId = () => {
+      const server = createServer(exchanges);
+      const [version, setVersion] = createSignal(1);
+      let answer = Promise.withResolvers<string>();
+      const id = createRoot((dispose) => {
+        cleanups.push(dispose);
+        return createMemo(() => {
+          version();
+          return answer.promise;
+        });
+      });
+      const page = openPage(
+        server.client,
+        () => createQuery(GetRequiredUser, () => ({ id: id() })),
+        (data) => String(data.user?.name),
+        isLoadingOutside,
+      );
+
+      return {
+        server,
+        page,
+        answerId: async (value: string) => {
+          answer.resolve(value);
+          await tick();
+        },
+        loadIdAgain: async () => {
+          answer = Promise.withResolvers();
+          setVersion((previous) => previous + 1);
+          await tick();
+        },
+      };
+    };
+
+    it.each(['a failed first load', 'a @required violation'])('keeps the error of %s', async (kind) => {
+      const { server, page, answerId, loadIdAgain } = openWithLoadingId();
+      await answerId('1');
+      if (kind === 'a failed first load') {
+        await server.fail();
+      } else {
+        await server.respond(alice);
+        expect(page.root.textContent).toBe('Alice');
+        const refetched = page.query.refetch();
+        await server.respond({ user: { ...alice.user, name: null } });
+        await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+        // With `dedupExchange`, the cache gives its answer a turn of the event loop later.
+        await tick();
+      }
+      expect(page.root.textContent).toBe('failed');
+      const { error } = page;
+      const requests = [...server.requests];
+
+      // Once more, as the first time may leave something behind.
+      for (let i = 0; i < 2; i += 1) {
+        await loadIdAgain();
+        expect(page.root.textContent).toBe('failed');
+        await answerId('1');
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+        expect(page.error).toBe(error);
+        // A component that reads the data from now on gets the same.
+        expect(() => page.query.data).toThrow('1 error(s) occurred');
+      }
+      expect(server.requests).toEqual(requests);
+
+      page.reset();
+      await tick();
+      expect(page.root.textContent).toBe('failed');
+      expect(server.requests).toEqual(requests);
+
+      const refetched = page.query.refetch();
+      await server.respond(alice);
+      await refetched;
+      expect(page.root.textContent).toBe('Alice');
+      expect(page.query.data.user?.name).toBe('Alice');
+    });
+
+    it('leaves the error behind when they turn out different', async () => {
+      const { server, page, answerId, loadIdAgain } = openWithLoadingId();
+      await answerId('1');
+      await server.fail();
+
+      await loadIdAgain();
+      await answerId('2');
+      await server.respond({ user: { ...alice.user, id: '2', name: 'Bob' } });
+
+      expect(page.root.textContent).toBe('Bob');
+    });
+
+    it.each(['a failed request', 'a @required violation'])(
+      'keeps the error of %s that is there on the first render, with variables from another query',
+      async (kind) => {
+        let answer: Omit<OperationResult, 'operation'> =
+          kind === 'a failed request'
+            ? { errors: [new GraphQLError('Bad gateway')] }
+            : { data: { user: { ...alice.user, name: null } } };
+        let gate: Promise<void> | undefined;
+        const { client, requests } = createTestClient({
+          exchanges,
+          resolve: (operation) => {
+            if (operation.artifact.name === 'GetRequiredUser') return { operation, ...answer };
+            const result = { operation, data: { user: { __typename: 'User', id: '1', likes: 1 } } };
+            return gate ? gate.then(() => result) : result;
+          },
+        });
+        const [other, setOther] = createSignal('a');
+        const page = openPage(
+          client,
+          () => {
+            const parent = createQuery(GetUserLikes, () => ({ id: other() }));
+            return createQuery(GetRequiredUser, () => ({ id: parent.data.user!.id }));
+          },
+          // With `?.`, as a view that fails on its own would hide that the error is lost.
+          (data) => (data as typeof data | undefined)?.user?.name,
+          isLoadingOutside,
+        );
+        // Only `dedupExchange` holds the answers back.
+        if (exchanges === withDedup) for (let i = 0; i < 4; i += 1) await tick();
+        expect(page.root.textContent).toBe('failed');
+
+        for (const id of ['b', 'c']) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          gate = promise;
+          setOther(id);
+          for (let i = 0; i < 2; i += 1) await tick();
+          expect(page.root.textContent).toBe('failed');
+
+          resolve();
+          for (let i = 0; i < 2; i += 1) await tick();
+          expect(page.root.textContent).toBe('failed');
+        }
+        expect(page.error).toBeInstanceOf(AggregatedError);
+        expect(requests.filter((request) => request.startsWith('GetRequiredUser'))).toHaveLength(1);
+
+        page.reset();
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+
+        answer = { data: alice };
+        await page.query.refetch();
+        await tick();
+        expect(page.root.textContent).toBe('Alice');
+      },
+    );
   });
 });
 

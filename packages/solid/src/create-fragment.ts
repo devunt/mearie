@@ -20,7 +20,7 @@ import {
   reduceFragmentResult,
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
-import { getReplica, matchRendered, sendRendered } from './cache-transfer.ts';
+import { blankInstances, getReplica, matchRendered, sendRendered } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
 import { itemKey, keepScalars, shouldThrow, type Emission } from './emission.ts';
 
@@ -86,14 +86,16 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   // The ref is usually a node of the parent query's store, so what this memo reads is what it depends on: the identity
   // touches only the two ref keys, while the content is read deeply. That is the right grain for a keyless ref, whose
   // only update channel is the parent handing down new content.
-  const currentKey = createMemo(() => {
+  const readKey = (readContent: (ref: object) => unknown) => {
     const ref = fragmentRef();
-    return ref == null ? null : computeObserverKey(fragment, readRefIdentity(ref, fragment.name) ?? ref);
-  });
+    return ref == null ? null : computeObserverKey(fragment, readRefIdentity(ref, fragment.name) ?? readContent(ref));
+  };
+  const currentKey = createMemo(() => readKey((ref) => ref));
 
-  const result = createMemo<Emission<unknown>>(() => {
-    const key = currentKey();
+  // Not tracked, as `currentKey` tells about every change.
+  const readRenderedKey = () => untrack(() => readKey(blankInstances));
 
+  const follow = (key: string | null): Emission<unknown> | AsyncIterable<Emission<unknown>> => {
     // Nothing else that the ref or the options read may run this again, as that would replace a subscription that is
     // still right. The client reads the ref itself, too.
     const execute = (source: Client, next: (operationResult: OperationResult) => void) =>
@@ -126,7 +128,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     };
 
     if (isServer) {
-      sendRendered(id, key);
+      sendRendered(id, readRenderedKey());
       // Solid serializes what comes from a source, but not a plain value.
       return read(client);
     }
@@ -134,7 +136,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
     // Solid does not compare the markup with the data, so only a change after hydration updates it. Thus what the server
     // rendered hydrates with what the server sent, and anything else arrives after that: what the browser holds by
     // now, and all of it if the ref has changed.
-    const isSame = matchRendered(id, key);
+    const isSame = matchRendered(id, readRenderedKey);
     const replica = isSame ? getReplica(client) : undefined;
     const first = read(replica ?? client);
 
@@ -161,11 +163,25 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
         pass();
       });
     });
+  };
+
+  // Once something that a failed memo depends on has loaded again and turns out the same, Solid drops the error without
+  // running the memo again. So what can fail is created anew for each key, and depends on nothing that loads.
+  const current = createMemo(() => {
+    const key = currentKey();
+    const result = createMemo(() => follow(key));
+    const check = createMemo(() => {
+      const emission = result();
+      if (shouldThrow(emission)) throw emission.error!;
+    });
+    return { result, check };
   });
 
   const store = createProjection<{ data: unknown }>(
     () => {
-      const emission = result();
+      const emission = current().result();
+      // `check` alone is not enough. What reads the data depends on the ref, too, through this store, and so loses the
+      // error in the same way. If the store has failed as well, it runs again after that, and finds `check`.
       if (shouldThrow(emission)) throw emission.error!;
 
       const { data } = emission;
@@ -178,10 +194,15 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
 
   return {
     get data() {
-      return store.data;
+      // Before `check`, so that whatever reads the data depends on the store even if `check` throws. In the other order,
+      // the server would also discard that part of the page if the store is still pending.
+      const { data } = store;
+      // The store alone is not enough, as it loses its error in the way described above.
+      current().check();
+      return data;
     },
     get metadata() {
-      return result().metadata;
+      return current().result().metadata;
     },
   };
 }) as unknown as CreateFragmentFn;

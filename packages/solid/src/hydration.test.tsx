@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flush } from 'solid-js';
-import type { Client, Exchange, OperationResult } from '@mearie/core';
+import type { Client, Exchange, FetchPolicy, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
   cacheExchange,
@@ -11,9 +10,17 @@ import {
 } from '@mearie/core';
 import { fromValue, makeSubject, merge, pipe, tap } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
-import { answerUser, balances, caught, controls, type FixtureName } from './ssr-fixtures.tsx';
+import {
+  answerPrice,
+  answerUser,
+  balances,
+  caught,
+  controls,
+  type FixtureName,
+  priceFallbacks,
+} from './ssr-fixtures.tsx';
 import { openPage, renderOnServer } from './ssr-harness.ts';
-import { GetUser, GetUserCard, LikeUser, Money } from './test-schema.ts';
+import { GetPrice, GetUser, GetUserCard, LikeUser, Money } from './test-schema.ts';
 import { createTestClient, makeResult, tick } from './test-utils.tsx';
 
 type Options = Parameters<typeof createTestClient>[0];
@@ -477,6 +484,65 @@ describe('after hydration', () => {
     expect(page.render.chunks.join('').match(/Name of x/g)).toHaveLength(2);
   });
 
+  describe('with a ref that holds class scalars itself', () => {
+    const hour = () => new Date('2026-12-30T08:00:00Z').getHours();
+
+    const zone = process.env.TZ;
+
+    afterEach(() => {
+      vi.stubEnv('TZ', zone);
+    });
+
+    it.each(['zoned price', 'utc price', 'plain price', 'date price'] as const)(
+      'hydrates in place although the browser is in another time zone: %s',
+      async (fixture) => {
+        vi.stubEnv('TZ', 'UTC');
+        expect(hour()).toBe(8);
+        const page = await open(fixture);
+        await page.feedAll();
+        const serverNodes = [...document.querySelectorAll('p')];
+        const serverText = document.body.textContent;
+
+        vi.stubEnv('TZ', 'Asia/Seoul');
+        expect(hour()).toBe(17);
+        priceFallbacks.count = 0;
+        const { client, requests } = createBrowserClient();
+        const root = page.hydrate(client);
+        await tick();
+        await tick();
+
+        expect(root.textContent).toBe(serverText);
+        expect(root.textContent).toBe(`Price5 at ${Date.UTC(2026, 11, 30, 8)}slow likes: 7`);
+        expect([...root.querySelectorAll('p')]).toEqual(serverNodes);
+        expect(priceFallbacks.count).toBe(0);
+        expect(requests).toEqual([]);
+      },
+    );
+
+    const time = Date.UTC(2026, 11, 30, 8);
+
+    it.each([
+      ['a plain field changed', 'zoned price', 'zoned', 6, `6 at ${time}`],
+      ['the server had no time', 'price without times', 'zoned', 5, `5 at ${time}`],
+      ['the browser has no time', 'zoned price', null, 5, '5 at null'],
+    ] as const)('notices a change before hydration: %s', async (_name, fixture, kind, amount, text) => {
+      const page = await open(fixture);
+      const { client } = createBrowserClient({ resolve: (operation) => answerPrice(operation, kind, { amount }) });
+      const root = page.hydrate(client);
+      while (!root.textContent.includes('[price]') && (await page.feedNext()));
+
+      await client.query(GetPrice, { id: 'x' }, { fetchPolicy: 'network-only' });
+      await tick();
+      expect(root.textContent).toBe('Price[price]');
+
+      await expectReports([/^Hydration key miss/], async () => {
+        await page.feedAll();
+        await tick();
+      });
+      expect(root.querySelector('p')!.textContent).toBe(text);
+    });
+  });
+
   it.each(['late card', 'late cards'] as const)('hydrates a late fragment in place: %s', async (fixture) => {
     const page = await open(fixture);
     await page.feedAll();
@@ -756,12 +822,33 @@ describe('mutations', () => {
     expect(requests).toEqual([]);
 
     const promise = controls.like();
-    flush();
+    await Promise.resolve();
     expect(root.textContent).toBe('Name of x likes: 7 liking');
 
     await promise;
     await tick();
     expect(root.textContent).toBe('Name of x likes: 8');
+    expect(requests).toEqual(['LikeUser:{"id":"x"}']);
+  });
+
+  it('hydrates a component whose body calls a mutation', async () => {
+    const page = await open('mutation on creation');
+    await page.feedAll();
+    const serverNode = document.querySelector('p');
+    expect(serverNode!.textContent).toBe('Name of x likes: 7');
+
+    const answer = Promise.withResolvers<void>();
+    const { client, requests } = createBrowserClient({
+      resolve: (operation) => answer.promise.then(() => answerUser(operation, { likes: 8 })),
+    });
+    const root = page.hydrate(client);
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 7 liking');
+
+    answer.resolve();
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 8');
+    expect(root.querySelector('p')).toBe(serverNode);
     expect(requests).toEqual(['LikeUser:{"id":"x"}']);
   });
 });
@@ -848,6 +935,25 @@ describe('server errors', () => {
     expect(requests).toEqual([]);
   });
 
+  it('keeps a server error while an option loads again and turns out the same', async () => {
+    const { requests, root, serverText } = await openFinished('error changing policy');
+    const answer = Promise.withResolvers<FetchPolicy>();
+
+    // Solid waits for a promise that a memo returns, so the option loads like one that comes from an async memo.
+    controls.setFetchPolicy(answer.promise as unknown as FetchPolicy);
+    await tick();
+    expect(root.textContent).toBe(serverText);
+
+    answer.resolve('cache-first');
+    await tick();
+    await tick();
+    expect(root.textContent).toBe(serverText);
+    expect(requests).toEqual([]);
+
+    await controls.refetch();
+    expect(root.textContent).toBe('Name of x');
+  });
+
   it.each(['error cache-and-network', 'error network-only', 'error without cache'] as const)(
     'requests once after a server error for policies that request after hydration: %s',
     async (fixture) => {
@@ -915,6 +1021,29 @@ describe('server errors', () => {
     await client.query(GetUserCard, { id: 'x' }, { fetchPolicy: 'network-only' });
     await tick();
     expect(root.textContent).toBe('Repaired likes: 7');
+  });
+
+  it.each([
+    ['missing data', 'error loading ref', 'gone', 'unexpected: Error: Fragment data not found'],
+    ['a violation', 'error required loading ref', 'x', "failed: 1 error(s) occurred, Required field '.name' is null"],
+  ] as const)('keeps an error from the server while the ref loads again: %s', async (_name, fixture, id, text) => {
+    const { render, serverText, client, requests, root } = await openFinished(fixture);
+    expect(serverText).toBe(text);
+    expect(render.errors).toEqual([text.replace('unexpected: ', '')]);
+    expect(root.textContent).toBe(text);
+
+    for (let round = 0; round < 2; round += 1) {
+      controls.reload();
+      await tick();
+      await tick();
+      expect(root.textContent).toBe(text);
+    }
+    expect(requests).toEqual([]);
+
+    await client.query(GetUserCard, { id }, { fetchPolicy: 'network-only' });
+    controls.reset();
+    await tick();
+    expect(root.textContent).toBe(`Name of ${id}`);
   });
 
   it('replaces a @required violation from the server with what the browser held before hydration', async () => {

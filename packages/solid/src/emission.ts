@@ -121,6 +121,17 @@ export const shouldThrow = (emission: Emission<unknown>): boolean =>
 export const itemKey = (item: { id?: string | number | null; __typename?: string }): string | undefined =>
   item.id === undefined || item.id === null ? undefined : `${item.__typename ?? ''}:${item.id}`;
 
+/**
+ * Tells an object that is part of the data from a custom scalar that is a class instance.
+ * @internal
+ * @param value - The object, which is not a list.
+ * @returns Whether it is a plain object.
+ */
+export const isPlainObject = (value: object): boolean => {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
 const visited = new WeakSet<object>();
 
 /**
@@ -133,8 +144,7 @@ export const keepScalars = (value: unknown): void => {
   if (typeof value !== 'object' || value === null || visited.has(value)) return;
   visited.add(value);
 
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if (Array.isArray(value) || prototype === Object.prototype || prototype === null) {
+  if (Array.isArray(value) || isPlainObject(value)) {
     for (const item of Object.values(value)) keepScalars(item);
   } else {
     markRaw(value);

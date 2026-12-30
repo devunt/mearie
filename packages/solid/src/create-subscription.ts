@@ -51,19 +51,14 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
   // subscription.
   let last: Emission<Data> | undefined;
 
-  /** The last failure that `reset` of `<Errored>` was called for. */
-  let dismissed: Emission<Data> | undefined;
-  const isFailure = (emission: Emission<Data>): boolean => shouldThrow(emission) && emission !== dismissed;
-
   const result = createMemo<Emission<Data>>(() => {
     const { key, variables: current } = request();
     const isSkipped = skip();
     const currentOptions = readOptions();
 
     // An emission that throws is not kept, as it would bring back the error boundary that this change has just closed.
-    // Nor is the event before a violation of `@required`, as it is out of date.
     const shown: Emission<Data> =
-      last?.key === key && !isFailure(last) ? last : { key, data: undefined, error: undefined, metadata: undefined };
+      last?.key === key && !shouldThrow(last) ? last : { key, data: undefined, error: undefined, metadata: undefined };
 
     // Solid serializes what comes from a source into the page, but not a plain value.
     if (isServer || isSkipped) return shown;
@@ -85,6 +80,11 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
           subscribe({
             next: (operationResult) => {
               state = reduceObserverResult(state, key, operationResult);
+              if (shouldThrow(state.emission!)) {
+                // The event before a violation of `@required` is out of date.
+                state = acceptResult(state, { ...state.emission!, data: undefined });
+              }
+
               const emission = state.emission!;
               last = emission;
               next(emission);
@@ -127,21 +127,19 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
   // An event replaces the data as a whole, so there is no store, which would rewrite events that the app has kept.
   const view = createMemo<Accessor<Data | undefined>>(() => {
     const emission = result();
-    if (!isFailure(emission)) return () => emission.data;
+    if (!shouldThrow(emission)) return () => emission.data;
 
     // This memo depends on nothing, so only `reset` of `<Errored>` runs it again. Thrown by a memo with dependencies,
     // the error would also be gone once variables that were loading turn out the same.
     let isThrown = false;
-    return createMemo(() => {
-      if (!isThrown) {
-        isThrown = true;
-        throw emission.error!;
-      }
+    return createMemo((): undefined => {
+      if (isThrown) return;
 
-      dismissed = emission;
-      return emission.data;
+      isThrown = true;
+      throw emission.error!;
     });
   });
+  // Not in one memo with the above, which `reset` would run again, too, so that the error would be thrown again.
   const data = createMemo(() => view()());
   const metadata = createMemo(() => result().metadata);
 

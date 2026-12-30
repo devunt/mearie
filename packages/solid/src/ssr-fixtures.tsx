@@ -62,6 +62,8 @@ export const controls: {
   setId: (id: string) => void;
   /** Removes or adds the component. */
   setMounted: (isMounted: boolean) => void;
+  /** Puts a component with a query for this id in the place of another one. */
+  replaceWith: (id: Promise<string>) => void;
   /** Opens or closes the tab. */
   setOpen: (isOpen: boolean) => void;
   setSkip: (skip: boolean) => void;
@@ -73,6 +75,7 @@ export const controls: {
   setFetchPolicy: () => {},
   setId: () => {},
   setMounted: () => {},
+  replaceWith: () => {},
   setOpen: () => {},
   setSkip: () => {},
 };
@@ -433,6 +436,43 @@ const NextUserTab = (props: { isOpen?: boolean }) => {
   );
 };
 
+const UnreadUser = () => {
+  createQuery(GetUser, () => ({ id: 'x' }));
+
+  return <b>unread</b>;
+};
+
+/** Its boundary is inside, so that it takes the place of another component before it has its data. */
+const NewLikes = (props: { id: string }) => {
+  const query = createQuery(GetUserLikes, () => ({ id: props.id }));
+
+  return (
+    <Boundary name="new">
+      <p>{`${query.data.user?.id} likes: ${query.data.user?.likes}`}</p>
+    </Boundary>
+  );
+};
+
+/** Solid gives the queries of both components the same id, as one takes the place of the other. */
+const Replaced = () => {
+  const [next, setNext] = createSignal<Promise<string>>();
+  controls.replaceWith = (id) => void setNext(() => id);
+  const id = createMemo(() => next() ?? '');
+
+  return (
+    <Show when={next()} fallback={<UnreadUser />}>
+      <NewLikes id={id()} />
+    </Show>
+  );
+};
+
+/** Goes on hydrating until the server has the likes. */
+const SlowLikes = () => (
+  <Boundary name="b">
+    <Likes id="slow" />
+  </Boundary>
+);
+
 const tab = (Content: () => JSX.Element, rest?: Partial<Fixture>): Fixture => ({
   App: (props) => {
     const [isMounted, setMounted] = createSignal(true);
@@ -752,7 +792,6 @@ export const fixtures = {
   tab: tab(() => <UserTab />),
   'tab cache-and-network': tab(() => <UserTab fetchPolicy="cache-and-network" />),
   'tab network-only': tab(() => <UserTab fetchPolicy="network-only" />),
-  'tab dedup': tab(() => <UserTab />, { exchanges: (http) => [dedupExchange(), cacheExchange(), http] }),
   'tab without cache': tab(() => <LikesTab />, { steps: [['GetUserLikes:x']], exchanges: withoutCache }),
   'tab two users': tab(() => <TwoUsersTab />, { steps: [['GetUser:x'], ['GetUserLikes:slow']] }),
   // The server does not get to the second query, as nothing reads it there.
@@ -776,6 +815,33 @@ export const fixtures = {
         <Likes id="slow" />
         <UserTab />
       </Boundary>
+    ),
+    { steps: [['GetUserLikes:slow'], ['GetUser:x']] },
+  ),
+  'slow likes and tab': tab(
+    () => (
+      <>
+        <SlowLikes />
+        <UserTab />
+      </>
+    ),
+    { steps: [['GetUserLikes:slow'], ['GetUser:x']] },
+  ),
+  'slow likes and tab waterfall': tab(
+    () => (
+      <>
+        <SlowLikes />
+        <NextUserTab isOpen />
+      </>
+    ),
+    { steps: [['GetUser:x'], ['GetUserLikes:slow'], ['GetUserLikes:x-next']] },
+  ),
+  'slow likes and replaced query': tab(
+    () => (
+      <>
+        <Replaced />
+        <SlowLikes />
+      </>
     ),
     { steps: [['GetUserLikes:slow'], ['GetUser:x']] },
   ),

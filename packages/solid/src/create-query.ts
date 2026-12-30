@@ -186,9 +186,9 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
    * Takes the tag that the server has yet to send. Solid ends hydration once no `<Loading>` waits, and then runs
    * `result` for real, even if the server is still loading a query that nothing on the page reads.
    */
-  const takeServed = (): Promise<Tag> | undefined => {
+  const takeServed = (): Promise<Tag | null> | undefined => {
     // Solid keeps the value of a memo under the id of that memo.
-    const served = takeHydrationValue<Tag>(getOwner()!.id!);
+    const served = takeHydrationValue<Tag | null>(getOwner()!.id!);
     if (served?.status === 'pending') return served.promise;
     return served?.status === 'resolved' ? Promise.resolve(served.value) : undefined;
   };
@@ -220,7 +220,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
     const policy = getFetchPolicy(currentOptions);
     const owner = getOwner();
-    const served = isHydrated && !previous && key === servedKey ? takeServed() : undefined;
+    const served = isHydrated && !previous && !refetch && key === servedKey ? takeServed() : undefined;
 
     return from<Emission<Data> | Tag>((next, fail) => {
       let state = initObserverState<Data>();
@@ -287,7 +287,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         // It is rejected when the response is cut off.
         served
           .then((tag) => {
-            if (tag.key === key) {
+            if (tag?.key === key) {
               const emission = toEmission(tag);
               if (emission) state = acceptResult(state, emission);
               next(tag);

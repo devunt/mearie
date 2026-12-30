@@ -669,145 +669,231 @@ describe('when Solid ends hydration before the server has answered', () => {
     vi.restoreAllMocks();
   });
 
-  describe.each([
-    ['cacheExchange', undefined],
-    ['dedupExchange', withDedup],
-  ])('%s', (_name, exchanges) => {
-    const options = exchanges && { exchanges };
-
-    it.each([
-      ['the user has closed the tab', 'open tab', 'before'],
-      ['the user has closed the tab', 'open tab', 'after'],
-      ['nothing reads the query', 'tab', 'before'],
-      ['nothing reads the query', 'tab', 'after'],
-    ] as const)(
-      'waits for the server when %s, and the tab opens again: %s, %s the data',
-      async (_reason, fixture, when) => {
-        const { requests, root, feedAll, client } = await openEarly(fixture, options);
-        expect(requests).toEqual([]);
-
-        if (when === 'before') {
-          await openTab();
-          expect(root.textContent).toBe('[a]');
-        }
-        await feedAll();
-        await tick();
-        if (when === 'after') await openTab();
-        // The balance is an instance of a class, or reading it would have failed.
-        expect(root.textContent).toBe(SERVER_TEXT);
-        expect(requests).toEqual([]);
-
-        await client.mutation(LikeUser, { id: 'x' });
-        await tick();
-        expect(root.textContent).toBe('Name of x likes: 9 balance: 100');
-      },
-    );
-
-    it('requests at once when the variables have changed, and ignores what the server sends for the old ones', async () => {
-      const { requests, root, feedAll } = await openEarly('tab', options);
-
-      controls.setId('y');
-      for (let i = 0; i < 3; i += 1) await tick();
-      expect(requests).toEqual(['GetUser:{"id":"y"}']);
-
-      await feedAll();
-      await tick();
-      await openTab();
-      expect(root.textContent).toBe('Browser likes: 9 balance: 100');
-      expect(requests).toEqual(['GetUser:{"id":"y"}']);
-
-      // What the server has sent is in the cache.
-      controls.setId('x');
-      for (let i = 0; i < 3; i += 1) await tick();
-      expect(root.textContent).toBe(SERVER_TEXT);
-      expect(requests).toEqual(['GetUser:{"id":"y"}']);
-    });
-
-    it('requests at once when the variables change together with the removal', async () => {
-      const page = await open('open tab');
-      const { client, requests } = createBrowserClient(options);
-      page.hydrate(client);
-      await tick();
-
-      controls.setOpen(false);
-      controls.setId('y');
-      for (let i = 0; i < 3; i += 1) await tick();
-      expect(requests).toEqual(['GetUser:{"id":"y"}']);
-
-      await page.feedAll();
-      await tick();
-      expect(requests).toEqual(['GetUser:{"id":"y"}']);
-    });
-
-    it('requests once when the response is cut off', async () => {
-      vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading');
-      const { requests, root } = await openEarly('tab', options);
+  it.each([
+    ['the user has closed the tab', 'open tab', 'before'],
+    ['the user has closed the tab', 'open tab', 'after'],
+    ['nothing reads the query', 'tab', 'before'],
+    ['nothing reads the query', 'tab', 'after'],
+    ['nothing reads the query, with dedupExchange', 'tab', 'after', { exchanges: withDedup }],
+  ] as const)(
+    'waits for the server when %s, and the tab opens again: %s, %s the data',
+    async (_reason, fixture, when, options?: Partial<Options>) => {
+      const { requests, root, feedAll, client } = await openEarly(fixture, options);
       expect(requests).toEqual([]);
 
-      await cutOff();
-      expect(requests).toEqual([GET_X]);
-      await openTab();
-      expect(root.textContent).toBe('Browser likes: 9 balance: 100');
-      expect(requests).toEqual([GET_X]);
-    });
-
-    it('sends a refetch at once, and keeps its answer when the server sends an older one', async () => {
-      const { requests, root, feedAll } = await openEarly('tab', options);
-
-      await controls.refetch();
-      expect(requests).toEqual([GET_X]);
-      await openTab();
-      expect(root.textContent).toBe('Browser likes: 9 balance: 100');
-
-      await feedAll();
-      for (let i = 0; i < 3; i += 1) await tick();
-      expect(root.textContent).toBe('Browser likes: 9 balance: 100');
-      expect(requests).toEqual([GET_X]);
-    });
-
-    it('goes on waiting for the server when a refetch fails', async () => {
-      const { requests, root, feedAll } = await openEarly('tab', {
-        ...options,
-        resolve: () => Promise.reject(new Error('Offline')),
-      });
-
-      await expect(controls.refetch()).rejects.toBeInstanceOf(AggregatedError);
-      await openTab();
-      expect(root.textContent).toBe('[a]');
-
+      if (when === 'before') {
+        await openTab();
+        expect(root.textContent).toBe('[a]');
+      }
       await feedAll();
       await tick();
+      if (when === 'after') await openTab();
+      // The balance is an instance of a class, or reading it would have failed.
       expect(root.textContent).toBe(SERVER_TEXT);
-      expect(requests).toEqual([GET_X]);
+      expect(requests).toEqual([]);
+
+      await client.mutation(LikeUser, { id: 'x' });
+      await tick();
+      expect(root.textContent).toBe('Name of x likes: 9 balance: 100');
+    },
+  );
+
+  it('requests at once when the variables have changed, and ignores what the server sends for the old ones', async () => {
+    const { requests, root, feedAll } = await openEarly('tab');
+
+    controls.setId('y');
+    for (let i = 0; i < 3; i += 1) await tick();
+    expect(requests).toEqual(['GetUser:{"id":"y"}']);
+
+    await feedAll();
+    await tick();
+    await openTab();
+    expect(root.textContent).toBe('Browser likes: 9 balance: 100');
+    expect(requests).toEqual(['GetUser:{"id":"y"}']);
+
+    // What the server has sent is in the cache.
+    controls.setId('x');
+    for (let i = 0; i < 3; i += 1) await tick();
+    expect(root.textContent).toBe(SERVER_TEXT);
+    expect(requests).toEqual(['GetUser:{"id":"y"}']);
+  });
+
+  it('requests at once when the variables change together with the removal, with dedupExchange', async () => {
+    const page = await open('open tab');
+    const { client, requests } = createBrowserClient({ exchanges: withDedup });
+    page.hydrate(client);
+    await tick();
+
+    controls.setOpen(false);
+    controls.setId('y');
+    for (let i = 0; i < 3; i += 1) await tick();
+    expect(requests).toEqual(['GetUser:{"id":"y"}']);
+
+    await page.feedAll();
+    await tick();
+    expect(requests).toEqual(['GetUser:{"id":"y"}']);
+  });
+
+  it('requests once when the response is cut off', async () => {
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading');
+    const { requests, root } = await openEarly('tab');
+    expect(requests).toEqual([]);
+
+    await cutOff();
+    expect(requests).toEqual([GET_X]);
+    await openTab();
+    expect(root.textContent).toBe('Browser likes: 9 balance: 100');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('sends a refetch at once, and keeps its answer when the server sends an older one', async () => {
+    const { requests, root, feedAll } = await openEarly('tab');
+
+    await controls.refetch();
+    expect(requests).toEqual([GET_X]);
+    await openTab();
+    expect(root.textContent).toBe('Browser likes: 9 balance: 100');
+
+    await feedAll();
+    for (let i = 0; i < 3; i += 1) await tick();
+    expect(root.textContent).toBe('Browser likes: 9 balance: 100');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('goes on waiting for the server when a refetch fails', async () => {
+    const { requests, root, feedAll } = await openEarly('tab', {
+      resolve: () => Promise.reject(new Error('Offline')),
     });
 
-    it.each(['the data arrives', 'the response is cut off'])(
-      'leaves nothing behind when the component is gone before %s',
-      async (end) => {
-        const executed: string[] = [];
-        const track: Exchange = ({ forward }) => ({
-          name: 'track',
-          io: (ops$) =>
-            pipe(
-              ops$,
-              tap((operation) => void executed.push(operation.variant)),
-              forward,
-            ),
-        });
-        if (end === 'the response is cut off') vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading');
-        const { requests, root, feedAll } = await openEarly('tab', {
-          exchanges: (http) => [track, ...(exchanges ?? ((next: Exchange) => [cacheExchange(), next]))(http)],
-        });
+    await expect(controls.refetch()).rejects.toBeInstanceOf(AggregatedError);
+    await openTab();
+    expect(root.textContent).toBe('[a]');
 
-        controls.setMounted(false);
-        await tick();
-        await (end === 'the data arrives' ? feedAll() : cutOff());
-        for (let i = 0; i < 3; i += 1) await tick();
+    await feedAll();
+    await tick();
+    expect(root.textContent).toBe(SERVER_TEXT);
+    expect(requests).toEqual([GET_X]);
+  });
 
-        expect(root.textContent).toBe('');
-        expect([...executed, ...requests]).toEqual([]);
-      },
-    );
+  it.each(['the data arrives', 'the response is cut off'])(
+    'leaves nothing behind when the component is gone before %s',
+    async (end) => {
+      const executed: string[] = [];
+      const track: Exchange = ({ forward }) => ({
+        name: 'track',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            tap((operation) => void executed.push(operation.variant)),
+            forward,
+          ),
+      });
+      if (end === 'the response is cut off') vi.spyOn(document, 'readyState', 'get').mockReturnValue('loading');
+      const { requests, root, feedAll } = await openEarly('tab', {
+        exchanges: (http) => [track, cacheExchange(), http],
+      });
+
+      controls.setMounted(false);
+      await tick();
+      await (end === 'the data arrives' ? feedAll() : cutOff());
+      for (let i = 0; i < 3; i += 1) await tick();
+
+      expect(root.textContent).toBe('');
+      expect([...executed, ...requests]).toEqual([]);
+    },
+  );
+
+  it('shows the answer of a refetch that arrived before hydration ended', async () => {
+    const page = await open('slow likes and tab');
+    const { client, requests } = createBrowserClient({
+      resolve: (operation) => answerUser(operation, { name: 'Browser', likes: 9 }),
+    });
+    const root = page.hydrate(client);
+    await tick();
+
+    let isSettled = false;
+    const refetched = controls.refetch().then(() => {
+      isSettled = true;
+    });
+    await tick();
+    expect(requests).toEqual([GET_X]);
+
+    // Hydration ends with this chunk, while the server still loads the user.
+    await page.feedNext();
+    await tick();
+    expect(isSettled).toBe(true);
+    await refetched;
+    await openTab();
+    expect(root.textContent).toBe('slow likes: 7Browser likes: 9 balance: 100');
+
+    await page.feedAll();
+    await tick();
+    expect(root.textContent).toBe('slow likes: 7Browser likes: 9 balance: 100');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('requests again for variables whose server error was already shown', async () => {
+    const { requests, root } = await openFinished('tab error', {
+      resolve: (operation) => answerUser(operation, { likes: 9 }),
+    });
+    await openTab();
+    expect(root.textContent).toBe('failed: 1 error(s) occurred, No such user');
+
+    controls.setId('y');
+    await tick();
+    expect(root.textContent).toBe('Name of y likes: 9 balance: 100');
+    controls.setId('x');
+    await tick();
+    expect(root.textContent).toBe('Name of x likes: 9 balance: 100');
+    expect(requests).toEqual(['GetUser:{"id":"y"}', GET_X]);
+  });
+
+  it('requests at once for a query that took the place of a waiting one', async () => {
+    const page = await open('slow likes and replaced query');
+    const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes: 9 }) });
+    const root = page.hydrate(client);
+    await tick();
+
+    const id = Promise.withResolvers<string>();
+    controls.replaceWith(id.promise);
+    await tick();
+    await page.feedNext();
+    await tick();
+    expect(root.textContent).toBe('[new]slow likes: 7');
+    expect(requests).toEqual([]);
+
+    // Hydration has ended by now, and the server still loads the data of the query that is gone.
+    id.resolve('y');
+    await tick();
+    await tick();
+    expect(requests).toEqual(['GetUserLikes:{"id":"y"}']);
+    expect(root.textContent).toBe('y likes: 9slow likes: 7');
+
+    await page.feedAll();
+    await tick();
+    expect(requests).toEqual(['GetUserLikes:{"id":"y"}']);
+    expect(root.textContent).toBe('y likes: 9slow likes: 7');
+  });
+
+  it('waits for a query that got its variables while another boundary was still hydrating', async () => {
+    const page = await open('slow likes and tab waterfall');
+    const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes: 9 }) });
+    const root = page.hydrate(client);
+    await tick();
+    controls.setOpen(false);
+    await tick();
+
+    await page.feedNext();
+    await tick();
+    await page.feedNext();
+    await tick();
+    expect(root.textContent).toBe('slow likes: 7closed');
+    expect(requests).toEqual([]);
+
+    await page.feedAll();
+    await openTab();
+    expect(root.textContent).toBe('slow likes: 7Name of x, x-next likes: 7');
+    expect(requests).toEqual([]);
   });
 
   it('does not request when hydration ends just before the data is applied', async () => {

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { act } from 'react';
-import type { Client, FragmentRefs, OperationResult } from '@mearie/core';
-import { fromValue, makeSubject } from '@mearie/core/stream';
+import type { Client, Exchange, FragmentRefs, OperationResult } from '@mearie/core';
+import { cacheExchange, createClient } from '@mearie/core';
+import { fromValue, makeSubject, pipe, subscribe } from '@mearie/core/stream';
 import type { Sink, Subscription } from '@mearie/core/stream';
 import { useFragment } from './use-fragment.ts';
 import { createMockClient, renderHook, renderHookWithProps, mockFragment, makeResult } from './test-utils.ts';
@@ -390,6 +391,46 @@ describe('useFragment ref transitions', () => {
     rerender({ id: 'none' });
 
     expect(result.current.data).toBeNull();
+    unmount();
+  });
+
+  it('should stay null while an item of the list is not in the cache, and then show all items', () => {
+    const { source, next } = makeSubject<OperationResult>();
+    const server: Exchange = () => ({ name: 'server', io: () => source });
+    const client = createClient({
+      schema: { entities: { User: { keyFields: ['id'] } }, inputs: {}, scalars: {} },
+      exchanges: [cacheExchange(), server],
+    });
+    pipe(
+      client.executeSubscription({ kind: 'subscription', name: 'Users', body: '', selections: [] }, {}),
+      subscribe({}),
+    );
+    const selections = ['__typename', 'id', 'name'].map((name) => ({ kind: 'Field' as const, name, type: 'String' }));
+    const write = (...users: { id: string; name: string }[]) =>
+      next({
+        operation: client.createOperation({
+          kind: 'mutation',
+          name: 'Write',
+          body: '',
+          selections: [{ kind: 'Field', name: 'users', type: 'User', array: true, selections }],
+        }),
+        data: { users: users.map((user) => ({ __typename: 'User', ...user })) },
+        errors: [],
+      });
+    write({ id: '1', name: 'Ann' });
+    const fragment = { kind: 'fragment' as const, name: 'Card', body: '', selections };
+    const refs = ['1', '2'].map((id) => ({ [FragmentRefKey]: `User:${id}` })) as unknown as FragmentRefs<string>[];
+    const { result, unmount } = renderHook(() => useFragment(fragment, refs), client);
+    expect(result.current.data).toBeNull();
+
+    act(() => write({ id: '1', name: 'Anna' }));
+    expect(result.current.data).toBeNull();
+
+    act(() => write({ id: '1', name: 'Anna' }, { id: '2', name: 'Bob' }));
+    expect(result.current.data).toEqual([
+      { __typename: 'User', id: '1', name: 'Anna' },
+      { __typename: 'User', id: '2', name: 'Bob' },
+    ]);
     unmount();
   });
 });

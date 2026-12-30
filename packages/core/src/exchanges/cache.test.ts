@@ -4074,28 +4074,34 @@ describe('cacheExchange', () => {
       expect(second.data).toEqual({ users: list('User', '1', '2') });
     });
 
-    it('should send all data once a query is complete that a callback made incomplete during its first result', async () => {
-      const { testClient, answer, write } = createServer();
-      const nameless = { __typename: 'User', id: '2' };
-      const named = (id: string) => ({ __typename: 'User', id, name: `Name ${id}` });
-      const name: Selection = { kind: 'Field', name: 'name', type: 'String' };
-      const version: Selection = { kind: 'Field', name: 'version', type: 'String' };
-      let replaced = true;
-      watch(testClient.executeQuery(query('First', users()), {}), () => {
-        if (replaced) return;
-        replaced = true;
-        write([users()], { users: [...list('User', '1'), nameless] });
+    it('should keep a fragment list up to date that a callback invalidates before it gets its missing item', async () => {
+      const { testClient, write } = createServer();
+      const user = (id: string, ...postIds: string[]) => ({ __typename: 'User', id, posts: list('Post', ...postIds) });
+      const fragment: Artifact<'fragment'> = {
+        kind: 'fragment',
+        name: 'UserPosts',
+        body: '',
+        selections: [...key, posts],
+      };
+      const refs = (...ids: string[]) =>
+        ids.map((id) => ({ __fragmentRef: `User:${id}` })) as unknown as FragmentRefs<'UserPosts'>[];
+      let invalidated = true;
+      watch(testClient.executeFragment(fragment, refs('2')), () => {
+        if (invalidated) return;
+        invalidated = true;
+        testClient.extension('cache').invalidate({ __typename: 'User', id: '1' });
       });
-      const second = watch(testClient.executeQuery(query('Second', version, users(name)), {}));
+      write([users(posts)], { users: [user('1', '1')] });
+      const items = watch(testClient.executeFragment(fragment, refs('1', '2')));
       await Promise.resolve();
-      answer('First', { users: [] });
+      expect(items.data).toBeNull();
 
-      replaced = false;
-      answer('Second', { version: '1', users: [named('1')] });
-      expect(second.data).toBeUndefined();
-      write([users(name)], { users: [named('1'), named('2')] });
+      invalidated = false;
+      write([users(posts)], { users: [user('1', '1'), user('2', '1')] });
+      expect(items.data).toEqual([user('1', '1'), user('2', '1')]);
+      write([users(posts)], { users: [user('1', '1'), user('2', '1', '3')] });
 
-      expect(second.data).toEqual({ version: '1', users: [named('1'), named('2')] });
+      expect(items.data).toEqual([user('1', '1'), user('2', '1', '3')]);
     });
 
     it('should not apply a change twice to a fragment list if a callback invalidates one of its items', async () => {
@@ -4226,6 +4232,7 @@ describe('cacheExchange', () => {
       };
 
       return {
+        cacheClient,
         mutate,
         succeed: (name: string, data: object) => reply(name, { data }),
         fail: (name: string) => reply(name, { errors: [new GraphQLError('Not allowed')] }),
@@ -4473,6 +4480,88 @@ describe('cacheExchange', () => {
       succeed('SwitchUser', { user: userData('1'), me: userData('1', { name: 'Anna' }) });
 
       expect(seen.at(-1)).toEqual(shown({ user: userData('1', { name: 'Anna' }) }));
+    });
+
+    describe('a fragment list with an item that the cache does not have', () => {
+      const card = [
+        field('__typename'),
+        field('id'),
+        field('name'),
+        field('friends', [field('__typename'), field('id')]),
+      ];
+      const spread: Selection = { kind: 'FragmentSpread', name: 'Card', selections: card };
+      const users = [field('users', [field('__typename'), field('id'), spread], 'User')];
+      const person = (id: string, name: string, ...friends: string[]) =>
+        userData(id, { name, friends: friends.map((friend) => userData(friend)) });
+
+      /** The mutation has failed, and the list mounts while the query still shows the rejected item. */
+      const mountList = () => {
+        const context = setup();
+        context.write(users, { users: [person('1', 'Ann')] });
+        const seen = context.observe('GetUsers', users);
+        context.mutate('AddUser', users, { users: [person('1', 'Ann'), person('2', 'Rejected')] });
+        context.fail('AddUser');
+
+        const refs = [{ __fragmentRef: 'User:1' }, { __fragmentRef: 'User:2' }] as unknown as FragmentRefs<'Card'>[];
+        const list: unknown[] = [];
+        const sent: string[] = [];
+        pipe(
+          context.cacheClient.executeFragment({ kind: 'fragment', name: 'Card', body: '', selections: card }, refs),
+          subscribe({
+            next: ({ data, metadata }) => {
+              const patches = metadata?.cache?.patches;
+              sent.push(patches ? 'patches' : 'data');
+              list.push(patches ? applyPatchesImmutable(list.at(-1), patches) : data);
+            },
+          }),
+        );
+        expect(list).toEqual([null]);
+        return { ...context, seen, list, sent };
+      };
+
+      it('should not send it patches, and update the queries after it', () => {
+        const { write, observe, list } = mountList();
+        const later = observe('Later', [field('users', card, 'User')]);
+
+        write(users, { users: [person('1', 'Anna', '3')] });
+
+        expect(list).toEqual([null]);
+        expect(later.at(-1)).toEqual(shown({ users: [person('1', 'Anna', '3')] }));
+      });
+
+      it('should send it all data once every item is there, and patches after that', () => {
+        const { write, list, sent } = mountList();
+
+        write(users, { users: [person('1', 'Anna', '3')] });
+        write([field('user', card, 'User')], { user: person('2', 'Bob') });
+        expect(list).toEqual([null, [person('1', 'Anna', '3'), person('2', 'Bob')]]);
+
+        write(users, { users: [person('1', 'Anna', '3', '4'), person('2', 'Bob', '5')] });
+        expect(list.at(-1)).toEqual([person('1', 'Anna', '3', '4'), person('2', 'Bob', '5')]);
+        expect(sent).toEqual(['data', 'data', 'patches', 'patches']);
+      });
+
+      it('should not apply a change twice that completes the list', () => {
+        const { write, list } = mountList();
+
+        write(users, { users: [person('2', 'Bob', '5'), person('1', 'Anna', '3')] });
+
+        expect(list.at(-1)).toEqual([person('1', 'Anna', '3'), person('2', 'Bob', '5')]);
+      });
+    });
+
+    it('should not request the data of a query that stops when it hears of the loss', () => {
+      const { cacheClient, mutate, fail, requestsOf } = setup();
+      mutate('SetUser', nameAndEmail, bob('optimistic'));
+      const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections: nameAndEmail };
+      const stop = pipe(
+        cacheClient.executeQuery(query, {}),
+        subscribe({ next: ({ metadata }) => void (metadata?.cache?.stale && stop()) }),
+      );
+
+      fail('SetUser');
+
+      expect(requestsOf('GetUser')).toBe(0);
     });
   });
 });

@@ -171,6 +171,9 @@ export const httpExchange = (options: HttpOptions): Exchange => {
               operation: op,
               signal: controller.signal,
             }).then((result) => {
+              // The operation is torn down, or the controller of a newer request took the place of this one.
+              if (controller.signal.aborted) return null;
+
               inflight.delete(op.key);
               return result;
             }),

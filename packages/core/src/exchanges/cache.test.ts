@@ -3794,4 +3794,67 @@ describe('cacheExchange', () => {
       expect(readColor()).toEqual({ color: 'blue' });
     });
   });
+
+  describe('optimistic update of an object without a key', () => {
+    it('should show the previous data again after the mutation fails', async () => {
+      const selections: Selection[] = [
+        {
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          selections: [
+            { kind: 'Field', name: '__typename', type: 'String' },
+            { kind: 'Field', name: 'id', type: 'ID' },
+            {
+              kind: 'Field',
+              name: 'theme',
+              type: 'Theme',
+              selections: [{ kind: 'Field', name: 'color', type: 'String' }],
+            },
+          ],
+        },
+      ];
+      const query: Artifact<'query'> = { kind: 'query', name: 'GetUser', body: '', selections };
+      const mutation: Artifact<'mutation'> = { kind: 'mutation', name: 'SetTheme', body: '', selections };
+      const dataWith = (color: string) => ({ user: { __typename: 'User', id: '1', theme: { color } } });
+
+      const http: Exchange = () => ({
+        name: 'http',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            filter((op): op is RequestOperation => op.variant === 'request'),
+            mergeMap((op) =>
+              fromPromise(
+                Promise.resolve(
+                  op.artifact.kind === 'mutation'
+                    ? { operation: op, errors: [new GraphQLError('Not allowed')] }
+                    : { operation: op, data: dataWith('red'), errors: [] },
+                ),
+              ),
+            ),
+          ),
+      });
+      const client = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), http] });
+
+      let data: unknown;
+      const seen: unknown[] = [];
+      pipe(
+        client.executeQuery(query, {}),
+        subscribe({
+          next: (result) => {
+            const patches = result.metadata?.cache?.patches;
+            data = patches ? applyPatchesImmutable(data, patches) : result.data;
+            seen.push(data);
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+
+      const metadata = { cache: { optimisticResponse: dataWith('blue') as never } };
+      await expect(client.mutation(mutation, {}, { metadata })).rejects.toThrow();
+
+      expect(seen).toEqual([dataWith('red'), dataWith('blue'), dataWith('red')]);
+    });
+  });
 });

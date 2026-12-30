@@ -7694,4 +7694,193 @@ describe('Cache', () => {
       expect(observed.copied).toEqual({ grid: [[], [userData('8', { name: 'Bob' })]] });
     });
   });
+
+  describe('rollback of an optimistic layer', () => {
+    const field = (name: string, selections?: Selection[], type = 'String'): Selection => ({
+      kind: 'Field',
+      name,
+      type,
+      ...(selections && { selections }),
+    });
+    const user = (...selections: Selection[]) =>
+      createArtifact('query', 'GetUser', [field('user', [field('__typename'), field('id'), ...selections], 'User')]);
+    const userData = (data: Record<string, unknown>) => ({ user: { __typename: 'User', id: '1', ...data } });
+    const theme = (...selections: Selection[]) => field('theme', selections);
+
+    const owner = field('owner', [field('__typename'), field('id'), field('name')], 'User');
+    const everything = user(
+      field('name'),
+      theme(field('color'), field('size'), field('accent', [field('color'), field('size')]), owner),
+      field('shades', [field('color'), field('size')]),
+    );
+    const everythingData = userData({
+      name: 'Alice',
+      theme: {
+        color: 'red',
+        size: 0,
+        accent: { color: 'pink', size: 0 },
+        owner: { __typename: 'User', id: '8', name: 'Owner' },
+      },
+      shades: [
+        { color: 'light red', size: 0 },
+        { color: 'dark red', size: 0 },
+      ],
+    });
+
+    const colorOnly = user(theme(field('color')));
+    const sizeOnly = user(theme(field('size')));
+
+    // Each write gets a number, so that its values differ from those of the other writes.
+    const writes: Record<string, [Artifact<'query'>, (n: number) => Record<string, unknown>]> = {
+      name: [user(field('name')), (n) => userData({ name: `Name ${n}` })],
+      'the same name': [user(field('name')), () => userData({ name: 'Bob' })],
+      color: [colorOnly, (n) => userData({ theme: { color: `color ${n}` } })],
+      'color and size': [
+        user(
+          { kind: 'FragmentSpread', name: 'ThemeColor', selections: [theme(field('color'))] },
+          { kind: 'FragmentSpread', name: 'ThemeSize', selections: [theme(field('size'))] },
+        ),
+        (n) => userData({ theme: { size: n, color: `color ${n}` } }),
+      ],
+      'no theme': [colorOnly, () => userData({ theme: null })],
+      accent: [
+        user(theme(field('accent', [field('color')]))),
+        (n) => userData({ theme: { accent: { color: `${n}` } } }),
+      ],
+      owner: [
+        user(theme(owner)),
+        (n) => userData({ theme: { owner: { __typename: 'User', id: `9${n}`, name: `Owner ${n}` } } }),
+      ],
+      shades: [
+        user(field('shades', [field('color')])),
+        (n) => userData({ shades: Array.from({ length: n + 1 }, (_, i) => ({ color: `shade ${n} ${i}` })) }),
+      ],
+    };
+
+    const bases: Record<string, () => Cache> = {
+      'an empty cache': () => new Cache(schema),
+      'a written cache': () => {
+        const cache = new Cache(schema);
+        cache.writeQuery(everything, {}, everythingData);
+        return cache;
+      },
+      'a hydrated cache': () => {
+        const cache = new Cache(schema);
+        cache.hydrate(bases['a written cache']!().extract());
+        return cache;
+      },
+    };
+
+    // A rollback leaves fields without a value and records without fields, which reads treat as missing.
+    const contents = (cache: Cache): Record<string, unknown> => {
+      const { storage } = cache.extract() as unknown as { storage: Record<string, Record<string, unknown>> };
+      const records = Object.entries(storage).map(([key, record]) => [
+        key,
+        Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)),
+      ]);
+      return Object.fromEntries(records.filter(([, record]) => Object.keys(record as object).length > 0)) as Record<
+        string,
+        unknown
+      >;
+    };
+
+    const permutations = (items: number[]): number[][] =>
+      items.length === 0
+        ? [[]]
+        : items.flatMap((item) => permutations(items.filter((other) => other !== item)).map((rest) => [item, ...rest]));
+
+    it.each(Object.keys(bases))('leaves %s as if the layer had never been written', (base) => {
+      const names = Object.keys(writes);
+      const run = (cache: Cache, sequence: string[], isLayer: (n: number) => boolean, skipped: Set<number>) => {
+        for (const [n, name] of sequence.entries()) {
+          if (skipped.has(n)) continue;
+          const [artifact, data] = writes[name]!;
+          if (isLayer(n)) cache.writeOptimistic(`${n}`, artifact, {}, data(n));
+          else cache.writeQuery(artifact, {}, data(n));
+        }
+        return cache;
+      };
+
+      const failures: string[] = [];
+      for (const sequence of names.flatMap((a) => names.flatMap((b) => names.map((c) => [a, b, c])))) {
+        for (const layers of [[0], [1], [0, 1], [0, 2], [0, 1, 2]]) {
+          for (const order of permutations(layers)) {
+            const cache = run(bases[base]!(), sequence, (n) => layers.includes(n), new Set());
+            const removed = new Set<number>();
+            for (const layer of order) {
+              cache.removeOptimistic(`${layer}`);
+              removed.add(layer);
+              const expected = run(bases[base]!(), sequence, () => false, removed);
+              if (!isEqual(contents(cache), contents(expected))) {
+                failures.push(`${sequence.join(', ')}; layers ${layers.join(',')}; removed ${[...removed].join(',')}`);
+              }
+            }
+          }
+        }
+      }
+
+      expect(failures).toEqual([]);
+    });
+
+    it('restores an object without a key for a subscribed query', () => {
+      const cache = bases['a written cache']!();
+      const listener = vi.fn();
+      const { data } = cache.subscribeQuery(colorOnly, {}, listener);
+
+      cache.writeOptimistic('layer', colorOnly, {}, userData({ theme: { color: 'blue' } }));
+      cache.removeOptimistic('layer');
+
+      expect(data).toEqual(userData({ theme: { color: 'red' } }));
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [{ type: 'set', path: ['user', 'theme'], value: { color: 'blue' } }] }],
+        [{ type: 'patch', patches: [{ type: 'set', path: ['user', 'theme'], value: { color: 'red' } }] }],
+      ]);
+    });
+
+    it.each([
+      ['an object', (value: unknown) => value],
+      ['a list', (value: unknown) => [value]],
+      ['a list of lists', (value: unknown) => [[value]]],
+    ])('gives a query of a hydrated cache the data of %s, not the stored form', (_, wrap) => {
+      const server = new Cache(schema);
+      server.writeQuery(colorOnly, {}, userData({ theme: wrap({ color: 'red' }) }));
+      const cache = new Cache(schema);
+      cache.hydrate(server.extract());
+      const listener = vi.fn();
+      cache.subscribeQuery(colorOnly, {}, listener);
+
+      cache.writeOptimistic('layer', colorOnly, {}, userData({ theme: wrap({ color: 'blue' }) }));
+      cache.removeOptimistic('layer');
+
+      const patch = (color: string) => ({ type: 'set', path: ['user', 'theme'], value: wrap({ color }) });
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [patch('blue')] }],
+        [{ type: 'patch', patches: [patch('red')] }],
+      ]);
+    });
+
+    it('keeps what a later layer wrote to another field of the object', () => {
+      const cache = bases['a written cache']!();
+      const both = user(theme(field('color'), field('size')));
+
+      cache.writeOptimistic('color', colorOnly, {}, userData({ theme: { color: 'blue' } }));
+      cache.writeOptimistic('size', sizeOnly, {}, userData({ theme: { size: 5 } }));
+
+      cache.removeOptimistic('color');
+      expect(cache.readQuery(both, {}).data).toEqual(userData({ theme: { color: 'red', size: 5 } }));
+
+      cache.removeOptimistic('size');
+      expect(cache.readQuery(both, {}).data).toEqual(userData({ theme: { color: 'red', size: 0 } }));
+    });
+
+    it('does not bring back data that was cleared', () => {
+      const cache = bases['a written cache']!();
+      cache.writeOptimistic('layer', user(), {}, { user: { __typename: 'User', id: '2' } });
+
+      cache.clear();
+      cache.removeOptimistic('layer');
+
+      expect(contents(cache)).toEqual({});
+    });
+  });
 });

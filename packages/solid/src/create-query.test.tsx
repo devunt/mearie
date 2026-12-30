@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { batch, createEffect, createSignal } from 'solid-js';
-import type { Artifact, Client, FetchPolicy, OperationResult } from '@mearie/core';
-import { AggregatedError, stringify } from '@mearie/core';
-import { fromValue } from '@mearie/core/stream';
+import type { Artifact, Client, Exchange, FetchPolicy, OperationResult } from '@mearie/core';
+import { AggregatedError, cacheExchange, createClient, stringify } from '@mearie/core';
+import { filter, fromValue, map, pipe } from '@mearie/core/stream';
 import { createQuery } from './create-query.ts';
 import { createMockClient, renderPrimitive, mockQuery, makeResult } from './test-utils.tsx';
 
@@ -553,6 +553,60 @@ describe('createQuery fine-grained reactivity', () => {
     expect(result.current.loading).toBe(true);
     expect(nameRuns).toBe(baseNameRuns + 1);
     expect(otherRuns).toBe(baseOtherRuns + 1);
+    dispose();
+  });
+
+  it('should show the latest data when an effect of another query changes the cache', async () => {
+    const selections: Artifact['selections'] = [
+      {
+        kind: 'Field',
+        name: 'user',
+        type: 'User',
+        selections: ['__typename', 'id', 'unread'].map((name) => ({ kind: 'Field', name, type: 'String' })),
+      },
+    ];
+    const badge: Artifact<'query'> = { ...mockQuery, name: 'Badge', selections };
+    const inbox: Artifact<'query'> = { ...mockQuery, name: 'Inbox', selections };
+    const markAsRead: Artifact<'mutation'> = { kind: 'mutation', name: 'MarkAsRead', body: '', selections };
+
+    let unread = 0;
+    const serverExchange: Exchange = () => ({
+      name: 'server',
+      io: (ops$) =>
+        pipe(
+          ops$,
+          filter((operation) => operation.variant === 'request'),
+          map((operation) => {
+            if (operation.artifact.kind === 'mutation') unread = 0;
+            return { operation, data: { user: { __typename: 'User', id: '1', unread } }, errors: [] };
+          }),
+        ),
+    });
+    const client = createClient({
+      schema: { entities: { User: { keyFields: ['id'] } }, inputs: {}, scalars: {} },
+      exchanges: [cacheExchange(), serverExchange],
+    });
+    await client.query(badge, {});
+
+    const count = (data: unknown) => (data as { user: { unread: number } }).user.unread;
+    const { result, dispose } = renderPrimitive(() => {
+      const first = createQuery(inbox);
+      const second = createQuery(badge);
+      createEffect(() => {
+        if (count(first.data) > 0) void client.mutation(markAsRead, {});
+      });
+      return second;
+    }, client);
+
+    unread = 5;
+    const refreshed = await client.query(
+      { ...badge, name: 'Refresh' },
+      {},
+      { metadata: { cache: { fetchPolicy: 'network-only' } } },
+    );
+
+    expect(count(refreshed)).toBe(5);
+    expect(count(result.current.data)).toBe(0);
     dispose();
   });
 });

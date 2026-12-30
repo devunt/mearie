@@ -7694,4 +7694,193 @@ describe('Cache', () => {
       expect(observed.copied).toEqual({ grid: [[], [userData('8', { name: 'Bob' })]] });
     });
   });
+
+  describe('changes made by a listener', () => {
+    const user = (...names: string[]): Selection => ({
+      kind: 'Field',
+      name: 'user',
+      type: 'User',
+      selections: ['__typename', 'id', ...names].map((name) => ({ kind: 'Field', name, type: 'String' })),
+    });
+    const unread = createArtifact('query', 'GetUnread', [user('unread')]);
+    const userData = (data: Record<string, unknown>) => ({ user: { __typename: 'User', id: '1', ...data } });
+    const setUnread = (cache: Cache, count: number) => cache.writeQuery(unread, {}, userData({ unread: count }));
+
+    const posts = createArtifact('query', 'GetPosts', [
+      {
+        kind: 'Field',
+        name: 'posts',
+        type: 'Post',
+        selections: ['__typename', 'id'].map((name) => ({ kind: 'Field', name, type: 'String' })),
+      },
+    ]);
+    const list = (...ids: string[]) => ({ posts: ids.map((id) => ({ __typename: 'Post', id })) });
+
+    /** Keeps the data of a query as a client does: patches change it, and a stale notification reads it again. */
+    const observe = (cache: Cache, artifact: Artifact<'query'>, onChange?: (data: unknown) => void) => {
+      const { data, unsubscribe } = cache.subscribeQuery(artifact, {}, (notification) => {
+        observed.data =
+          notification.type === 'patch'
+            ? applyPatchesImmutable(observed.data, notification.patches)
+            : cache.readQuery(artifact, {}).data;
+        observed.seen.push(observed.data);
+        onChange?.(observed.data);
+      });
+      const observed: { data: unknown; seen: unknown[]; unsubscribe: () => void } = { data, seen: [], unsubscribe };
+      return observed;
+    };
+
+    /** Calls `change` the first time that a query changes. */
+    const onFirstChange = (cache: Cache, artifact: Artifact<'query'>, change: () => void) => {
+      let changed = false;
+      return observe(cache, artifact, () => {
+        if (changed) return;
+        changed = true;
+        change();
+      });
+    };
+
+    it('reach another query after the change that caused them', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      let duringWrite: unknown;
+      const first = onFirstChange(cache, unread, () => {
+        setUnread(cache, 0);
+        duringWrite = second.data;
+      });
+      const second = observe(cache, unread);
+
+      setUnread(cache, 5);
+
+      expect(first.data).toEqual(userData({ unread: 0 }));
+      expect(second.seen).toEqual([userData({ unread: 5 }), userData({ unread: 0 })]);
+      expect(duringWrite).toEqual(userData({ unread: 0 }));
+    });
+
+    it('reach another query in order if they are optimistic, and when they are rolled back', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => cache.writeOptimistic('read', unread, {}, userData({ unread: 0 })));
+      const second = observe(cache, unread);
+
+      setUnread(cache, 5);
+      expect(second.seen).toEqual([userData({ unread: 5 }), userData({ unread: 0 })]);
+
+      onFirstChange(cache, unread, () => setUnread(cache, 7));
+      const last = observe(cache, unread);
+      cache.removeOptimistic('read');
+      expect(last.seen).toEqual([userData({ unread: 5 }), userData({ unread: 7 })]);
+    });
+
+    it('reach a query once each if it makes one while it waits for others', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      onFirstChange(cache, posts, () => cache.writeQuery(posts, {}, list('1', '2', '3')));
+      const second = onFirstChange(cache, posts, () => cache.writeQuery(posts, {}, list('1', '2', '3', '4')));
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3'), list('1', '2', '3', '4')]);
+    });
+
+    it('do not apply a change twice to a query that they mark as stale', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      onFirstChange(cache, posts, () => cache.invalidate({ __typename: 'Query' }));
+      const second = observe(cache, posts);
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+
+      expect(second.data).toEqual(list('1', '2'));
+    });
+
+    it('keep a query stale that they mark as stale', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      setUnread(cache, 0);
+      const { subId } = cache.subscribeQuery(posts, {}, () => {});
+      onFirstChange(cache, unread, () => cache.invalidate({ __typename: 'Query', $field: 'posts' }));
+      cache.invalidate({ __typename: 'Query', $field: 'posts' });
+
+      const both = createArtifact('query', 'GetBoth', [...posts.selections, ...unread.selections]);
+      cache.writeQuery(both, {}, { ...list('1'), ...userData({ unread: 5 }) });
+
+      expect(cache.readQuery(posts, {}).stale).toBe(true);
+      expect(cache.isStale(subId)).toBe(true);
+    });
+
+    it('notify a query once when they mark it as stale or fresh before its turn', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => setUnread(cache, 0));
+      const second = observe(cache, unread);
+
+      cache.invalidate({ __typename: 'User', id: '1' });
+
+      expect(second.seen).toHaveLength(1);
+      expect(cache.readQuery(unread, {}).stale).toBe(false);
+    });
+
+    it('do not notify a query that they unsubscribe', () => {
+      const cache = new Cache(schema);
+      setUnread(cache, 0);
+      onFirstChange(cache, unread, () => second.unsubscribe());
+      const second = observe(cache, unread);
+
+      setUnread(cache, 5);
+      setUnread(cache, 6);
+
+      expect(second.seen).toEqual([]);
+    });
+
+    it('do not send the change that caused them to a query that they subscribe', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      let added: ReturnType<typeof observe> | undefined;
+      onFirstChange(cache, posts, () => {
+        added = observe(cache, posts);
+      });
+
+      cache.writeQuery(posts, {}, list('1', '2'));
+      expect(added).toMatchObject({ data: list('1', '2'), seen: [] });
+
+      cache.writeQuery(posts, {}, list('1', '2', '3'));
+      expect(added?.data).toEqual(list('1', '2', '3'));
+    });
+
+    it('reach every query if a listener throws', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(posts, {}, list('1'));
+      onFirstChange(cache, posts, () => {
+        throw new Error('listener');
+      });
+      const second = observe(cache, posts);
+
+      expect(() => cache.writeQuery(posts, {}, list('1', '2'))).toThrow('listener');
+      expect(second.data).toEqual(list('1', '2'));
+
+      cache.writeQuery(posts, {}, list('1', '2', '3'));
+      expect(second.seen).toEqual([list('1', '2'), list('1', '2', '3')]);
+    });
+
+    it('work for many queries that each make one', () => {
+      const cache = new Cache(schema);
+      const fields = Array.from({ length: 3000 }, (_, i) => `seen${i}`);
+      const write = (...names: [string, unknown][]) =>
+        cache.writeQuery(
+          createArtifact('mutation', 'Write', [user(...names.map(([name]) => name))]),
+          {},
+          userData(Object.fromEntries(names)),
+        );
+      write(['unread', 0], ...fields.map((name): [string, unknown] => [name, false]));
+      const queries = fields.map((name) =>
+        onFirstChange(cache, createArtifact('query', name, [user('unread', name)]), () => write([name, true])),
+      );
+
+      setUnread(cache, 5);
+
+      const wrong = queries.filter(({ data }, i) => !isEqual(data, userData({ unread: 5, [fields[i]!]: true })));
+      expect(wrong).toEqual([]);
+    });
+  });
 });

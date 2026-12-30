@@ -45,6 +45,8 @@ export class Cache {
   #optimistic = new OptimisticStack();
   #nextId = 1;
   #stale = new Set<string>();
+  /** The patches that each subscription has yet to get, in the order of the changes. */
+  #pending = new Map<number, Patch[][]>();
 
   constructor(schemaMetadata: SchemaMeta) {
     this.#schemaMeta = schemaMetadata;
@@ -90,9 +92,9 @@ export class Cache {
       },
     );
 
-    this.#notifySubscribers(changes);
-
-    this.#notifyStaleCleared(staleClearedKeys, entityStaleCleared, changes);
+    const patched = this.#queuePatches(changes);
+    const cleared = this.#clearStale(staleClearedKeys, entityStaleCleared, changes);
+    this.#deliver(patched, cleared, false);
   }
 
   /**
@@ -407,7 +409,7 @@ export class Cache {
     );
 
     this.#optimistic.push(key, optimisticChanges);
-    this.#notifySubscribers(changes);
+    this.#deliver(this.#queuePatches(changes));
   }
 
   /**
@@ -425,7 +427,7 @@ export class Cache {
       }
     }
 
-    this.#notifySubscribers(restorations);
+    this.#deliver(this.#queuePatches(restorations));
   }
 
   /**
@@ -492,19 +494,13 @@ export class Cache {
       }
     }
 
-    const subsToNotify: Subscription[] = [];
     for (const subId of affectedSubscriptions) {
       const sub = this.#subscriptions.get(subId);
       if (sub) {
         sub.stale = true;
-        subsToNotify.push(sub);
       }
     }
-    for (const sub of subsToNotify) {
-      if (sub.stale) {
-        sub.listener({ type: 'stale' });
-      }
-    }
+    this.#deliver([], affectedSubscriptions, true);
   }
 
   /**
@@ -550,8 +546,47 @@ export class Cache {
     this.#stale.clear();
   }
 
-  #notifySubscribers(changes: FieldChange[]): void {
-    if (changes.length === 0) return;
+  /**
+   * Sends subscriptions their pending patches, and then tells the ones in `marked` that their data became stale or fresh.
+   * A listener can change the cache, so this can be nested while a subscription still waits for the patches of an earlier
+   * change. It gets those first. A stale notification makes its listener read the cache, which has all changes already,
+   * so the pending patches go before it as well. It is left out if a nested change marked the subscription again.
+   */
+  #deliver(patched: Iterable<number>, marked: Iterable<number> = [], stale = false): void {
+    const errors: unknown[] = [];
+
+    const notify = (subId: number, notification: CacheNotification): void => {
+      try {
+        this.#subscriptions.get(subId)?.listener(notification);
+      } catch (error) {
+        // The others still get theirs, as their next patches build on them.
+        errors.push(error);
+      }
+    };
+
+    const flush = (subId: number): void => {
+      const pending = this.#pending.get(subId) ?? [];
+      for (let patches = pending.shift(); patches; patches = pending.shift()) {
+        notify(subId, { type: 'patch', patches });
+      }
+      this.#pending.delete(subId);
+    };
+
+    for (const subId of patched) {
+      flush(subId);
+    }
+
+    for (const subId of marked) {
+      flush(subId);
+      if (this.#subscriptions.get(subId)?.stale === stale) notify(subId, { type: 'stale' });
+    }
+
+    if (errors.length > 0) throw errors[0];
+  }
+
+  /** Computes the patches for changes, and returns the subscriptions that have to get them. */
+  #queuePatches(changes: FieldChange[]): Iterable<number> {
+    if (changes.length === 0) return [];
 
     const unstalledPatches = this.#checkStalled(changes);
 
@@ -594,11 +629,16 @@ export class Cache {
     }
 
     for (const [subId, patches] of allPatches) {
-      const sub = this.#subscriptions.get(subId);
-      if (sub && patches.length > 0) {
-        sub.listener({ type: 'patch', patches });
+      if (patches.length === 0) continue;
+
+      const pending = this.#pending.get(subId);
+      if (pending) {
+        pending.push(patches);
+      } else {
+        this.#pending.set(subId, [patches]);
       }
     }
+    return allPatches.keys();
   }
 
   #checkStalled(changes: FieldChange[]): Map<number, Patch[]> {
@@ -641,11 +681,11 @@ export class Cache {
     return result;
   }
 
-  #notifyStaleCleared(
+  #clearStale(
     staleClearedKeys: Set<DependencyKey>,
     entityStaleCleared: Set<StorageKey>,
     changes: FieldChange[],
-  ): void {
+  ): number[] {
     const changedDepKeys = new Set(changes.map((c) => c.depKey));
     const notifiedSubs = new Set<number>();
 
@@ -665,13 +705,15 @@ export class Cache {
       });
     }
 
+    const cleared: number[] = [];
     for (const subId of notifiedSubs) {
       const sub = this.#subscriptions.get(subId);
       if (sub?.stale) {
         sub.stale = false;
-        sub.listener({ type: 'stale' });
+        cleared.push(subId);
       }
     }
+    return cleared;
   }
 
   #hasKeyFields(target: Record<string, unknown>, keyFields: string[]): boolean {

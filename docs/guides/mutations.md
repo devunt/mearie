@@ -67,21 +67,27 @@ const [likePost] = useMutation(
   `),
 );
 
-const handleLike = async (postId: string) => {
+const handleLike = async (postId: string, likeCount: number) => {
   await likePost(
     { postId },
     {
-      optimisticResponse: {
-        likePost: {
-          id: postId,
-          liked: true,
-          likeCount: (prev) => prev + 1,
+      metadata: {
+        cache: {
+          optimisticResponse: {
+            likePost: {
+              id: postId,
+              liked: true,
+              likeCount: likeCount + 1,
+            },
+          },
         },
       },
     },
   );
 };
 ```
+
+This needs the [`cacheExchange`](/exchanges/cache). The optimistic response has the same shape as the data of the mutation, and is replaced by the response of the server, or removed if the mutation fails.
 
 ## Loading States
 

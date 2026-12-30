@@ -190,7 +190,7 @@ Type generation happens automatically at build time:
 4. **Type Generation** - TypeScript types are generated for each operation
 5. **File Output** - Types are written to a generated file
 
-This happens during development as you save files. No separate generation step required.
+With the Vite plugin, this also happens during development as you save files. No separate generation step required. In Next.js, run `npx mearie generate` after each change, as described in [Setup](/getting-started/setup#next-js).
 
 ## Zero Runtime Overhead
 
@@ -210,8 +210,12 @@ Compiles to:
 
 ```javascript
 const GetUserQuery = {
-  query: 'query GetUserQuery($id: ID!) { user(id: $id) { name } }',
-  operationName: 'GetUserQuery',
+  kind: 'query',
+  name: 'GetUserQuery',
+  body: 'query GetUserQuery($id: ID!) { user(id: $id) { __typename id name } }',
+  selections: [
+    // Describes the selected fields for the cache
+  ],
 };
 ```
 

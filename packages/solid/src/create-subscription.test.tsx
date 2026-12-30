@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, expectTypeOf, it, vi as vitest } from 'vitest';
-import { Errored, Loading, createEffect, createMemo, createSignal, flush, isPending } from 'solid-js';
+import { afterEach, describe, expect, expectTypeOf, it, vi as vitest, type Mock } from 'vitest';
+import { Errored, Loading, createEffect, createMemo, createSignal, createStore, flush, isPending } from 'solid-js';
 import { render, type JSX } from '@solidjs/web';
 import type { Artifact, Client, DataOf, Exchange, OperationResult, SubscriptionClient } from '@mearie/core';
 import {
@@ -7,14 +7,17 @@ import {
   ExchangeError,
   GraphQLError,
   cacheExchange,
+  dedupExchange,
   isExchangeError,
+  stringify,
   subscriptionExchange,
 } from '@mearie/core';
+import { fromValue } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery } from './create-query.ts';
 import { createSubscription, type CreateSubscriptionOptions, type Subscription } from './create-subscription.ts';
 import { answerUser } from './ssr-fixtures.tsx';
-import { GetUser, Money, UserChanged } from './test-schema.ts';
+import { GetUser, GetUserCards, Money, UserChanged } from './test-schema.ts';
 import {
   createMockClient,
   createTestClient,
@@ -47,9 +50,11 @@ const createSyncClient = (results: OperationResult[]) => {
 type Sink = Parameters<SubscriptionClient['subscribe']>[1];
 
 /** A real client whose subscriptions get their events, and whose queries get their answers, from the test. */
-const createServer = () => {
+const createServer = (caches: () => Exchange[] = () => [cacheExchange()]) => {
   /** What was opened and closed, in order. */
   const log: string[] = [];
+  /** The variables of each subscription, as JSON. */
+  const opened: string[] = [];
   const sinks = new Map<string, Sink>();
   const waiting: (() => void)[] = [];
 
@@ -57,6 +62,7 @@ const createServer = () => {
     subscribe: ({ variables }, sink) => {
       const id = variables!.id as string;
       log.push(`open ${id}`);
+      opened.push(JSON.stringify(variables));
       sinks.set(id, sink);
       return () => {
         log.push(`close ${id}`);
@@ -66,7 +72,7 @@ const createServer = () => {
   };
 
   const { client } = createTestClient({
-    exchanges: (http): Exchange[] => [cacheExchange(), subscriptionExchange({ client: transport }), http],
+    exchanges: (http): Exchange[] => [...caches(), subscriptionExchange({ client: transport }), http],
     resolve: (operation) =>
       new Promise((resolve) => {
         waiting.push(() => {
@@ -83,6 +89,7 @@ const createServer = () => {
   return {
     client,
     log,
+    opened,
     emit: (id: string, name: string) =>
       send(id, { data: { userChanged: { __typename: 'User', id, name, likes: 1, balance: 100 } } }),
     fail: (id: string) => send(id, { errors: [{ message: 'Boom' }] }),
@@ -91,6 +98,15 @@ const createServer = () => {
     /** Answers the query that has waited longest. */
     respond: async () => {
       waiting.shift()!();
+      await tick();
+    },
+    /** Answers every query, and those that start only after that. */
+    settle: async () => {
+      // `dedupExchange` holds a request back for a turn of the event loop.
+      for (let i = 0; i < 4; i += 1) {
+        await tick();
+        while (waiting.length > 0) waiting.shift()!();
+      }
       await tick();
     },
   };
@@ -754,6 +770,131 @@ describe('createSubscription errors', () => {
       dispose();
     },
   );
+});
+
+// Solid keeps the previous state of a store for a plain read while a query beside the subscription is loading. A
+// subscription that starts then would open the previous room, and stay there.
+describe('createSubscription with variables that hold a store', () => {
+  type RoomVariables = { room: unknown };
+  type Room = { id: () => string; variables: () => RoomVariables; change: (id: string) => void };
+
+  const RoomChanged = {
+    ...UserChanged,
+    variableDefs: [{ name: 'room', type: 'Room' }],
+  } as Artifact as Artifact<'subscription', 'RoomChanged', UserEvent, RoomVariables>;
+
+  const createForm = (toVariables: (form: { room: { id: string } }) => RoomVariables) => (): Room => {
+    const [form, setForm] = createStore({ room: { id: 'a' } });
+    return {
+      id: () => form.room.id,
+      variables: () => toVariables(form),
+      change: (id) => {
+        setForm((draft) => {
+          draft.room.id = id;
+        });
+      },
+    };
+  };
+
+  /** Follows the users that another query has loaded. */
+  const createList = (): Room => {
+    const [id, setId] = createSignal('a');
+    const list = createQuery(GetUserCards, () => ({ id: id() }));
+    return {
+      id: () => list.data.users[0]!.id,
+      variables: () => ({ room: list.data.users }),
+      change: setId,
+    };
+  };
+
+  const withCache = () => [cacheExchange()];
+  const withDedup = () => [dedupExchange(), cacheExchange()];
+
+  it.each([
+    ['a store', createForm((form) => form), withDedup, (id: string) => ({ room: { id } })],
+    [
+      'a store in an object',
+      createForm((form) => ({ room: { by: form.room } })),
+      withDedup,
+      (id: string) => ({ room: { by: { id } } }),
+    ],
+    [
+      'a store in a list',
+      createForm((form) => ({ room: [form.room] })),
+      withDedup,
+      (id: string) => ({ room: [{ id }] }),
+    ],
+    [
+      'a list from the data of another query',
+      createList,
+      withDedup,
+      (id: string) => ({
+        room: [id, `${id}-next`].map((member) => expect.objectContaining({ id: member }) as unknown),
+      }),
+    ],
+    ['a store, without dedup', createForm((form) => form), withCache, (id: string) => ({ room: { id } })],
+    ['a store, without a cache', createForm((form) => form), () => [], (id: string) => ({ room: { id } })],
+  ])('opens the room that the page shows: %s', async (_name, createRoom, caches, toVariables) => {
+    const server = createServer(caches);
+    let room!: Room;
+    const page = await openPage(server.client, () => {
+      room = createRoom();
+      createSubscription(RoomChanged, room.variables);
+      const query = createQuery(GetUser, () => ({ id: room.id() }));
+      return <>{`${room.id()}: ${query.data.user?.name}`}</>;
+    });
+
+    const opened: unknown[] = [];
+    for (const id of ['a', 'b', 'c']) {
+      if (id !== 'a') room.change(id);
+      await server.settle();
+      expect(page.root.textContent).toBe(`${id}: Name of ${id}`);
+      opened.push(toVariables(id));
+      expect(server.opened.map((variables) => JSON.parse(variables) as unknown)).toEqual(opened);
+    }
+  });
+
+  it('sends the metadata that belongs to the variables', async () => {
+    const server = createServer();
+    const { client } = createMockClient();
+    const sent: string[] = [];
+    // As `subscriptionExchange` does, but this reads the metadata, too.
+    (client.executeSubscription as unknown as Mock).mockImplementation(
+      (_subscription: unknown, variables: unknown, options: unknown) => {
+        queueMicrotask(() => sent.push(stringify([variables, options])));
+        return fromValue(makeResult({}));
+      },
+    );
+    const [store, setStore] = createStore({ id: 'a', metadata: { auth: { token: 'token of a' } } });
+    const Room = () => {
+      createSubscription(
+        mockSubscription as MockSubscriptionWithVars,
+        () => ({ ch: store.id }),
+        () => ({ metadata: store.metadata }),
+      );
+      return null;
+    };
+    await openPage(server.client, () => {
+      const query = createQuery(GetUser, () => ({ id: store.id }));
+      return (
+        <>
+          {query.data.user?.name}
+          <ClientProvider client={client}>
+            <Room />
+          </ClientProvider>
+        </>
+      );
+    });
+
+    await server.settle();
+    setStore((draft) => {
+      draft.id = 'b';
+      draft.metadata.auth.token = 'token of b';
+    });
+    await server.settle();
+
+    expect(sent).toEqual(['a', 'b'].map((id) => `[{"ch":"${id}"},{"metadata":{"auth":{"token":"token of ${id}"}}}]`));
+  });
 });
 
 describe('createSubscription failed starts', () => {

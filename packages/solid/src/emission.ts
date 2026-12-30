@@ -71,25 +71,26 @@ export const createTag = <D>(emission: Emission<D>, from: Tag['from']): Tag => {
  * Finds the emission a tag stands for.
  * @internal
  * @param tag - The tag.
- * @returns The emission, or `undefined` in the browser if its data has to be read from where `from` tells.
+ * @param find - Reads the emission in the browser if its data is not in the tag.
+ * @returns The emission, or `undefined` if `find` has none.
  */
-export const readTag = <D>(tag: Tag): Emission<D> | undefined => {
-  let emission = emissions.get(tag);
+export const readTag = <D>(tag: Tag, find: (tag: Tag) => Emission<D> | undefined): Emission<D> | undefined => {
+  let emission = emissions.get(tag) as Emission<D> | undefined;
+  if (emission) return emission;
 
-  if (!emission && tag.from === 'data') {
-    emission = { key: tag.key, data: tag.data, error: undefined, metadata: undefined };
-    emissions.set(tag, emission);
-  }
-
-  if (!emission && tag.from === 'error') {
+  if (tag.from === 'data') {
+    emission = { key: tag.key, data: tag.data as D, error: undefined, metadata: undefined };
+  } else if (tag.from === 'error') {
     // Solid replaces any other error with a generic one in production, both in the markup and in the page. This one
     // holds nothing but what the tag sends anyway.
     const error = markSafeError(new AggregatedError(tag.errors.map((item) => reviveError(item))));
     emission = { key: tag.key, data: undefined, error, metadata: undefined };
-    emissions.set(tag, emission);
+  } else {
+    emission = find(tag);
   }
 
-  return emission as Emission<D> | undefined;
+  if (emission) emissions.set(tag, emission);
+  return emission;
 };
 
 /**
@@ -130,6 +131,41 @@ export const itemKey = (item: { id?: string | number | null; __typename?: string
 export const isPlainObject = (value: object): boolean => {
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+};
+
+/**
+ * Copies the objects and lists of what the app has passed, as they may be stores. A store changes later on, and until
+ * the data for a change has loaded, Solid still gives the previous state to whoever reads it outside of a computation.
+ * @internal
+ * @param value - What the app has passed.
+ * @param copies - The copies so far by their original, as an object may hold itself.
+ * @returns The copy. Class instances, such as files and custom scalars, are not copied.
+ */
+export const copyPlain = <T>(value: T, copies = new Map<object, unknown>()): T => {
+  if (typeof value !== 'object' || value === null) return value;
+
+  const isList = Array.isArray(value);
+  if (!isList && !isPlainObject(value)) return value;
+
+  const known = copies.get(value);
+  if (known) return known as T;
+
+  if (isList) {
+    const list: unknown[] = [];
+    copies.set(value, list);
+    for (const item of value as unknown[]) list.push(copyPlain(item, copies));
+    return list as T;
+  }
+
+  const copy: Record<string, unknown> = {};
+  copies.set(value, copy);
+  for (const [name, item] of Object.entries(value)) {
+    const field = copyPlain<unknown>(item, copies);
+    // An assignment would set the prototype.
+    if (name === '__proto__') Object.defineProperty(copy, name, { value: field, enumerable: true });
+    else copy[name] = field;
+  }
+  return copy as T;
 };
 
 const visited = new WeakSet<object>();

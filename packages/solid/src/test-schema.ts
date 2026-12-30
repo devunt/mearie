@@ -204,6 +204,24 @@ export const GetCredits: Artifact<'query', 'GetCredits', { credits: Credit[] }, 
   variableDefs: idVariableDefs,
 };
 
+/** Variables that hold an object. */
+export const SearchCredits: Artifact<'query', 'SearchCredits', { credits: Credit[] }, { filter: unknown }> = {
+  kind: 'query',
+  name: 'SearchCredits',
+  body: 'query SearchCredits($filter: CreditFilter!) { credits(filter: $filter) { __typename id name } }',
+  selections: [
+    {
+      kind: 'Field',
+      name: 'credits',
+      type: 'Credit',
+      array: true,
+      args: { filter: { kind: 'variable', name: 'filter' } },
+      selections: [typename, id, name],
+    },
+  ],
+  variableDefs: [{ name: 'filter', type: 'CreditFilter' }],
+};
+
 const userCardSelections = [typename, id, name, likes, balance];
 
 export const UserCard: Artifact<'fragment', 'UserCard', User> = {

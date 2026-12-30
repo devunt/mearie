@@ -1,14 +1,14 @@
 import { afterEach, describe, it, expect, type Mock } from 'vitest';
-import { Errored, Loading, action, createEffect, createMemo, createSignal, flush } from 'solid-js';
+import { Errored, Loading, action, createEffect, createMemo, createSignal, createStore, flush } from 'solid-js';
 import { render } from '@solidjs/web';
-import type { Artifact, Client, MutationOptions, OperationResult } from '@mearie/core';
-import { AggregatedError, isAggregatedError } from '@mearie/core';
-import { fromValue, makeSubject } from '@mearie/core/stream';
+import type { Artifact, Client, Exchange, MutationOptions, OperationResult } from '@mearie/core';
+import { AggregatedError, cacheExchange, createClient, httpExchange, isAggregatedError } from '@mearie/core';
+import { fromPromise, fromValue, makeSubject, mergeMap, pipe } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createMutation, type Mutation } from './create-mutation.ts';
 import { createQuery } from './create-query.ts';
 import { answerUser } from './ssr-fixtures.tsx';
-import { GetUser, LikeUser, Money } from './test-schema.ts';
+import { GetUser, LikeUser, Money, scalars, schema } from './test-schema.ts';
 import { createMockClient, createTestClient, renderPrimitive, mockMutation, makeResult, tick } from './test-utils.tsx';
 
 let cleanups: (() => void)[] = [];
@@ -912,12 +912,54 @@ describe('createMutation', () => {
     });
   });
 
+  it('sends a form as it was at the call if the app resets it right after', async () => {
+    const bodies: string[] = [];
+    const client = createClient({
+      schema,
+      scalars,
+      exchanges: [
+        httpExchange({
+          url: 'http://localhost/graphql',
+          headers: () => Promise.resolve({}),
+          fetch: (_url, init) => {
+            bodies.push(init!.body as string);
+            return Promise.resolve(Response.json({ data: { likeUser: { __typename: 'User', id: 'x', likes: 1 } } }));
+          },
+        }),
+      ],
+    });
+    const SaveUser = { ...LikeUser, variableDefs: [{ name: 'form', type: 'UserForm' }] } as Artifact as Artifact<
+      'mutation',
+      'SaveUser',
+      unknown,
+      { form: { name: string } }
+    >;
+    const { result, dispose } = renderPrimitive(() => createMutation(SaveUser), client as Client);
+    const [store, setStore] = createStore({ form: { name: 'typed' } });
+    const [execute] = result.current;
+
+    const nested = execute({ form: store.form });
+    const whole = execute(store);
+    setStore((state) => {
+      state.form.name = '';
+    });
+    await Promise.all([nested, whole]);
+
+    const variables = { form: { name: 'typed' } };
+    expect(bodies.map((body) => (JSON.parse(body) as { variables: unknown }).variables)).toEqual([
+      variables,
+      variables,
+    ]);
+    dispose();
+  });
+
   describe('with a cache', () => {
     /** Renders a user and a mutation of it, whose answers wait for the test. */
-    const renderUser = async () => {
+    const renderUser = async (createExchanges = (http: Exchange): Exchange[] => [cacheExchange(), http]) => {
       const root = document.createElement('div');
       const answers: ((likes: number) => Promise<void>)[] = [];
       const { client } = createTestClient({
+        exchanges: createExchanges,
         resolve: (operation) => {
           if (operation.artifact.kind === 'query') return answerUser(operation, { likes: 1 });
           const answer = Promise.withResolvers<OperationResult>();
@@ -969,6 +1011,33 @@ describe('createMutation', () => {
       await answers[0]!(2);
       await promise;
       expect(screen()).toBe('idle, likes: 2');
+    });
+
+    it('shows the optimistic response of the call if the app changes its store before an exchange has read it', async () => {
+      /** Passes operations on later, such as one that waits for a token. */
+      const wait: Exchange = ({ forward }) => ({
+        name: 'wait',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            mergeMap((operation) => fromPromise(tick().then(() => operation))),
+            forward,
+          ),
+      });
+      const { execute, answers, screen } = await renderUser((http) => [wait, cacheExchange(), http]);
+      await tick();
+      const [draft, setDraft] = createStore({ likeUser: { __typename: 'User' as const, id: 'x', likes: 100 } });
+
+      const promise = execute({ id: 'x' }, { metadata: { cache: { optimisticResponse: draft } } });
+      setDraft((state) => {
+        state.likeUser.likes = 0;
+      });
+      await tick();
+      await tick();
+      expect(screen()).toBe('loading, likes: 100');
+
+      await answers[0]!(2);
+      await promise;
     });
 
     it('shows an optimistic response at once inside a user action, then the result while the action goes on', async () => {

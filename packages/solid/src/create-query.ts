@@ -39,7 +39,18 @@ import {
 import { pipe, subscribe, type Source } from '@mearie/core/stream';
 import { drainTransfer, openTransfer, readTransfer } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
-import { createTag, isTag, itemKey, keepScalars, readTag, shouldThrow, type Emission, type Tag } from './emission.ts';
+import { takeFirst, type Run } from './server-source.ts';
+import {
+  copyPlain,
+  createTag,
+  isTag,
+  itemKey,
+  keepScalars,
+  readTag,
+  shouldThrow,
+  type Emission,
+  type Tag,
+} from './emission.ts';
 
 export type CreateQueryOptions<T extends Artifact<'query'> = Artifact<'query'>> = QueryOptions<T> & {
   skip?: boolean;
@@ -51,7 +62,8 @@ export type Query<T extends Artifact<'query'>, TData = DataOf<T>> = {
   /**
    * Requests the query again, whatever is in the cache. For the browser only: on the server it always rejects.
    * @returns A promise that resolves once the new result can be read from `data`, and rejects with an `AggregatedError`
-   * if there was none. It may be ignored. It also resolves when the component is gone.
+   * if there was none. If the `signal` of the options is aborted, it rejects with the reason of that, which is an
+   * `AbortError` by default. It may be ignored. It also resolves when the component is gone.
    */
   refetch: () => Promise<void>;
 };
@@ -111,7 +123,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   // read executes the query again.
   const request = createMemo(
     () => {
-      const current = variables?.();
+      const current = copyPlain(variables?.());
       return { key: computeObserverKey(query, current), variables: current };
     },
     { equals: (a, b) => a.key === b.key },
@@ -119,28 +131,22 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   const skip = createMemo(() => options?.()?.skip ?? false);
   const fetchPolicy = createMemo(() => options?.()?.fetchPolicy);
 
-  const readOptions = () => untrack(() => options?.());
+  const readOptions = () =>
+    untrack(() => {
+      const current = options?.();
+      return current && { ...current, metadata: copyPlain(current.metadata) };
+    });
 
   const readInitialData = (key: string): Emission<Data> | undefined => {
     const data = untrack(() => options?.()?.initialData);
     return data === undefined ? undefined : { key, data, error: undefined, metadata: undefined };
   };
 
-  let hydrated: { tag: Tag; emission: Emission<Data> | undefined } | undefined;
-
   /** Finds the emission behind a value of the `result` memo, or `undefined` if the browser did not get its data. */
-  const toEmission = (value: Emission<Data> | Tag): Emission<Data> | undefined => {
-    if (!isTag(value)) return value;
-
-    const emission = readTag<Data>(value);
-    if (emission) return emission;
-
-    if (hydrated?.tag !== value) {
-      hydrated = { tag: value, emission: value.from === 'initial' ? readInitialData(value.key) : readCached(value) };
-    }
-
-    return hydrated.emission;
-  };
+  const toEmission = (value: Emission<Data> | Tag): Emission<Data> | undefined =>
+    isTag(value)
+      ? readTag(value, (tag) => (tag.from === 'initial' ? readInitialData(tag.key) : readCached(tag)))
+      : value;
 
   const readCached = (tag: Tag): Emission<Data> | undefined => {
     drainTransfer(client);
@@ -167,7 +173,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     executeOptions: QueryOptions<T> | undefined,
   ): Source<OperationResult> =>
     // @ts-expect-error - conditional signature makes this hard to type correctly
-    untrack(() => client.executeQuery(query, current, executeOptions));
+    client.executeQuery(query, current, executeOptions);
 
   /** The answer of a refetch that `result` has yet to show, and the source that it came from. */
   let refetched: { key: string; answer: OperationResult; source: Source<OperationResult> } | undefined;
@@ -222,7 +228,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     const owner = getOwner();
     const served = isHydrated && !previous && !refetch && key === servedKey ? takeServed() : undefined;
 
-    return from<Emission<Data> | Tag>((next, fail) => {
+    const run: Run<Emission<Data> | Tag> = (next, fail) => {
       let state = initObserverState<Data>();
       if (shown) state = acceptResult(state, shown);
 
@@ -271,15 +277,13 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
           accept(refetch.answer);
         }
 
-        unsubscribe = untrack(() =>
-          pipe(
-            source,
-            subscribe({
-              next: (operationResult) => {
-                accept(policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult);
-              },
-            }),
-          ),
+        unsubscribe = pipe(
+          source,
+          subscribe({
+            next: (operationResult) => {
+              accept(policy === 'cache-only' ? rejectCacheMiss(operationResult) : operationResult);
+            },
+          }),
         );
       };
 
@@ -297,7 +301,8 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
           }, start)
           .catch(fail);
       } else {
-        start();
+        // Solid tracks what is read in here, and an exchange may read signals, such as a token for the headers.
+        untrack(start);
       }
 
       return () => {
@@ -305,7 +310,9 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         unsubscribe?.();
         send?.();
       };
-    });
+    };
+
+    return isServer ? takeFirst(run) : from(run);
   });
 
   const store = createProjection<{ data: Data; failure?: () => never }>(
@@ -317,7 +324,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
       if (shouldThrow(emission)) {
         // Solid drops an error once something its computation depends on has loaded again and turns out the same, and does
-        // not run the computation again then. This memo depends on nothing, so it keeps the error.
+        // not run the computation again then (solidjs/solid#5833). This memo depends on nothing, so it keeps the error.
         draft.failure = createMemo((): never => {
           throw emission.error!;
         });
@@ -334,10 +341,18 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   );
 
   // If the store fails while a computation reads it for the first time, Solid does not subscribe that computation to it,
-  // and it keeps the error forever, as a condition directly in `<Errored>` would. This memo is there before the store
-  // fails, so it hears of the recovery, and whatever reads the data depends on it instead.
+  // and it keeps the error forever, as a condition directly in `<Errored>` would (solidjs/solid#5836). This memo is
+  // there before the store fails, so it hears of the recovery, and whatever reads the data depends on it instead.
   const data = createMemo(() => {
-    // The store alone is not enough, as it loses its error in the way described above.
+    if (isServer) {
+      // Not from the store. If Solid drops a component whose store waits, and creates it again, the new one gets the
+      // same store, which then waits forever.
+      const emission = toEmission(result())!;
+      if (shouldThrow(emission)) throw emission.error!;
+      return emission.data!;
+    }
+
+    // The store alone is not enough, as it loses its error (solidjs/solid#5833).
     store.failure?.();
     return store.data;
   });
@@ -370,7 +385,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
       await hasVariables;
 
       const { key, variables: current } = latest(request);
-      const source = execute(current, toOwnOptions(readOptions(), 'network-only'));
+      const source = execute(current, toOwnOptions(latest(readOptions), 'network-only'));
       const answer = await Promise.race([
         new Promise<OperationResult>((resolve) => {
           unsubscribe = pipe(source, subscribe({ next: resolve }));

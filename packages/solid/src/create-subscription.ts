@@ -11,7 +11,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { useClient } from './client-provider.ts';
-import { shouldThrow, type Emission } from './emission.ts';
+import { copyPlain, shouldThrow, type Emission } from './emission.ts';
 
 export type Subscription<T extends Artifact<'subscription'>> = {
   readonly data: DataOf<T> | undefined;
@@ -38,7 +38,7 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
   // read replaces a live subscription.
   const request = createMemo(
     () => {
-      const current = typeof variables === 'function' ? variables() : undefined;
+      const current = copyPlain(typeof variables === 'function' ? variables() : undefined);
       return { key: computeObserverKey(subscription, current), variables: current };
     },
     { equals: (a, b) => a.key === b.key },
@@ -54,7 +54,9 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
   const result = createMemo<Emission<Data>>(() => {
     const { key, variables: current } = request();
     const isSkipped = skip();
-    const currentOptions = readOptions();
+    const given = readOptions();
+    // Copied, as this run is the only one that sees the metadata for these variables while something else loads.
+    const currentOptions = given && { ...given, metadata: copyPlain(untrack(() => given.metadata)) };
 
     // An emission that throws is not kept, as it would bring back the error boundary that this change has just closed.
     const shown: Emission<Data> =
@@ -130,7 +132,7 @@ export const createSubscription = <T extends Artifact<'subscription'>>(
     if (!shouldThrow(emission)) return () => emission.data;
 
     // This memo depends on nothing, so only `reset` of `<Errored>` runs it again. Thrown by a memo with dependencies,
-    // the error would also be gone once variables that were loading turn out the same.
+    // the error would also be gone once variables that were loading turn out the same (solidjs/solid#5833).
     let isThrown = false;
     return createMemo((): undefined => {
       if (isThrown) return;

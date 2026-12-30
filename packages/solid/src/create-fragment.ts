@@ -27,18 +27,18 @@ import { itemKey, keepScalars, shouldThrow, type Emission } from './emission.ts'
 export type CreateFragmentOptions = FragmentOptions;
 
 export type Fragment<T extends Artifact<'fragment'>> = {
-  data: DataOf<T>;
-  metadata: OperationResult['metadata'];
+  readonly data: DataOf<T>;
+  readonly metadata: OperationResult['metadata'];
 };
 
 export type FragmentList<T extends Artifact<'fragment'>> = {
-  data: DataOf<T>[];
-  metadata: OperationResult['metadata'];
+  readonly data: DataOf<T>[];
+  readonly metadata: OperationResult['metadata'];
 };
 
 export type OptionalFragment<T extends Artifact<'fragment'>> = {
-  data: DataOf<T> | null;
-  metadata: OperationResult['metadata'];
+  readonly data: DataOf<T> | null;
+  readonly metadata: OperationResult['metadata'];
 };
 
 type CreateFragmentFn = {
@@ -166,7 +166,8 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   };
 
   // Once something that a failed memo depends on has loaded again and turns out the same, Solid drops the error without
-  // running the memo again. So what can fail is created anew for each key, and depends on nothing that loads.
+  // running the memo again (solidjs/solid#5833). So what can fail is created anew for each key, and depends on nothing
+  // that loads.
   const current = createMemo(() => {
     const key = currentKey();
     const result = createMemo(() => follow(key));
@@ -193,12 +194,13 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   );
 
   // If the store fails while a computation reads it for the first time, Solid does not subscribe that computation to it,
-  // and it keeps the error forever, as a condition directly in `<Errored>` would. This memo is there before the store
-  // fails, so it hears of the recovery, and whatever reads the data depends on it instead.
+  // and it keeps the error forever, as a condition directly in `<Errored>` would (solidjs/solid#5836). This memo is
+  // there before the store fails, so it hears of the recovery, and whatever reads the data depends on it instead.
   const data = createMemo(() => {
-    // Before `check`, so that this depends on the store even if `check` throws.
-    const value = store.data;
-    // The store alone is not enough, as it loses its error in the way described above.
+    // Before `check`, so that this depends on the store even if `check` throws. Not from the store on the server, as in
+    // `createQuery`.
+    const value = isServer ? current().result().data : store.data;
+    // The store alone is not enough, as it loses its error (solidjs/solid#5833).
     current().check();
     return value;
   });

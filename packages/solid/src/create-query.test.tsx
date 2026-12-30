@@ -776,6 +776,102 @@ describe('createQuery errors', () => {
 
     expect(root.textContent).toBe('Name of 2 likes: 1');
   });
+
+  describe.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+    ['dedupExchange', withDedup],
+  ])('while the variables load again and turn out the same: %s', (_name, exchanges) => {
+    const alice = { user: { __typename: 'User', id: '1', name: 'Alice' } };
+
+    /** Opens a query whose variables load until the test answers with an id. */
+    const openWithLoadingId = () => {
+      const server = createServer(exchanges);
+      const [version, setVersion] = createSignal(1);
+      let answer = Promise.withResolvers<string>();
+      const id = createRoot((dispose) => {
+        cleanups.push(dispose);
+        return createMemo(() => {
+          version();
+          return answer.promise;
+        });
+      });
+      const page = openPage(
+        server.client,
+        () => createQuery(GetRequiredUser, () => ({ id: id() })),
+        (data) => String(data.user?.name),
+      );
+
+      return {
+        server,
+        page,
+        answerId: async (value: string) => {
+          answer.resolve(value);
+          await tick();
+        },
+        loadIdAgain: async () => {
+          answer = Promise.withResolvers();
+          setVersion((previous) => previous + 1);
+          await tick();
+        },
+      };
+    };
+
+    it.each(['a failed first load', 'a @required violation'])('keeps the error of %s', async (kind) => {
+      const { server, page, answerId, loadIdAgain } = openWithLoadingId();
+      await answerId('1');
+      if (kind === 'a failed first load') {
+        await server.fail();
+      } else {
+        await server.respond(alice);
+        expect(page.root.textContent).toBe('Alice');
+        const refetched = page.query.refetch();
+        await server.respond({ user: { ...alice.user, name: null } });
+        await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+        // With `dedupExchange`, the cache gives its answer a turn of the event loop later.
+        await tick();
+      }
+      expect(page.root.textContent).toBe('failed');
+      const { error } = page;
+      const requests = [...server.requests];
+
+      // Once more, as the first time may leave something behind.
+      for (let i = 0; i < 2; i += 1) {
+        await loadIdAgain();
+        expect(page.root.textContent).toBe('failed');
+        await answerId('1');
+        await tick();
+        expect(page.root.textContent).toBe('failed');
+        expect(page.error).toBe(error);
+        // A component that reads the data from now on gets the same.
+        expect(() => page.query.data).toThrow('1 error(s) occurred');
+      }
+      expect(server.requests).toEqual(requests);
+
+      page.reset();
+      await tick();
+      expect(page.root.textContent).toBe('failed');
+      expect(server.requests).toEqual(requests);
+
+      const refetched = page.query.refetch();
+      await server.respond(alice);
+      await refetched;
+      expect(page.root.textContent).toBe('Alice');
+      expect(page.query.data.user?.name).toBe('Alice');
+    });
+
+    it('leaves the error behind when they turn out different', async () => {
+      const { server, page, answerId, loadIdAgain } = openWithLoadingId();
+      await answerId('1');
+      await server.fail();
+
+      await loadIdAgain();
+      await answerId('2');
+      await server.respond({ user: { ...alice.user, id: '2', name: 'Bob' } });
+
+      expect(page.root.textContent).toBe('Bob');
+    });
+  });
 });
 
 describe('createQuery re-execution dependencies', () => {

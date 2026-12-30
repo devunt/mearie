@@ -255,14 +255,22 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     });
   });
 
-  const store = createProjection<{ data: Data }>(
-    () => {
+  const store = createProjection<{ data: Data; failure?: () => never }>(
+    (draft) => {
       const emission = toEmission(result());
 
       // The browser did not get what the server rendered. The run of `result` after hydration asks for it.
       if (!emission) return new Promise<never>(() => {});
 
-      if (shouldThrow(emission)) throw emission.error!;
+      if (shouldThrow(emission)) {
+        // Thrown here, the error would be gone once something this depends on has loaded again and turns out the same, as
+        // Solid does not run this again then. So a memo that depends on nothing throws it. The data stays as it is.
+        draft.failure = createMemo((): never => {
+          throw emission.error!;
+        });
+        return;
+      }
+
       keepScalars(emission.data);
       return { data: emission.data! };
     },
@@ -327,6 +335,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
   return {
     get data() {
+      store.failure?.();
       return store.data;
     },
     get metadata() {

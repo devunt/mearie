@@ -120,6 +120,11 @@ export const processScalarChanges = (
     }
   }
 
+  // An object can be replaced together with a change inside it. The inner patch goes first, while its path still exists.
+  for (const patches of result.values()) {
+    patches.sort((a, b) => b.path.length - a.path.length);
+  }
+
   return { patches: result, structural: [...structural] };
 };
 

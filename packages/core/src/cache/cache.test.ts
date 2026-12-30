@@ -7443,6 +7443,48 @@ describe('Cache', () => {
       expect(observed.copied).toEqual({ theme: { color: 'blue', size: 2 } });
     });
 
+    it('sends a change of an entity whose place is removed by the same result', () => {
+      const cache = new Cache(schema);
+      const lines = field('cart', [field('lines', [field('quantity'), user('product', field('name'))])]);
+      const query = createArtifact('query', 'GetCart', [lines]);
+      const line = (id: string) => ({ quantity: 1, product: userData(id, { name: `Product ${id}` }) });
+      cache.writeQuery(query, {}, { cart: { lines: [line('8'), line('9')] } });
+      const observed = observe(cache, query);
+
+      cache.writeQuery(
+        createArtifact('mutation', 'RemoveLine', [lines, user('removed', field('name'))]),
+        {},
+        { cart: { lines: [line('8')] }, removed: userData('9', { name: 'New' }) },
+      );
+
+      expect(observed.copied).toEqual({ cart: { lines: [line('8')] } });
+      expect(observed.changed).toEqual(observed.copied);
+    });
+
+    it('shows a complete change to an object while the query waits for something else', () => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetPage', [
+        field('theme', themes['an entity']),
+        user('viewer', field('name'), field('email')),
+      ]);
+      setLight(cache);
+      cache.writeQuery(createArtifact('query', 'GetViewer', [user('viewer')]), {}, { viewer: null });
+      const observed = observe(cache, query);
+      cache.writeQuery(
+        createArtifact('mutation', 'SetViewer', [user('viewer', field('name'))]),
+        {},
+        { viewer: userData('8', { name: 'Name 1' }) },
+      );
+
+      setTheme([field('color')], { color: 'blue' })(cache);
+
+      expect(cache.readQuery(query, {}).data).toBeNull();
+      expect(observed.copied).toEqual({
+        theme: { color: 'blue', owner: userData('8', { name: 'Name 1' }) },
+        viewer: null,
+      });
+    });
+
     it('tracks an entity that came into a list of lists', () => {
       const cache = new Cache(schema);
       const query = createArtifact('query', 'GetGrid', [user('grid', field('name'))]);

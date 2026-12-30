@@ -55,8 +55,11 @@ export class Cache {
    * @param artifact - GraphQL document artifact.
    * @param variables - Query variables.
    * @param data - Query result data.
+   * @param layer - Key of the optimistic layer that this result replaces.
    */
-  writeQuery<T extends Artifact>(artifact: T, variables: VariablesOf<T>, data: DataOf<T>): void {
+  writeQuery<T extends Artifact>(artifact: T, variables: VariablesOf<T>, data: DataOf<T>, layer?: string): void {
+    // The patches of the rollback are sent together with those of the result, so nobody sees the data in between.
+    const { patches, lost } = this.#rollback(layer);
     const changes: FieldChange[] = [];
     const staleClearedKeys = new Set<DependencyKey>();
     const entityStaleCleared = new Set<StorageKey>();
@@ -92,9 +95,17 @@ export class Cache {
       },
     );
 
-    this.#notifySubscribers(changes);
+    for (const [subId, added] of this.#collectPatches(changes)) {
+      const joined = [...(patches.get(subId) ?? []), ...added];
+      const sub = this.#subscriptions.get(subId);
+      // Patches in place cannot follow one that replaces the whole data.
+      const isReplaced = sub && patches.has(subId) && joined.some(({ path }) => path.length === 0);
+      patches.set(subId, isReplaced ? [{ type: 'set', path: [], value: sub.data }] : joined);
+    }
+    this.#sendPatches(patches);
 
     this.#notifyStaleCleared(staleClearedKeys, entityStaleCleared, changes);
+    this.#notifyLost(lost);
   }
 
   /**
@@ -408,7 +419,7 @@ export class Cache {
       },
     );
 
-    this.#notifySubscribers(changes);
+    this.#sendPatches(this.#collectPatches(changes));
   }
 
   /**
@@ -416,6 +427,20 @@ export class Cache {
    * @internal
    */
   removeOptimistic(key: string): void {
+    const { patches, lost } = this.#rollback(key);
+    this.#sendPatches(patches);
+    this.#notifyLost(lost);
+  }
+
+  /**
+   * Takes an optimistic layer out of the storage, without notifying the subscribers.
+   * @returns The patches to send, and the subscriptions that show a field for which the cache has no value any more. Those
+   * that already waited before are not among them, because they still show their data from before that.
+   */
+  #rollback(key: string | undefined): { patches: Map<number, Patch[]>; lost: number[] } {
+    if (key === undefined) return { patches: new Map(), lost: [] };
+
+    const waiting = new Set(this.#stalled.keys());
     const restorations = this.#optimistic.rollback(key);
 
     for (const restoration of restorations) {
@@ -426,7 +451,16 @@ export class Cache {
       }
     }
 
-    this.#notifySubscribers(restorations);
+    const patches = this.#collectPatches(restorations);
+    return { patches, lost: [...this.#stalled.keys()].filter((subId) => !waiting.has(subId)) };
+  }
+
+  #notifyLost(lost: number[]): void {
+    for (const subId of lost) {
+      // A result can have brought the fields again.
+      const subscription = this.#stalled.get(subId)?.subscription;
+      if (subscription?.kind === 'query') subscription.listener({ type: 'lost' });
+    }
   }
 
   /**
@@ -518,6 +552,15 @@ export class Cache {
   }
 
   /**
+   * Forgets the data of a subscription that shows none any more, so it gets all of it once it is complete.
+   * @internal
+   */
+  resetData(subId: number): void {
+    const sub = this.#subscriptions.get(subId);
+    if (sub) sub.data = null;
+  }
+
+  /**
    * Extracts a serializable snapshot of the cache storage.
    */
   extract(): CacheSnapshot {
@@ -552,8 +595,9 @@ export class Cache {
     this.#stale.clear();
   }
 
-  #notifySubscribers(changes: FieldChange[]): void {
-    if (changes.length === 0) return;
+  #collectPatches(changes: FieldChange[]): Map<number, Patch[]> {
+    const allPatches = new Map<number, Patch[]>();
+    if (changes.length === 0) return allPatches;
 
     const unstalledPatches = this.#checkStalled(changes);
 
@@ -569,7 +613,10 @@ export class Cache {
     // The structural patches come after the scalar ones, so they are computed from data that has those.
     for (const [subId, patches] of scalarPatches) {
       const sub = this.#subscriptions.get(subId);
-      if (sub) {
+      if (sub?.data === null) {
+        // There is nothing to patch yet.
+        scalarPatches.delete(subId);
+      } else if (sub) {
         sub.data = applyPatchesImmutable(sub.data, patches);
       }
     }
@@ -582,7 +629,6 @@ export class Cache {
       this.#stalled,
     );
 
-    const allPatches = new Map<number, Patch[]>();
     for (const [subId, patches] of unstalledPatches) {
       allPatches.set(subId, patches);
     }
@@ -595,6 +641,10 @@ export class Cache {
       allPatches.set(subId, [...(allPatches.get(subId) ?? []), ...patches]);
     }
 
+    return allPatches;
+  }
+
+  #sendPatches(allPatches: Map<number, Patch[]>): void {
     for (const [subId, patches] of allPatches) {
       const sub = this.#subscriptions.get(subId);
       if (sub && patches.length > 0) {

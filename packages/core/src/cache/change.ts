@@ -25,7 +25,9 @@ export const classifyChanges = (
       continue;
     }
 
+    // A rollback removes a field that did not exist before. This is not a value, so the subscription has to wait for one.
     if (
+      newValue === undefined ||
       isEntityLink(oldValue) ||
       isEntityLink(newValue) ||
       isEntityLinkArray(oldValue) ||
@@ -68,8 +70,8 @@ const joinEntries = (entries: Set<CursorEntry>): Iterable<CursorEntry> => {
 /**
  * Creates the patches for changed scalars and objects without a key, which are replaced as a whole.
  * An incomplete object has no patch, so a subscription keeps its previous data until the missing fields arrive.
- * The change of an object that has or had entities inside also changes what a subscription depends on, and is returned
- * in `structural`.
+ * The change of an object that is incomplete, or has or had entities inside, also changes what a subscription waits for
+ * or depends on, and is returned in `structural`.
  * @internal
  */
 export const processScalarChanges = (
@@ -101,7 +103,7 @@ export const processScalarChanges = (
         const { data, partial } = denormalize(entry.selections, storage, mergedValue, sub.variables, onEntity, {
           storageKey: null,
         });
-        if (hasEntities) structural.add(change);
+        if (hasEntities || partial) structural.add(change);
         if (partial || entry.dependency === 'transitive') continue;
         patchValue = data;
       }

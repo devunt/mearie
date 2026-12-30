@@ -3,7 +3,7 @@ import { cacheExchange } from './cache.ts';
 import { makeTestOperation, makeTestForward, testExchange, makeTestClient } from './test-utils.ts';
 import type { SchemaMeta, Artifact, FragmentRefs, Selection } from '@mearie/shared';
 import type { Operation, RequestOperation, Exchange, ExchangeIO, OperationResult } from '../exchange.ts';
-import { Client } from '../client.ts';
+import { Client, type FetchPolicy } from '../client.ts';
 import { GraphQLError } from '../errors.ts';
 import { pipe } from '../stream/pipe.ts';
 import { subscribe } from '../stream/sinks/subscribe.ts';
@@ -3855,6 +3855,273 @@ describe('cacheExchange', () => {
       await expect(client.mutation(mutation, {}, { metadata })).rejects.toThrow();
 
       expect(seen).toEqual([dataWith('red'), dataWith('blue'), dataWith('red')]);
+    });
+  });
+
+  describe('data that only an optimistic layer had', () => {
+    const field = (name: string, selections?: Selection[], type = 'String'): Selection => ({
+      kind: 'Field',
+      name,
+      type,
+      ...(selections && { selections }),
+    });
+    const user = (name: string, ...fields: string[]) =>
+      field(name, [field('__typename'), field('id'), ...fields.map((fieldName) => field(fieldName))], 'User');
+    const userData = (id: string, data?: object) => ({ __typename: 'User', id, ...data });
+
+    const setup = () => {
+      const network = makeSubject<OperationResult>();
+      const requests: RequestOperation[] = [];
+      const http: Exchange = () => ({
+        name: 'http',
+        io: (ops$) => {
+          pipe(ops$, subscribe({ next: (op) => void (op.variant === 'request' && requests.push(op)) }));
+          return network.source;
+        },
+      });
+      const cacheClient = new Client({ schema, scalars: {}, exchanges: [cacheExchange(), http] });
+
+      const mutate = (name: string, selections: Selection[], optimisticResponse?: object) => {
+        const mutation: Artifact<'mutation'> = { kind: 'mutation', name, body: '', selections };
+        const metadata = { cache: { optimisticResponse: optimisticResponse as never } };
+        pipe(cacheClient.executeMutation(mutation, {}, { metadata }), subscribe({ next: () => {} }));
+      };
+
+      const reply = (name: string, result: { data: unknown } | { errors: OperationResult['errors'] }) => {
+        const operation = requests.findLast((op) => op.artifact.name === name)!;
+        network.next({ operation, ...result });
+      };
+
+      return {
+        mutate,
+        succeed: (name: string, data: object) => reply(name, { data }),
+        fail: (name: string) => reply(name, { errors: [new GraphQLError('Not allowed')] }),
+        write: (selections: Selection[], data: object) => {
+          mutate('Write', selections);
+          reply('Write', { data });
+        },
+        requestsOf: (name: string) => requests.filter((op) => op.artifact.name === name).length,
+        observe: (name: string, selections: Selection[], fetchPolicy?: FetchPolicy) => {
+          const query: Artifact<'query'> = { kind: 'query', name, body: '', selections };
+          const seen: { data: unknown; stale: boolean; error: boolean }[] = [];
+          let data: unknown;
+          let changed: unknown;
+          pipe(
+            cacheClient.executeQuery(query, {}, { fetchPolicy }),
+            subscribe({
+              next: (result) => {
+                const patches = result.metadata?.cache?.patches;
+                const error = !!result.errors && result.errors.length > 0;
+                if (patches) {
+                  data = applyPatchesImmutable(data, patches);
+                  const replaced = applyPatchesMutable(changed, structuredClone(patches));
+                  if (replaced !== undefined) changed = replaced;
+                } else if (!error) {
+                  ({ data } = result);
+                  changed = structuredClone(result.data);
+                }
+                expect(changed).toEqual(data);
+                seen.push({ data, stale: result.metadata?.cache?.stale ?? false, error });
+              },
+            }),
+          );
+          return seen;
+        },
+      };
+    };
+
+    const shown = (data: unknown) => ({ data, stale: false, error: false });
+    const nameOnly = [user('user', 'name')];
+    const emailOnly = [user('user', 'email')];
+    const nameAndEmail = [user('user', 'name', 'email')];
+    const ann = { user: userData('1', { name: 'Ann', email: 'ann@example.com' }) };
+    const bob = (email: string) => ({ user: userData('2', { name: 'Bob', email }) });
+
+    /** The query waits for the email of another user, and the layer supplies it. */
+    const waitForEmail = (fetchPolicy: FetchPolicy) => {
+      const context = setup();
+      context.write(nameAndEmail, ann);
+      const seen = context.observe('GetUser', nameAndEmail, fetchPolicy);
+      if (fetchPolicy === 'cache-and-network') context.succeed('GetUser', ann);
+      context.write(nameOnly, { user: userData('2', { name: 'Bob' }) });
+      context.mutate('SetEmail', emailOnly, { user: userData('2', { email: 'optimistic' }) });
+      expect(seen).toEqual([shown(ann), shown(bob('optimistic'))]);
+      seen.length = 0;
+      return { ...context, seen, before: context.requestsOf('GetUser') };
+    };
+
+    it.each<FetchPolicy>(['cache-first', 'cache-and-network'])(
+      'should request the data again after the mutation fails with %s',
+      (fetchPolicy) => {
+        const { fail, succeed, requestsOf, seen, before } = waitForEmail(fetchPolicy);
+
+        fail('SetEmail');
+        expect(seen).toEqual([{ data: bob('optimistic'), stale: true, error: false }]);
+        expect(requestsOf('GetUser')).toBe(before + 1);
+
+        succeed('GetUser', bob('bob@example.com'));
+        expect(seen.at(-1)).toEqual(shown(bob('bob@example.com')));
+        expect(requestsOf('GetUser')).toBe(before + 1);
+      },
+    );
+
+    it('should go back to null without a request after the mutation fails with cache-only', () => {
+      const { fail, write, requestsOf, seen } = waitForEmail('cache-only');
+
+      fail('SetEmail');
+      expect(seen).toEqual([shown(null)]);
+
+      write(nameOnly, { user: userData('2', { name: 'Bobby' }) });
+      expect(seen).toEqual([shown(null)]);
+
+      write(nameAndEmail, bob('bob@example.com'));
+      expect(seen).toEqual([shown(null), shown(bob('bob@example.com'))]);
+      expect(requestsOf('GetUser')).toBe(0);
+    });
+
+    it.each<FetchPolicy>(['cache-first', 'cache-and-network', 'cache-only'])(
+      'should go straight to the data of the server after the mutation succeeds with %s',
+      (fetchPolicy) => {
+        const { succeed, requestsOf, seen, before } = waitForEmail(fetchPolicy);
+
+        succeed('SetEmail', { user: userData('2', { email: 'bob@example.com' }) });
+
+        expect(seen).toEqual([shown(bob('bob@example.com'))]);
+        expect(requestsOf('GetUser')).toBe(before);
+      },
+    );
+
+    it('should replace an optimistic list with the list of the server', () => {
+      const { mutate, succeed, observe, requestsOf } = setup();
+      const users = (...ids: string[]) => ({ users: ids.map((id) => userData(id, { name: `Name ${id}` })) });
+      mutate('SetUsers', [user('users', 'name')], users('2', '4'));
+      const seen = observe('GetUsers', [user('users', 'name')]);
+
+      succeed('SetUsers', users('3'));
+
+      expect(seen).toEqual([shown(users('2', '4')), shown(users('3'))]);
+      expect(requestsOf('GetUsers')).toBe(0);
+    });
+
+    it('should not send a second request while the first one runs', () => {
+      const { mutate, fail, succeed, observe, requestsOf } = setup();
+      mutate('SetUser', nameAndEmail, bob('optimistic'));
+      const seen = observe('GetUser', nameAndEmail, 'cache-and-network');
+
+      fail('SetUser');
+      expect(requestsOf('GetUser')).toBe(1);
+
+      succeed('GetUser', ann);
+      expect(seen.at(-1)).toEqual(shown(ann));
+    });
+
+    it('should not repeat a request that fails as well', () => {
+      const { mutate, fail, observe, requestsOf } = setup();
+      mutate('SetUser', nameAndEmail, bob('optimistic'));
+      const seen = observe('GetUser', nameAndEmail);
+
+      fail('SetUser');
+      fail('GetUser');
+
+      expect(seen.at(-1)).toEqual({ data: bob('optimistic'), stale: false, error: true });
+      expect(requestsOf('GetUser')).toBe(1);
+    });
+
+    it('should not stay stale when the server sends the optimistic data', () => {
+      const { write, mutate, fail, succeed, observe } = setup();
+      write([user('me', 'name', 'email')], { me: ann.user });
+      mutate('SetUser', [user('user')], { user: userData('1') });
+      const seen = observe('GetUser', nameAndEmail);
+
+      fail('SetUser');
+      succeed('GetUser', ann);
+
+      expect(seen).toEqual([shown(ann), { data: ann, stale: true, error: false }, shown(ann)]);
+    });
+
+    it('should wait for the last layer that has the data', () => {
+      const { mutate, fail, observe, requestsOf } = setup();
+      mutate('First', nameAndEmail, bob('first'));
+      mutate('Second', nameAndEmail, bob('second'));
+      const seen = observe('GetUser', nameAndEmail);
+
+      fail('Second');
+      expect(seen).toEqual([shown(bob('second')), shown(bob('first'))]);
+      expect(requestsOf('GetUser')).toBe(0);
+
+      fail('First');
+      expect(requestsOf('GetUser')).toBe(1);
+    });
+
+    it('should request a field inside an object without a key', () => {
+      const { write, mutate, fail, observe, requestsOf } = setup();
+      const theme = (...fields: string[]) => [
+        field(
+          'theme',
+          fields.map((name) => field(name)),
+          'Theme',
+        ),
+      ];
+      write(theme('color'), { theme: { color: 'red' } });
+      mutate('SetSize', theme('size'), { theme: { size: 5 } });
+      const seen = observe('GetTheme', theme('color', 'size'));
+
+      fail('SetSize');
+
+      expect(seen).toEqual([
+        shown({ theme: { color: 'red', size: 5 } }),
+        { data: { theme: { color: 'red', size: 5 } }, stale: true, error: false },
+      ]);
+      expect(requestsOf('GetTheme')).toBe(1);
+    });
+
+    it('should request a field that only a fragment of the query selects', () => {
+      const { write, mutate, fail, observe, requestsOf } = setup();
+      write(nameOnly, { user: userData('2', { name: 'Bob' }) });
+      mutate('SetEmail', emailOnly, { user: userData('2', { email: 'optimistic' }) });
+      observe('GetUser', [
+        field(
+          'user',
+          [
+            field('__typename'),
+            field('id'),
+            { kind: 'FragmentSpread', name: 'Card', selections: [field('name'), field('email')] },
+          ],
+          'User',
+        ),
+      ]);
+
+      fail('SetEmail');
+
+      expect(requestsOf('GetUser')).toBe(1);
+    });
+
+    it('should keep the data from before the mutation if its result lacks a field', () => {
+      const { write, mutate, succeed, observe, requestsOf } = setup();
+      write(nameAndEmail, ann);
+      const seen = observe('GetUser', nameAndEmail);
+      mutate('SetUser', nameOnly, { user: userData('1', { name: 'optimistic' }) });
+
+      succeed('SetUser', { user: userData('2', { name: 'Bob' }) });
+
+      expect(seen.at(-1)).toEqual(shown(ann));
+      expect(requestsOf('GetUser')).toBe(0);
+    });
+
+    it('should show the result when the rollback has completed the query', () => {
+      const { write, mutate, succeed, fail, observe } = setup();
+      write([user('user')], { user: userData('1') });
+      mutate('SetName', nameOnly, { user: userData('1', { name: 'optimistic' }) });
+      const seen = observe('GetUser', nameOnly, 'cache-only');
+      fail('SetName');
+      expect(seen.at(-1)).toEqual(shown(null));
+
+      const both = [user('user'), user('me', 'name')];
+      mutate('SwitchUser', both, { user: userData('2'), me: userData('1', { name: 'optimistic' }) });
+      write([user('me', 'name')], { me: userData('1', { name: 'Ann' }) });
+      succeed('SwitchUser', { user: userData('1'), me: userData('1', { name: 'Anna' }) });
+
+      expect(seen.at(-1)).toEqual(shown({ user: userData('1', { name: 'Anna' }) }));
     });
   });
 });

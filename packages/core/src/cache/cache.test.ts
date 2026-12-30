@@ -7873,6 +7873,26 @@ describe('Cache', () => {
       expect(cache.readQuery(both, {}).data).toEqual(userData({ theme: { color: 'red', size: 0 } }));
     });
 
+    it('keeps a list that the server sent while the layer was open', () => {
+      const users = createArtifact('query', 'GetUsers', [field('users', [field('__typename'), field('id')], '[User]')]);
+      const list = (...ids: string[]) => ({ users: ids.map((id) => ({ __typename: 'User', id })) });
+      const cache = new Cache(schema);
+      cache.writeQuery(users, {}, list('1'));
+      let data: unknown;
+      ({ data } = cache.subscribeQuery(users, {}, (notification) => {
+        if (notification.type === 'patch') data = applyPatchesImmutable(data, notification.patches);
+      }));
+
+      cache.writeOptimistic('layer', users, {}, list('1', '2'));
+      expect(data).toEqual(list('1', '2'));
+
+      cache.writeQuery(users, {}, list('1', '2', '3'));
+      cache.removeOptimistic('layer');
+
+      expect(data).toEqual(list('1', '2', '3'));
+      expect(cache.readQuery(users, {}).data).toEqual(list('1', '2', '3'));
+    });
+
     it('does not bring back data that was cleared', () => {
       const cache = bases['a written cache']!();
       cache.writeOptimistic('layer', user(), {}, { user: { __typename: 'User', id: '2' } });

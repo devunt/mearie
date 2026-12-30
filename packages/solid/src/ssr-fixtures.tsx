@@ -145,17 +145,59 @@ const Likes = (props: { id: string }) => {
   return <p>{`${query.data.user?.id} likes: ${query.data.user?.likes}`}</p>;
 };
 
+/** Reads in its body what is still loading, so that Solid creates it again. */
+const NameAndLikes = (props: { id: string }) => {
+  const query = createQuery(GetUser, () => ({ id: props.id }));
+  const likes = createQuery(GetUserLikes, () => ({ id: props.id }));
+  const name = untrack(() => query.data.user?.name);
+
+  return <p>{`${name} likes: ${likes.data.user?.likes}`}</p>;
+};
+
+/** Creates a component before it reads what is still loading, so that Solid creates that component again. */
+const NameBelowLikes = (props: { id: string }) => {
+  const query = createQuery(GetUser, () => ({ id: props.id }));
+  const content = createMemo(() => {
+    const likes = <Likes id={props.id} />;
+    const name = query.data.user?.name;
+    return (
+      <>
+        {likes}
+        <h2>{name}</h2>
+      </>
+    );
+  });
+
+  return <>{content()}</>;
+};
+
+const LikesAndCard = (props: { user: FragmentRefs<'UserCard'>; id: string }) => {
+  const likes = createQuery(GetUserLikes, () => ({ id: props.id }));
+  const card = createFragment(UserCard, () => props.user);
+  const count = untrack(() => likes.data.user?.likes);
+
+  return <p>{`${card.data.name} likes: ${count}`}</p>;
+};
+
+const LikesAndCardOwner = (props: { id: string }) => {
+  const query = createQuery(GetUserCard, () => ({ id: props.id }));
+
+  return <LikesAndCard user={query.data.user!} id={props.id} />;
+};
+
 const Preload = (props: { id: string }) => {
   createQuery(GetUserLikes, () => ({ id: props.id }));
 
   return <p>preloaded</p>;
 };
 
-/** Creates a component before it reads what is still loading, so Solid drops the component and creates it again. */
-const NameAndPreload = (props: { id: string }) => {
+/** As `NameBelowLikes`, but Solid does not create the component again. */
+const NameWithoutPreload = (props: { id: string }) => {
   const query = createQuery(GetUser, () => ({ id: props.id }));
+  let isFirst = true;
   const content = createMemo(() => {
-    const preload = <Preload id={props.id} />;
+    const preload = isFirst && <Preload id={props.id} />;
+    isFirst = false;
     const name = query.data.user?.name;
     return (
       <>
@@ -519,7 +561,7 @@ const tab = (Content: () => JSX.Element, rest?: Partial<Fixture>): Fixture => ({
 /** Answers with the user that has the requested id. A group consists of the user with its id and another one. */
 export const answerUser = (
   operation: RequestOperation,
-  user: { name?: string | null; likes?: number } = {},
+  user: { name?: string | null; likes?: number; balance?: null } = {},
 ): OperationResult => {
   const { id } = operation.variables as { id: string };
   if (operation.artifact.name === 'GetUserCards') {
@@ -534,13 +576,13 @@ export const answerUser = (
     return { operation, data: { users } };
   }
 
-  const { name = `Name of ${id}`, likes = 7 } = user;
+  const { name = `Name of ${id}`, likes = 7, balance = 100 } = user;
   const field = operation.artifact.name === 'LikeUser' ? 'likeUser' : 'user';
 
   const data: Record<string, unknown> = { __typename: 'User', id, likes };
   if (operation.artifact.name === 'GetUser' || operation.artifact.name === 'GetUserCard') {
     data.name = name;
-    data.balance = 100;
+    data.balance = balance;
   }
 
   return { operation, data: { [field]: data } };
@@ -599,6 +641,19 @@ const price = (kind: TimeKind | null): Fixture => ({
 });
 
 const withoutCache = (http: Exchange): Exchange[] => [http];
+
+/** What the component reads first has loaded before the rest. */
+const recreated = (View: (props: { id: string }) => JSX.Element, rest?: Partial<Fixture>): Fixture => ({
+  App: (props) => (
+    <ClientProvider client={props.clients[0]!}>
+      <Boundary name="a">
+        <View id="x" />
+      </Boundary>
+    </ClientProvider>
+  ),
+  steps: [['GetUser:x'], ['GetUserLikes:x']],
+  ...rest,
+});
 
 const streaming: Fixture = {
   App: (props) => (
@@ -671,12 +726,21 @@ export const fixtures = {
     ...streaming,
     exchanges: (http) => [dedupExchange(), cacheExchange(), http],
   },
-  // The first query for the likes is gone once the user has loaded, and never gets an answer.
+  'read in the body': recreated((props) => <NameAndLikes id={props.id} />),
+  'read in the body without cache': recreated((props) => <NameAndLikes id={props.id} />, {
+    exchanges: withoutCache,
+    answer: (operation) => answerUser(operation, { balance: null }),
+  }),
+  'child before a read': recreated((props) => <NameBelowLikes id={props.id} />),
+  'card beside a read in the body': recreated((props) => <LikesAndCardOwner id={props.id} />, {
+    steps: [['GetUserLikes:x'], ['GetUserCard:x']],
+  }),
+  // The query for the likes is gone once the user has loaded, and never gets an answer.
   'dropped query': {
     App: (props) => (
       <ClientProvider client={props.clients[0]!}>
         <Boundary name="a">
-          <NameAndPreload id="x" />
+          <NameWithoutPreload id="x" />
         </Boundary>
       </ClientProvider>
     ),

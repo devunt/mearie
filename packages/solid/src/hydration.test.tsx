@@ -53,9 +53,10 @@ const expectReports = async <T,>(patterns: RegExp[], step: () => Promise<T>): Pr
 
 const open = async (fixture: FixtureName) => {
   const isFailing = fixture === 'exchange error' || fixture.startsWith('error');
-  const render = await expectReports(isFailing ? [/^\[SSR_RENDER_ERROR_CONTAINED\]/] : [], () =>
-    renderOnServer(fixture),
-  );
+  const patterns = isFailing ? [/^\[SSR_RENDER_ERROR_CONTAINED\]/] : [];
+  // The ref has loaded right before the error, so Solid still has to send it.
+  if (fixture.endsWith('loading ref')) patterns.push(/^\[SSR_SUBTREE_ABANDONED\]/);
+  const render = await expectReports(patterns, () => renderOnServer(fixture));
   const page = openPage(render);
 
   return {
@@ -1547,11 +1548,38 @@ describe('server render', () => {
     expect(activeOperations).toBe(0);
   });
 
-  it('ends the response if a query is gone before it has an answer', async () => {
+  // The response would never end if the new component waited for something that is gone with the old one.
+  it.each(['read in the body', 'child before a read', 'card beside a read in the body'] as const)(
+    'gives a component that Solid creates again the same answer: %s',
+    { timeout: 2000 },
+    async (fixture) => {
+      const { render, serverText, client, requests, root } = await openFinished(fixture);
+
+      expect(serverText).toContain('Name of x');
+      expect(serverText).toContain('likes: 7');
+      expect(render.requests).toHaveLength(2);
+      expect(render.activeOperations).toBe(0);
+      expect(root.textContent).toBe(serverText);
+      expect(requests).toEqual([]);
+
+      await client.mutation(LikeUser, { id: 'x' });
+      expect(requests).toEqual(['LikeUser:{"id":"x"}']);
+    },
+  );
+
+  it('requests once for a component that Solid creates again without a cache', { timeout: 2000 }, async () => {
+    const { chunks, requests, activeOperations } = await renderOnServer('read in the body without cache');
+
+    expect(requests).toEqual(['GetUser:{"id":"x"}', 'GetUserLikes:{"id":"x"}']);
+    expect(chunks.join('')).toContain('Name of x likes: 7');
+    expect(activeOperations).toBe(0);
+  });
+
+  it('ends the response if a query is gone before it has an answer', { timeout: 2000 }, async () => {
     const { chunks, requests, activeOperations } = await renderOnServer('dropped query');
 
     expect(requests).toEqual(['GetUser:{"id":"x"}', 'GetUserLikes:{"id":"x"}']);
-    expect(chunks.join('')).toContain('preloaded');
+    expect(chunks.join('')).toContain('Name of x');
     expect(activeOperations).toBe(0);
   });
 

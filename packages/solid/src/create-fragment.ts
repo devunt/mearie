@@ -197,8 +197,9 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   // and it keeps the error forever, as a condition directly in `<Errored>` would (solidjs/solid#5836). This memo is
   // there before the store fails, so it hears of the recovery, and whatever reads the data depends on it instead.
   const data = createMemo(() => {
-    // Before `check`, so that this depends on the store even if `check` throws.
-    const value = store.data;
+    // Before `check`, so that this depends on the store even if `check` throws. Not from the store on the server, as in
+    // `createQuery`.
+    const value = isServer ? current().result().data : store.data;
     // The store alone is not enough, as it loses its error (solidjs/solid#5833).
     current().check();
     return value;

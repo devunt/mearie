@@ -39,6 +39,7 @@ import {
 import { pipe, subscribe, type Source } from '@mearie/core/stream';
 import { drainTransfer, openTransfer, readTransfer } from './cache-transfer.ts';
 import { useClient } from './client-provider.ts';
+import { takeFirst, type Run } from './server-source.ts';
 import {
   copyPlain,
   createTag,
@@ -227,7 +228,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     const owner = getOwner();
     const served = isHydrated && !previous && !refetch && key === servedKey ? takeServed() : undefined;
 
-    return from<Emission<Data> | Tag>((next, fail) => {
+    const run: Run<Emission<Data> | Tag> = (next, fail) => {
       let state = initObserverState<Data>();
       if (shown) state = acceptResult(state, shown);
 
@@ -309,7 +310,9 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         unsubscribe?.();
         send?.();
       };
-    });
+    };
+
+    return isServer ? takeFirst(run) : from(run);
   });
 
   const store = createProjection<{ data: Data; failure?: () => never }>(
@@ -341,6 +344,14 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   // and it keeps the error forever, as a condition directly in `<Errored>` would (solidjs/solid#5836). This memo is
   // there before the store fails, so it hears of the recovery, and whatever reads the data depends on it instead.
   const data = createMemo(() => {
+    if (isServer) {
+      // Not from the store. If Solid drops a component whose store waits, and creates it again, the new one gets the
+      // same store, which then waits forever.
+      const emission = toEmission(result())!;
+      if (shouldThrow(emission)) throw emission.error!;
+      return emission.data!;
+    }
+
     // The store alone is not enough, as it loses its error (solidjs/solid#5833).
     store.failure?.();
     return store.data;

@@ -579,7 +579,7 @@ describe('retryExchange', () => {
 
     it('should pass the teardown on', async () => {
       const forwarded: string[] = [];
-      const forward = makeTestForward((op) => {
+      const forward = makeForward((op) => {
         forwarded.push(op.variant);
         return { operation: op };
       });

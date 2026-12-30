@@ -160,12 +160,11 @@ export default function HomePage() {
     }
   };
 
-  const handleRetry = async (reset: () => void) => {
+  const handleRetry = async () => {
     setIsRetrying(true);
     try {
-      // `reset` renders the list again, but only `refetch` requests it again.
+      // The list comes back by itself once this succeeds, so `reset` of `<Errored>` is not needed.
       await moviesResult.refetch();
-      reset();
     } catch {
       // The error stays on the screen.
     } finally {
@@ -227,13 +226,13 @@ export default function HomePage() {
             fallback={
               <div class="space-y-8">
                 <Errored
-                  fallback={(error, reset) => (
+                  fallback={(error) => (
                     <>
                       <Card class="bg-red-50 border-red-200">
                         <div class="space-y-3">
                           <h3 class="text-sm font-semibold text-neutral-950">Error</h3>
                           <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
-                          <Button onClick={() => void handleRetry(reset)} disabled={isRetrying()}>
+                          <Button onClick={() => void handleRetry()} disabled={isRetrying()}>
                             <RefreshCw class="w-3 h-3 mr-1.5" />
                             Retry
                           </Button>

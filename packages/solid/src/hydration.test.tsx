@@ -10,9 +10,9 @@ import {
 } from '@mearie/core';
 import { pipe, tap } from '@mearie/core/stream';
 import { getClientId } from './client-provider.ts';
-import { answerUser, balances, caught, type FixtureName } from './ssr-fixtures.tsx';
+import { answerUser, balances, caught, controls, type FixtureName } from './ssr-fixtures.tsx';
 import { openPage, renderOnServer } from './ssr-harness.ts';
-import { LikeUser, Money } from './test-schema.ts';
+import { GetUser, LikeUser, Money } from './test-schema.ts';
 import { createTestClient, tick } from './test-utils.tsx';
 
 type Options = Parameters<typeof createTestClient>[0];
@@ -372,6 +372,148 @@ describe('after hydration', () => {
     await tick();
     expect(root.textContent).toBe('x likes: 9');
     expect(requests).toHaveLength(1);
+  });
+});
+
+describe('initialData and skip', () => {
+  it('renders initialData on the server without waiting, then requests once', async () => {
+    const gate = Promise.withResolvers<void>();
+    const { render, serverText, requests, root } = await openFinished('initialData', {
+      resolve: (operation) => gate.promise.then(() => answerUser(operation)),
+    });
+
+    expect(render.chunks[0]).toContain('Seed</p>');
+    expect(render.requests).toEqual([]);
+    expect(serverText).toBe('Seed');
+    expect(root.textContent).toBe('Seed');
+    expect(requests).toEqual([GET_X]);
+
+    gate.resolve();
+    await tick();
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('keeps initialData when the request after hydration fails', async () => {
+    const { requests, root } = await openFinished('initialData', {
+      resolve: () => Promise.reject(new Error('Offline')),
+    });
+
+    expect(root.textContent).toBe('Seed');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('replaces initialData with what the cache got from another query, without a request', async () => {
+    const { serverText, requests, root } = await openFinished('initialData cached');
+
+    expect(serverText).toBe('SeedName of x');
+    expect(root.textContent).toBe('Name of xName of x');
+    expect(requests).toEqual([]);
+  });
+
+  it('keeps skip undefined through hydration', async () => {
+    const { render, serverText, requests, root } = await openFinished('skip');
+
+    expect(render.requests).toEqual([]);
+    expect(serverText).toBe('skipped');
+    expect(root.textContent).toBe('skipped');
+    expect(requests).toEqual([]);
+
+    controls.setSkip(false);
+    await tick();
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('keeps initialData of a skipped query through hydration', async () => {
+    const { render, serverText, requests, root } = await openFinished('skip with initialData');
+
+    expect([...render.requests, ...requests]).toEqual([]);
+    expect(serverText).toBe('Seed');
+    expect(root.textContent).toBe('Seed');
+  });
+});
+
+describe('refetch after hydration', () => {
+  it.each(['cache-first', 'cache-and-network', 'network-only', 'initialData', 'skip'] as const)(
+    'requests once and shows the result: %s',
+    async (fixture) => {
+      let answers = 0;
+      const { requests, root } = await openFinished(fixture, {
+        resolve: (operation) => answerUser(operation, { name: `Answer ${(answers += 1)}` }),
+      });
+      const before = requests.length;
+
+      await controls.refetch();
+      expect(root.textContent).toBe(`Answer ${before + 1}`);
+      expect(requests).toHaveLength(before + 1);
+    },
+  );
+
+  it('works while chunks are still arriving', async () => {
+    const page = await open('two users');
+    const { client, requests } = createBrowserClient({
+      resolve: (operation) => answerUser(operation, { name: 'Newer', likes: 9 }),
+    });
+    const root = page.hydrate(client);
+    while (!root.textContent.includes('Name of x') && (await page.feedNext()));
+    expect(root.textContent).toBe('[b]Name of x');
+
+    await controls.refetch();
+    expect(root.textContent).toBe('[b]Newer');
+
+    await page.feedAll();
+    await tick();
+    expect(root.textContent).toBe('slow likes: 7Newer');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it('keeps receiving cache updates', async () => {
+    let name = 'First';
+    const { client, root } = await openFinished('cache-first', {
+      resolve: (operation) => answerUser(operation, { name }),
+    });
+    await controls.refetch();
+    expect(root.textContent).toBe('First');
+
+    name = 'Second';
+    await client.query(GetUser, { id: 'x' }, { fetchPolicy: 'network-only' });
+    await tick();
+    expect(root.textContent).toBe('Second');
+  });
+
+  it('keeps the screen when it fails', async () => {
+    const { requests, root } = await openFinished('cache-first', {
+      resolve: () => Promise.reject(new Error('Offline')),
+    });
+
+    await expect(controls.refetch()).rejects.toBeInstanceOf(AggregatedError);
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toEqual([GET_X]);
+  });
+
+  it.each([
+    'error',
+    'error cache-first',
+    'error cache-and-network',
+    'error network-only',
+    'error without cache',
+  ] as const)('recovers from an error that came from the server: %s', async (fixture) => {
+    let isOnline = false;
+    const { requests, root } = await openFinished(fixture, {
+      ...(fixture === 'error without cache' && { exchanges: withoutCache }),
+      resolve: (operation) => (isOnline ? answerUser(operation) : Promise.reject(new Error('Offline'))),
+    });
+    expect(root.textContent).toContain('failed');
+    const before = requests.length;
+
+    await expect(controls.refetch()).rejects.toBeInstanceOf(AggregatedError);
+    expect(root.textContent).toContain('failed');
+
+    isOnline = true;
+    await controls.refetch();
+    expect(root.textContent).toBe('Name of x');
+    expect(requests).toHaveLength(before + 2);
   });
 });
 

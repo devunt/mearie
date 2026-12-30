@@ -1,60 +1,231 @@
-import { describe, it, expect, vi } from 'vitest';
-import { batch, createEffect, createSignal } from 'solid-js';
-import type { Artifact, Client, FetchPolicy, OperationResult } from '@mearie/core';
-import { AggregatedError, stringify } from '@mearie/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  Errored,
+  Loading,
+  action,
+  createEffect,
+  createMemo,
+  createRoot,
+  createSignal,
+  createStore,
+  flush,
+  isPending,
+  type Accessor,
+} from 'solid-js';
+import { render, type JSX } from '@solidjs/web';
+import type {
+  Artifact,
+  Client,
+  DataOf,
+  Exchange,
+  FetchPolicy,
+  MutationOptions,
+  OperationResult,
+  VariablesOf,
+} from '@mearie/core';
+import { AggregatedError, cacheExchange, dedupExchange, isExchangeError, stringify } from '@mearie/core';
 import { fromValue } from '@mearie/core/stream';
-import { createQuery } from './create-query.ts';
-import { createMockClient, renderPrimitive, mockQuery, makeResult } from './test-utils.tsx';
+import { ClientProvider } from './client-provider.ts';
+import { createQuery, type CreateQueryOptions, type Query } from './create-query.ts';
+import { answerUser } from './ssr-fixtures.tsx';
+import { GetCredits, GetRequiredUser, GetUser, LikeUser, Money } from './test-schema.ts';
+import { createMockClient, createTestClient, makeResult, mockQuery, renderPrimitive, tick } from './test-utils.tsx';
 
 type MockQueryWithVars = Artifact<'query', string, unknown, { id: string }>;
 type MockQueryWithIds = Artifact<'query', string, unknown, { ids: string[] }>;
 type MockNamedQuery = Artifact<'query', string, { id: string; name: string }, { id: string }>;
+type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
+type RequestOperation = Parameters<Resolve>[0];
+
+let cleanups: (() => void)[] = [];
+
+afterEach(() => {
+  for (const cleanup of cleanups) cleanup();
+  cleanups = [];
+});
 
 const createSyncClient = (resultsByVariables: Record<string, OperationResult>) => {
   const executeQuery = vi.fn((_artifact: unknown, variables: unknown) =>
     fromValue(resultsByVariables[stringify(variables)]!),
   );
-  const client = { executeQuery } as unknown as Client;
+  const client = { executeQuery, maybeExtension: () => {} } as unknown as Client;
   return { client, executeQuery };
 };
 
-describe('createQuery', () => {
-  it('should transition from loading to data', () => {
-    const { client, subjects } = createMockClient();
-    const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
+const withCache = (http: Exchange): Exchange[] => [cacheExchange(), http];
+const withoutCache = (http: Exchange): Exchange[] => [http];
 
-    expect(result.current.loading).toBe(true);
-    expect(result.current.data).toBeUndefined();
+/** A client whose requests wait until the test answers them, the oldest one first. */
+const createServer = (exchanges: (http: Exchange) => Exchange[] = withCache) => {
+  /** What the server holds for every user. */
+  const user: { name?: string; likes: number } = { likes: 1 };
+  const waiting: { operation: RequestOperation; answer: PromiseWithResolvers<OperationResult> }[] = [];
+
+  const { client, requests } = createTestClient({
+    exchanges,
+    resolve: (operation) => {
+      const answer = Promise.withResolvers<OperationResult>();
+      waiting.push({ operation, answer });
+      return answer.promise;
+    },
+  });
+
+  const next = async () => {
+    // `dedupExchange` holds a request back for a turn of the event loop.
+    for (let i = 0; i < 3 && waiting.length === 0; i += 1) await tick();
+
+    const request = waiting.shift();
+    if (!request) throw new Error('No request is waiting for an answer');
+    return request;
+  };
+
+  const respond = async (data?: unknown): Promise<void> => {
+    const { operation, answer } = await next();
+    answer.resolve(data === undefined ? answerUser(operation, user) : { operation, data });
+    await tick();
+  };
+
+  const fail = async (message = 'Offline'): Promise<void> => {
+    const { answer } = await next();
+    answer.reject(new Error(message));
+    await tick();
+  };
+
+  /** Sends a query past the component, for example to fill the cache. */
+  const query = async <T extends Artifact<'query'>>(artifact: T, variables: VariablesOf<T>, data?: DataOf<T>) => {
+    const answered = client.query(artifact as Artifact<'query'>, variables, { fetchPolicy: 'network-only' });
+    await respond(data);
+    await answered;
+    await tick();
+  };
+
+  /** Sends a mutation that gives the user one more like. */
+  const like = async (id: string, options?: MutationOptions<typeof LikeUser>) => {
+    const answered = client.mutation(LikeUser, { id }, options);
+    user.likes += 1;
+    await respond();
+    await answered;
+    await tick();
+  };
+
+  return { client, requests, user, waiting, next, respond, fail, query, like };
+};
+
+type Page<T extends Artifact<'query'>, TData = DataOf<T>> = {
+  root: HTMLElement;
+  query: Query<T, TData>;
+  reset: () => void;
+  error: unknown;
+  dispose: () => void;
+};
+
+/** Renders a query between `<Errored>` and `<Loading>`. */
+const openPage = <T extends Artifact<'query'>, TData>(
+  client: Client,
+  create: () => Query<T, TData>,
+  view: (data: TData) => JSX.Element,
+): Page<T, TData> => {
+  const root = document.createElement('div');
+  const page = { root } as unknown as Page<T, TData>;
+
+  const View = () => {
+    const query = create();
+    page.query = query;
+    return <p>{view(query.data)}</p>;
+  };
+
+  page.dispose = render(
+    () => (
+      <ClientProvider client={client}>
+        <Errored
+          fallback={(error, reset) => {
+            page.error = error();
+            page.reset = reset;
+            return <p>failed</p>;
+          }}
+        >
+          <Loading fallback={<p>loading</p>}>
+            <View />
+          </Loading>
+        </Errored>
+      </ClientProvider>
+    ),
+    root,
+  );
+  cleanups.push(page.dispose);
+  flush();
+
+  return page;
+};
+
+const showUser = (data: DataOf<typeof GetUser> | undefined): string => {
+  if (data === undefined) return 'skipped';
+  return data.user === null ? 'no user' : `${data.user.name} likes: ${data.user.likes}`;
+};
+
+const openUser = (
+  client: Client,
+  options?: Accessor<CreateQueryOptions<typeof GetUser>>,
+  id: Accessor<string> = () => '1',
+) =>
+  openPage(
+    client,
+    () =>
+      createQuery(
+        GetUser,
+        () => ({ id: id() }),
+        () => ({ ...options?.() }),
+      ),
+    showUser,
+  );
+
+const createUser = (likes: number, id = '1'): DataOf<typeof GetUser> => ({
+  user: { __typename: 'User', id, name: `Name of ${id}`, likes, balance: new Money(100) },
+});
+
+describe('createQuery', () => {
+  it('shows the fallback until the first result', async () => {
+    const { client, subjects } = createMockClient();
+    const { root } = openPage(
+      client,
+      () => createQuery(mockQuery),
+      (data) => (data as { name: string }).name,
+    );
+
+    expect(root.textContent).toBe('loading');
 
     subjects.query.next(makeResult({ id: '1', name: 'Alice' }));
+    await tick();
 
-    expect(result.current.loading).toBe(false);
-    expect(result.current.data).toEqual({ id: '1', name: 'Alice' });
-    expect(result.current.error).toBeUndefined();
-    dispose();
+    expect(root.textContent).toBe('Alice');
   });
 
-  it('should handle errors', () => {
+  it('sends an error without data to the error boundary', async () => {
     const { client, subjects } = createMockClient();
-    const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
+    const page = openPage(
+      client,
+      () => createQuery(mockQuery),
+      (data) => (data as { name: string }).name,
+    );
 
     subjects.query.next(makeResult(undefined, { errors: [{ message: 'Not found' }] }));
+    await tick();
 
-    expect(result.current.loading).toBe(false);
-    expect(result.current.error).toBeInstanceOf(AggregatedError);
-    expect(result.current.error!.errors[0]!.message).toBe('Not found');
-    dispose();
+    expect(page.root.textContent).toBe('failed');
+    expect(page.error).toBeInstanceOf(AggregatedError);
+    expect((page.error as AggregatedError).errors[0]!.message).toBe('Not found');
   });
 
-  it('should not execute when skip is true', () => {
+  it('should not execute when skip is true', async () => {
     const { client } = createMockClient();
     const { result, dispose } = renderPrimitive(
       () => createQuery(mockQuery, undefined, () => ({ skip: true })),
       client,
     );
+    await tick();
 
-    expect(result.current.loading).toBe(false);
     expect(result.current.data).toBeUndefined();
+    expect(isPending(() => result.current.data)).toBe(false);
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).not.toHaveBeenCalled();
     dispose();
@@ -69,11 +240,10 @@ describe('createQuery', () => {
     );
 
     expect(result.current.data).toEqual(initialData);
-    expect(result.current.loading).toBe(false);
     dispose();
   });
 
-  it('should update data after initialData when fetch completes', () => {
+  it('should update data after initialData when fetch completes', async () => {
     const { client, subjects } = createMockClient();
     const initialData = { id: '1', name: 'Prefetched' };
     const { result, dispose } = renderPrimitive(
@@ -82,65 +252,51 @@ describe('createQuery', () => {
     );
 
     expect(result.current.data).toEqual(initialData);
-    expect(result.current.loading).toBe(false);
 
     subjects.query.next(makeResult({ id: '1', name: 'Updated' }));
+    await tick();
 
     expect(result.current.data).toEqual({ id: '1', name: 'Updated' });
-    expect(result.current.loading).toBe(false);
     dispose();
   });
 
-  it('should re-execute on refetch', () => {
+  it('should unsubscribe on unmount', async () => {
     const { client, subjects } = createMockClient();
     const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     subjects.query.next(makeResult({ id: '1' }));
-
-    expect(result.current.data).toEqual({ id: '1' });
-    // eslint-disable-next-line @typescript-eslint/unbound-method
-    expect(client.executeQuery).toHaveBeenCalledTimes(1);
-
-    result.current.refetch();
-
-    // eslint-disable-next-line @typescript-eslint/unbound-method
-    expect(client.executeQuery).toHaveBeenCalledTimes(2);
-    expect(result.current.loading).toBe(true);
-    dispose();
-  });
-
-  it('should unsubscribe on unmount', () => {
-    const { client, subjects } = createMockClient();
-    const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
-
-    subjects.query.next(makeResult({ id: '1' }));
+    await tick();
 
     dispose();
 
     subjects.query.next(makeResult({ id: '2' }));
+    await tick();
 
     expect(result.current.data).toEqual({ id: '1' });
   });
 
-  it('should update data on multiple results', () => {
+  it('should update data on multiple results', async () => {
     const { client, subjects } = createMockClient();
     const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     subjects.query.next(makeResult({ id: '1', name: 'First' }));
+    await tick();
 
     expect(result.current.data).toEqual({ id: '1', name: 'First' });
 
     subjects.query.next(makeResult({ id: '1', name: 'Second' }));
+    await tick();
 
     expect(result.current.data).toEqual({ id: '1', name: 'Second' });
     dispose();
   });
 
-  it('should apply patch-based updates', () => {
+  it('should apply patch-based updates', async () => {
     const { client, subjects } = createMockClient();
     const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     subjects.query.next(makeResult({ id: '1', name: 'Alice' }));
+    await tick();
 
     expect(result.current.data).toEqual({ id: '1', name: 'Alice' });
 
@@ -153,25 +309,93 @@ describe('createQuery', () => {
         },
       }),
     );
+    await tick();
 
     expect(result.current.data).toEqual({ id: '1', name: 'Bob' });
     dispose();
   });
 
-  it('should expose metadata', () => {
+  it('should expose metadata', async () => {
     const { client, subjects } = createMockClient();
     const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     const testMetadata = { cache: { stale: true } };
     subjects.query.next(makeResult({ id: '1' }, { metadata: testMetadata }));
+    await tick();
 
     expect(result.current.metadata).toEqual(testMetadata);
     dispose();
   });
+
+  it('shows cached data without a fallback', async () => {
+    const server = createServer();
+    await server.query(GetUser, { id: '1' });
+
+    const { root } = openUser(server.client);
+
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it.each(['cache-first', 'cache-only'] as const)('shows a null root field as data: %s', async (fetchPolicy) => {
+    const server = createServer();
+    await server.query(GetUser, { id: '1' }, { user: null });
+    const { root, query } = openUser(server.client, () => ({ fetchPolicy }));
+    await tick();
+
+    expect(root.textContent).toBe('no user');
+    expect(query.data).toEqual({ user: null });
+  });
 });
 
 describe('createQuery data ownership', () => {
-  it('resets data atomically when variables change (async source)', () => {
+  it('keeps variables and data paired while new variables load', async () => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const seen: string[] = [];
+    const { root, query } = openPage(
+      server.client,
+      () => {
+        const user = createQuery(GetUser, () => ({ id: id() }));
+        createEffect(
+          () => `${id()}:${user.data.user?.id}`,
+          (pair) => void seen.push(pair),
+        );
+        return user;
+      },
+      showUser,
+    );
+    await server.respond();
+    expect(isPending(() => query.data)).toBe(false);
+
+    setId('2');
+    await tick();
+
+    expect(isPending(() => query.data)).toBe(true);
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+    expect(query.data.user?.id).toBe('1');
+
+    await server.respond();
+
+    expect(isPending(() => query.data)).toBe(false);
+    expect(root.textContent).toBe('Name of 2 likes: 1');
+    expect(seen).toEqual(['1:1', '2:2']);
+  });
+
+  it.each([
+    [
+      'a root without an id',
+      { user: { id: 'u1', name: 'first' } },
+      { user: { id: 'u2', name: 'second' } },
+      { user: { id: 'u1', name: 'first' } },
+    ],
+    [
+      'a class scalar',
+      { user: { id: 'u1', balance: new Money(1) } },
+      { user: { id: 'u1', balance: new Money(2) } },
+      { user: { id: 'u1', balance: new Money(1) } },
+    ],
+  ])('keeps the previous payload untouched while new variables load: %s', async (_name, first, second, firstCopy) => {
     const { client, subjects } = createMockClient();
     const [id, setId] = createSignal('a');
     const { result, dispose } = renderPrimitive(
@@ -179,59 +403,32 @@ describe('createQuery data ownership', () => {
       client,
     );
 
-    subjects.query.next(makeResult({ id: 'a', name: 'first' }));
-    expect(result.current.data).toEqual({ id: 'a', name: 'first' });
+    subjects.query.next(makeResult(first));
+    await tick();
+    expect(result.current.data).toEqual(firstCopy);
 
     setId('b');
+    await tick();
+    expect(isPending(() => result.current.data)).toBe(true);
+    expect(result.current.data).toEqual(firstCopy);
 
-    expect(result.current.data).toBeUndefined();
-    expect(result.current.loading).toBe(true);
-    expect(result.current.error).toBeUndefined();
-    expect(result.current.previousData).toEqual({ id: 'a', name: 'first' });
-
-    subjects.query.next(makeResult({ id: 'b', name: 'second' }));
-
-    expect(result.current.data).toEqual({ id: 'b', name: 'second' });
-    expect(result.current.previousData).toEqual({ id: 'a', name: 'first' });
+    subjects.query.next(makeResult(second));
+    await tick();
+    expect(result.current.data).toEqual(second);
+    // The new payload must not be written into the old one, which others may hold too.
+    expect(first).toEqual(firstCopy);
     dispose();
   });
 
-  it('keeps previousData faithful across a key change with an id-less payload root', () => {
-    const { client, subjects } = createMockClient();
-    const [id, setId] = createSignal('a');
-    const { result, dispose } = renderPrimitive(
-      () => createQuery(mockQuery as MockQueryWithVars, () => ({ id: id() })),
-      client,
-    );
-
-    subjects.query.next(makeResult({ user: { id: 'u1', name: 'first' } }));
-    expect(result.current.data).toEqual({ user: { id: 'u1', name: 'first' } });
-
-    setId('b');
-    expect(result.current.previousData).toEqual({ user: { id: 'u1', name: 'first' } });
-
-    subjects.query.next(makeResult({ user: { id: 'u2', name: 'second' } }));
-
-    expect(result.current.data).toEqual({ user: { id: 'u2', name: 'second' } });
-    expect(result.current.previousData).toEqual({ user: { id: 'u1', name: 'first' } });
-    dispose();
-  });
-
-  it('carries non-plain scalar values into previousData by reference', () => {
+  it('carries dates by reference', async () => {
     const { client, subjects } = createMockClient();
     const stamp = new Date('2020-01-01T00:00:00.000Z');
-    const [id, setId] = createSignal('a');
-    const { result, dispose } = renderPrimitive(
-      () => createQuery(mockQuery as MockQueryWithVars, () => ({ id: id() })),
-      client,
-    );
+    const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     subjects.query.next(makeResult({ user: { id: 'u1', createdAt: stamp } }));
+    await tick();
 
-    setId('b');
-    subjects.query.next(makeResult({ user: { id: 'u2', createdAt: new Date('2021-01-01T00:00:00.000Z') } }));
-
-    expect((result.current.previousData as { user: { createdAt: Date } }).user.createdAt).toBe(stamp);
+    expect((result.current.data as { user: { createdAt: Date } }).user.createdAt).toBe(stamp);
     dispose();
   });
 
@@ -239,7 +436,7 @@ describe('createQuery data ownership', () => {
     const executeQuery = vi.fn((_artifact: unknown, variables: unknown) =>
       fromValue(makeResult({ echo: stringify(variables) })),
     );
-    const client = { executeQuery } as unknown as Client;
+    const client = { executeQuery, maybeExtension: () => {} } as unknown as Client;
     const [id, setId] = createSignal('a');
     const { result, dispose } = renderPrimitive(
       () => createQuery(mockQuery as MockQueryWithVars, () => ({ id: id() })),
@@ -247,16 +444,16 @@ describe('createQuery data ownership', () => {
     );
 
     expect(result.current.data).toEqual({ echo: stringify({ id: 'a' }) });
-    expect(result.current.loading).toBe(false);
 
     setId('b');
+    flush();
 
     expect(result.current.data).toEqual({ echo: stringify({ id: 'b' }) });
-    expect(result.current.loading).toBe(false);
+    expect(isPending(() => result.current.data)).toBe(false);
     dispose();
   });
 
-  it('keeps data while skipped with unchanged variables, resets when variables changed under skip', () => {
+  it('keeps data while skipped with unchanged variables, resets when variables changed under skip', async () => {
     const { client, subjects } = createMockClient();
     const [id, setId] = createSignal('a');
     const [skip, setSkip] = createSignal(false);
@@ -271,17 +468,18 @@ describe('createQuery data ownership', () => {
     );
 
     subjects.query.next(makeResult({ id: 'a' }));
+    await tick();
     expect(result.current.data).toEqual({ id: 'a' });
 
     setSkip(true);
+    flush();
     expect(result.current.data).toEqual({ id: 'a' });
-    expect(result.current.loading).toBe(false);
 
     setId('b');
+    flush();
 
     expect(result.current.data).toBeUndefined();
-    expect(result.current.loading).toBe(false);
-    expect(result.current.previousData).toEqual({ id: 'a' });
+    expect(isPending(() => result.current.data)).toBe(false);
     dispose();
   });
 
@@ -300,16 +498,12 @@ describe('createQuery data ownership', () => {
     );
 
     expect(result.current.data).toEqual({ id: 'a', name: 'first' });
-    expect(result.current.loading).toBe(false);
 
-    batch(() => {
-      setSeed({ id: 'b', name: 'second' });
-      setId('b');
-    });
+    setSeed({ id: 'b', name: 'second' });
+    setId('b');
+    flush();
 
     expect(result.current.data).toEqual({ id: 'b', name: 'second' });
-    expect(result.current.loading).toBe(false);
-    expect(result.current.previousData).toEqual({ id: 'a', name: 'first' });
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).toHaveBeenCalledTimes(2);
     dispose();
@@ -330,22 +524,25 @@ describe('createQuery data ownership', () => {
     );
 
     expect(result.current.data).toEqual({ id: 'a', name: 'first' });
-    expect(result.current.loading).toBe(false);
 
-    batch(() => {
-      setSeed({ id: 'b', name: 'second' });
-      setId('b');
-    });
+    setSeed({ id: 'b', name: 'second' });
+    setId('b');
+    flush();
 
     expect(result.current.data).toEqual({ id: 'b', name: 'second' });
-    expect(result.current.loading).toBe(false);
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).not.toHaveBeenCalled();
     dispose();
   });
 
   it('warns when the same initialData reference is reused across keys', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const report = console.warn;
+    const warnings: string[] = [];
+    // Only the warning under test is kept from the check for Solid's diagnostics.
+    const warn = vi.spyOn(console, 'warn').mockImplementation((message: unknown, ...rest: unknown[]) => {
+      if (typeof message === 'string' && message.startsWith('[mearie]')) warnings.push(message);
+      else report(message, ...rest);
+    });
     const { client } = createMockClient();
     const shared = { id: 'a', name: 'first' };
     const [id, setId] = createSignal('a');
@@ -358,14 +555,225 @@ describe('createQuery data ownership', () => {
         ),
       client,
     );
+    flush();
+    expect(warnings).toEqual([]);
 
     setId('b');
+    flush();
 
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0]?.[0]).toContain('[mearie]');
-    expect(warn.mock.calls[0]?.[0]).toContain('initialData');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('initialData');
     warn.mockRestore();
     dispose();
+  });
+
+  it('shows the result over initialData, and keeps initialData when the request fails', async () => {
+    const server = createServer();
+    const page = openUser(server.client, () => ({ initialData: createUser(0) }));
+    expect(page.root.textContent).toBe('Name of 1 likes: 0');
+
+    await server.fail();
+    expect(page.root.textContent).toBe('Name of 1 likes: 0');
+
+    const refetched = page.query.refetch();
+    await server.respond();
+    await refetched;
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+  });
+
+  it('does not write into initialData that comes from a store', async () => {
+    const server = createServer();
+    const [store, setStore] = createStore({ initialData: createUser(0) });
+    const { root } = openUser(server.client, () => ({ initialData: store.initialData }));
+    expect(root.textContent).toBe('Name of 1 likes: 0');
+
+    await server.respond();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+    expect(store.initialData.user?.likes).toBe(0);
+
+    setStore((draft) => {
+      draft.initialData.user!.likes = 5;
+    });
+    flush();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('does not share identity between items of different types with the same id', async () => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const { query } = openPage(
+      server.client,
+      () => createQuery(GetCredits, () => ({ id: id() })),
+      (data) => data.credits.map((credit) => credit.name).join(', '),
+    );
+    await server.respond({ credits: [{ __typename: 'Cast', id: '1', name: 'Actor' }] });
+    const cast = query.data.credits[0];
+
+    setId('2');
+    await tick();
+    await server.respond({
+      credits: [
+        { __typename: 'Crew', id: '1', name: 'Director' },
+        { __typename: 'Cast', id: '1', name: 'Actor' },
+      ],
+    });
+
+    expect(query.data.credits.map(({ name }) => name)).toEqual(['Director', 'Actor']);
+    expect(query.data.credits[0]).not.toBe(cast);
+    expect(query.data.credits[1]).toBe(cast);
+    expect(cast).toEqual({ __typename: 'Cast', id: '1', name: 'Actor' });
+  });
+});
+
+describe('createQuery skip', () => {
+  it('applies skip immediately and does not hold other updates', async () => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const [skip, setSkip] = createSignal(false);
+    const [other, setOther] = createSignal('before');
+    const { root } = openPage(
+      server.client,
+      () =>
+        createQuery(
+          GetUser,
+          () => ({ id: id() }),
+          () => ({ skip: skip() }),
+        ),
+      (data) => `${id()} ${skip()} ${other()} ${showUser(data)}`,
+    );
+    await server.respond();
+    expect(root.textContent).toBe('1 false before Name of 1 likes: 1');
+
+    setSkip(true);
+    setId('2');
+    setOther('after');
+    flush();
+
+    expect(root.textContent).toBe('2 true after skipped');
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('applies skip immediately while a request is out', async () => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const [skip, setSkip] = createSignal(false);
+    const { root } = openUser(server.client, () => ({ skip: skip() }), id);
+    await server.respond();
+
+    setId('2');
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    setSkip(true);
+    await tick();
+    expect(root.textContent).toBe('skipped');
+  });
+
+  it('commits a skip release together with the first result', async () => {
+    const server = createServer();
+    const [skip, setSkip] = createSignal(true);
+    const { root } = openPage(
+      server.client,
+      () =>
+        createQuery(
+          GetUser,
+          () => ({ id: '1' }),
+          () => ({ skip: skip() }),
+        ),
+      (data) => `${skip()} ${showUser(data)}`,
+    );
+    expect(root.textContent).toBe('true skipped');
+
+    setSkip(false);
+    await tick();
+    expect(root.textContent).toBe('true skipped');
+
+    await server.respond();
+    expect(root.textContent).toBe('false Name of 1 likes: 1');
+  });
+
+  it('leaves the error boundary when a failed query is skipped', async () => {
+    const server = createServer();
+    const [skip, setSkip] = createSignal(false);
+    const { root } = openUser(server.client, () => ({ skip: skip() }));
+    await server.fail();
+    expect(root.textContent).toBe('failed');
+
+    setSkip(true);
+    await tick();
+    expect(root.textContent).toBe('skipped');
+  });
+});
+
+describe('createQuery errors', () => {
+  it('keeps the screen when a request fails with data present, and recovers on the next result', async () => {
+    const server = createServer();
+    await server.query(GetUser, { id: '1' });
+    const { root } = openUser(server.client, () => ({ fetchPolicy: 'cache-and-network' }));
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    await server.fail();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    await server.like('1');
+    expect(root.textContent).toBe('Name of 1 likes: 2');
+  });
+
+  it('sends a @required violation to the error boundary even with data present', async () => {
+    const server = createServer();
+    const page = openPage(
+      server.client,
+      () => createQuery(GetRequiredUser, () => ({ id: '1' })),
+      (data) => data.user?.name,
+    );
+    await server.respond({ user: { __typename: 'User', id: '1', name: 'Alice' } });
+    expect(page.root.textContent).toBe('Alice');
+
+    const user = { ...createUser(1).user, name: null, balance: 100 };
+    await server.query(GetUser, { id: '1' }, { user } as unknown as DataOf<typeof GetUser>);
+
+    expect(page.root.textContent).toBe('failed');
+    expect((page.error as AggregatedError).errors.map((error) => isExchangeError(error, 'required'))).toEqual([true]);
+
+    await server.query(GetUser, { id: '1' });
+    expect(page.root.textContent).toBe('Name of 1');
+  });
+
+  it('sends a cache-only miss to the error boundary', async () => {
+    const server = createServer();
+    const page = openUser(server.client, () => ({ fetchPolicy: 'cache-only' }));
+    await tick();
+
+    expect(page.root.textContent).toBe('failed');
+    expect(page.error).toBeInstanceOf(AggregatedError);
+    const [error] = (page.error as AggregatedError).errors;
+    expect(error?.message).toBe('Query data not found in cache');
+    expect(isExchangeError(error, 'cache')).toBe(true);
+    expect(server.requests).toEqual([]);
+  });
+
+  it('keeps initialData on a cache-only miss', async () => {
+    const server = createServer();
+    const { root } = openUser(server.client, () => ({ fetchPolicy: 'cache-only', initialData: createUser(5) }));
+    await tick();
+
+    expect(root.textContent).toBe('Name of 1 likes: 5');
+    expect(server.requests).toEqual([]);
+  });
+
+  it('leaves the error boundary when variables change', async () => {
+    const server = createServer();
+    const [id, setId] = createSignal('1');
+    const { root } = openUser(server.client, undefined, id);
+    await server.fail();
+    expect(root.textContent).toBe('failed');
+
+    setId('2');
+    await tick();
+    await server.respond();
+
+    expect(root.textContent).toBe('Name of 2 likes: 1');
   });
 });
 
@@ -386,6 +794,20 @@ describe('createQuery re-execution dependencies', () => {
     expect(client.executeQuery).toHaveBeenCalledTimes(1);
 
     setUnrelated(1);
+    flush();
+
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    expect(client.executeQuery).toHaveBeenCalledTimes(1);
+    dispose();
+  });
+
+  it('does not re-execute when the variables are a new object with the same content', () => {
+    const { client } = createMockClient();
+    const [variables, setVariables] = createSignal({ id: 'a' });
+    const { dispose } = renderPrimitive(() => createQuery(mockQuery as MockQueryWithVars, variables), client);
+
+    setVariables({ id: 'a' });
+    flush();
 
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).toHaveBeenCalledTimes(1);
@@ -404,6 +826,7 @@ describe('createQuery re-execution dependencies', () => {
     expect(client.executeQuery).toHaveBeenCalledTimes(1);
 
     setFetchPolicy('network-only');
+    flush();
 
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(client.executeQuery).toHaveBeenCalledTimes(2);
@@ -429,37 +852,40 @@ describe('createQuery modal reopen regression', () => {
         () => ({ skip: ids().length === 0 }),
       );
 
-      createEffect(() => {
-        seen.push(JSON.stringify(query.data ?? null));
-      });
+      createEffect(
+        () => JSON.stringify(query.data ?? null),
+        (snapshot) => void seen.push(snapshot),
+      );
 
       return query;
     }, client);
+    flush();
 
     expect(result.current.data).toEqual({ items: [{ id: 'a', secret: 'alpha' }] });
 
     // close: skip + variables reset in one change
     setIds([]);
+    flush();
     expect(result.current.data).toBeUndefined();
-    expect(result.current.loading).toBe(false);
 
     // reopen with a different key
     const before = seen.length;
     setIds(['b']);
+    flush();
 
     expect(result.current.data).toEqual({ items: [{ id: 'b', secret: null }] });
-    expect(result.current.loading).toBe(false);
-    expect(seen.slice(before).some((snapshot) => snapshot.includes('alpha'))).toBe(false);
+    expect(seen.slice(before)).toEqual([JSON.stringify({ items: [{ id: 'b', secret: null }] })]);
     dispose();
   });
 });
 
 describe('createQuery fine-grained reactivity', () => {
-  it('preserves data reference identity through a patch', () => {
+  it('preserves data reference identity through a patch', async () => {
     const { client, subjects } = createMockClient();
     const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     subjects.query.next(makeResult({ id: 'a', name: 'first' }));
+    await tick();
 
     const before = result.current.data;
     expect(before).toEqual({ id: 'a', name: 'first' });
@@ -469,17 +895,19 @@ describe('createQuery fine-grained reactivity', () => {
         metadata: { cache: { patches: [{ type: 'set', path: ['name'], value: 'second' }] } },
       }),
     );
+    await tick();
 
     expect(result.current.data).toBe(before);
     expect(result.current.data).toEqual({ id: 'a', name: 'second' });
     dispose();
   });
 
-  it('serves the new root when a root-level set patch replaces the payload', () => {
+  it('serves the new root when a root-level set patch replaces the payload', async () => {
     const { client, subjects } = createMockClient();
     const { result, dispose } = renderPrimitive(() => createQuery(mockQuery), client);
 
     subjects.query.next(makeResult({ id: 'a', name: 'first' }));
+    await tick();
     expect(result.current.data).toEqual({ id: 'a', name: 'first' });
 
     subjects.query.next(
@@ -487,6 +915,7 @@ describe('createQuery fine-grained reactivity', () => {
         metadata: { cache: { patches: [{ type: 'set', path: [], value: { id: 'b', name: 'second' } }] } },
       }),
     );
+    await tick();
 
     expect(result.current.data).toEqual({ id: 'b', name: 'second' });
 
@@ -495,12 +924,13 @@ describe('createQuery fine-grained reactivity', () => {
         metadata: { cache: { patches: [{ type: 'set', path: ['name'], value: 'third' }] } },
       }),
     );
+    await tick();
 
     expect(result.current.data).toEqual({ id: 'b', name: 'third' });
     dispose();
   });
 
-  it('re-runs only the effects that read the changed field, and no data reader on refetch', () => {
+  it('re-runs only the effects that read the changed field, and no data reader on refetch', async () => {
     const { client, subjects } = createMockClient();
     let nameRuns = 0;
     let otherRuns = 0;
@@ -509,20 +939,29 @@ describe('createQuery fine-grained reactivity', () => {
     const { result, dispose } = renderPrimitive(() => {
       const query = createQuery(mockQuery);
 
-      createEffect(() => {
-        seenName = (query.data as { name?: string } | undefined)?.name;
-        nameRuns += 1;
-      });
+      createEffect(
+        () => {
+          nameRuns += 1;
+          return (query.data as { name?: string }).name;
+        },
+        (name) => {
+          seenName = name;
+        },
+      );
 
-      createEffect(() => {
-        void (query.data as { other?: string } | undefined)?.other;
-        otherRuns += 1;
-      });
+      createEffect(
+        () => {
+          otherRuns += 1;
+          return (query.data as { other?: string }).other;
+        },
+        () => {},
+      );
 
       return query;
     }, client);
 
     subjects.query.next(makeResult({ id: 'a', name: 'first', other: 'x' }));
+    await tick();
 
     expect(result.current.data).toEqual({ id: 'a', name: 'first', other: 'x' });
     const baseNameRuns = nameRuns;
@@ -533,6 +972,7 @@ describe('createQuery fine-grained reactivity', () => {
         metadata: { cache: { patches: [{ type: 'set', path: ['other'], value: 'y' }] } },
       }),
     );
+    await tick();
 
     expect(otherRuns).toBe(baseOtherRuns + 1);
     expect(nameRuns).toBe(baseNameRuns);
@@ -542,17 +982,549 @@ describe('createQuery fine-grained reactivity', () => {
         metadata: { cache: { patches: [{ type: 'set', path: ['name'], value: 'second' }] } },
       }),
     );
+    await tick();
 
     expect(nameRuns).toBe(baseNameRuns + 1);
     expect(seenName).toBe('second');
     expect(otherRuns).toBe(baseOtherRuns + 1);
     expect(result.current.data).toEqual({ id: 'a', name: 'second', other: 'y' });
 
-    result.current.refetch();
+    const answer = Promise.withResolvers<unknown>();
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    vi.mocked(client.query).mockReturnValue(answer.promise as never);
+    const refetched = result.current.refetch();
+    await tick();
 
-    expect(result.current.loading).toBe(true);
     expect(nameRuns).toBe(baseNameRuns + 1);
     expect(otherRuns).toBe(baseOtherRuns + 1);
+
+    answer.resolve({ id: 'a', name: 'second', other: 'y' });
+    await refetched;
+    await tick();
+
+    expect(nameRuns).toBe(baseNameRuns + 1);
+    expect(otherRuns).toBe(baseOtherRuns + 1);
+    dispose();
+  });
+});
+
+describe('createQuery with optimistic responses', () => {
+  it('shows an optimistic response inside a user action, then the server value', async () => {
+    const server = createServer();
+    const { root } = openUser(server.client);
+    await server.respond();
+
+    const like = action(function* () {
+      yield server.client.mutation(
+        LikeUser,
+        { id: '1' },
+        { metadata: { cache: { optimisticResponse: { likeUser: { __typename: 'User', id: '1', likes: 50 } } } } },
+      );
+    });
+    const liked = like();
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 50');
+
+    server.user.likes = 2;
+    await server.respond();
+    await liked;
+    await tick();
+    expect(root.textContent).toBe('Name of 1 likes: 2');
+  });
+});
+
+const policies = {
+  'cache-first': { fetchPolicy: 'cache-first' },
+  'cache-and-network': { fetchPolicy: 'cache-and-network' },
+  'network-only': { fetchPolicy: 'network-only' },
+  'cache-only': { fetchPolicy: 'cache-only' },
+  'no cacheExchange': { exchanges: withoutCache },
+  'cacheExchange({ fetchPolicy: network-only })': {
+    exchanges: (http) => [cacheExchange({ fetchPolicy: 'network-only' }), http],
+  },
+  'dedupExchange in front of the cache': { exchanges: (http) => [dedupExchange(), cacheExchange(), http] },
+} satisfies Record<string, { fetchPolicy?: FetchPolicy; exchanges?: (http: Exchange) => Exchange[] }>;
+
+type PolicyName = keyof typeof policies;
+
+const policyNames = Object.keys(policies) as PolicyName[];
+
+/** Opens the user with one like, and forgets the requests this took. */
+const openLoadedUser = async (name: PolicyName, id?: Accessor<string>) => {
+  const { fetchPolicy, exchanges }: { fetchPolicy?: FetchPolicy; exchanges?: (http: Exchange) => Exchange[] } =
+    policies[name];
+  const server = createServer(exchanges);
+  if (fetchPolicy === 'cache-only') await server.query(GetUser, { id: '1' });
+
+  const page = openUser(server.client, () => ({ fetchPolicy }), id);
+  await tick();
+  if (server.waiting.length > 0) await server.respond();
+  expect(page.root.textContent).toBe('Name of 1 likes: 1');
+  server.requests.length = 0;
+
+  return { server, page };
+};
+
+/** Tells what became of a promise once everything that is queued has run. */
+const settledState = async (promise: Promise<unknown>): Promise<string> => {
+  let state = 'waiting';
+  promise.then(
+    () => {
+      state = 'resolved';
+    },
+    () => {
+      state = 'rejected';
+    },
+  );
+  await tick();
+  return state;
+};
+
+describe.each(policyNames)('refetch: %s', (name) => {
+  it('sends one request and resolves once data is readable', async () => {
+    const { server, page } = await openLoadedUser(name);
+
+    server.user.likes = 9;
+    const read = page.query.refetch().then(() => page.query.data?.user?.likes);
+    server.waiting.unshift(await server.next());
+    expect(server.requests).toEqual(['GetUser:{"id":"1"}']);
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+
+    await server.respond();
+    expect(await read).toBe(9);
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+    await tick();
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('works inside a user action', async () => {
+    const { server, page } = await openLoadedUser(name);
+    const [note, setNote] = createSignal('before');
+
+    server.user.likes = 9;
+    const reload = action(function* () {
+      setNote('after');
+      yield page.query.refetch();
+    });
+    const reloaded = reload();
+    await tick();
+    expect(note()).toBe('before');
+
+    await server.respond();
+    expect(await settledState(reloaded)).toBe('resolved');
+    expect(note()).toBe('after');
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('works inside a user action that changed the query before', async () => {
+    const { server, page } = await openLoadedUser(name);
+
+    const like = action(function* () {
+      yield server.client.mutation(LikeUser, { id: '1' });
+      yield page.query.refetch();
+    });
+    const liked = like();
+    await tick();
+    server.user.likes = 2;
+    await server.respond();
+    await tick();
+    server.user.likes = 9;
+    await server.respond();
+
+    expect(await settledState(liked)).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+  });
+
+  it('works inside a user action that changed the variables before', async () => {
+    const [id, setId] = createSignal('1');
+    const { server, page } = await openLoadedUser(name, id);
+
+    const open = action(function* () {
+      setId('2');
+      yield page.query.refetch();
+    });
+    const opened = open();
+    server.waiting.unshift(await server.next());
+    expect(server.requests).toContain('GetUser:{"id":"2"}');
+    expect(server.requests).not.toContain('GetUser:{"id":"1"}');
+    while (server.waiting.length > 0) await server.respond();
+
+    expect(await settledState(opened)).toBe('resolved');
+    await tick();
+    expect(page.root.textContent).toBe('Name of 2 likes: 1');
+  });
+
+  it('rejects with AggregatedError and keeps the screen', async () => {
+    const { server, page } = await openLoadedUser(name);
+
+    const refetched = page.query.refetch();
+    await tick();
+    await server.fail();
+
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+    expect(server.requests).toHaveLength(1);
+
+    server.user.likes = 9;
+    const retried = page.query.refetch();
+    await tick();
+    await server.respond();
+    await retried;
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+  });
+
+  it('recovers from a failed first load through refetch', async () => {
+    const { fetchPolicy, exchanges }: { fetchPolicy?: FetchPolicy; exchanges?: (http: Exchange) => Exchange[] } =
+      policies[name];
+    const server = createServer(exchanges);
+    const page = openUser(server.client, () => ({ fetchPolicy }));
+    await tick();
+    if (server.waiting.length > 0) await server.fail();
+    expect(page.root.textContent).toBe('failed');
+
+    const failedAgain = page.query.refetch();
+    await tick();
+    await server.fail();
+    await expect(failedAgain).rejects.toBeInstanceOf(AggregatedError);
+    expect(page.root.textContent).toBe('failed');
+
+    const refetched = page.query.refetch();
+    await tick();
+    await server.respond();
+    await refetched;
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+  });
+
+  it('settles refetch after unmount without diagnostics', async () => {
+    const { server, page } = await openLoadedUser(name);
+
+    const refetched = page.query.refetch();
+    await tick();
+    page.dispose();
+    await server.respond();
+
+    expect(await settledState(refetched)).toBe('resolved');
+  });
+});
+
+describe('refetch', () => {
+  it.each(['cache-first', 'cache-and-network', 'cache-only', 'dedupExchange in front of the cache'] as const)(
+    'keeps receiving cache updates after refetch: %s',
+    async (name) => {
+      const { server, page } = await openLoadedUser(name);
+
+      const refetched = page.query.refetch();
+      await tick();
+      await server.respond();
+      await refetched;
+      await server.like('1');
+
+      expect(page.root.textContent).toBe('Name of 1 likes: 2');
+    },
+  );
+
+  // Not with `dedupExchange`: it stops passing updates to a query once the same query is sent again.
+  it.each(['cache-first', 'cache-and-network', 'cache-only'] as const)(
+    'keeps receiving cache updates after a failed refetch: %s',
+    async (name) => {
+      const { server, page } = await openLoadedUser(name);
+
+      const refetched = page.query.refetch();
+      await tick();
+      await server.fail();
+      await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+      await server.like('1');
+
+      expect(page.root.textContent).toBe('Name of 1 likes: 2');
+    },
+  );
+
+  it('keeps receiving cache updates after it recovered from a failed first load', async () => {
+    const server = createServer();
+    const page = openUser(server.client);
+    await server.fail();
+
+    const refetched = page.query.refetch();
+    await server.respond();
+    await refetched;
+    await server.like('1');
+
+    expect(page.root.textContent).toBe('Name of 1 likes: 2');
+  });
+
+  it('shows cache updates that arrive while it waits', async () => {
+    const server = createServer();
+    const page = openUser(server.client);
+    await server.respond();
+
+    const refetched = page.query.refetch();
+    const refetch = await server.next();
+    await server.like('1');
+    expect(page.root.textContent).toBe('Name of 1 likes: 2');
+
+    server.waiting.push(refetch);
+    await server.respond();
+    await refetched;
+    expect(page.root.textContent).toBe('Name of 1 likes: 2');
+  });
+
+  it.each(['reset, then refetch', 'refetch, then reset'])(
+    'recovers from a failed first load together with reset: %s',
+    async (order) => {
+      const server = createServer();
+      const page = openUser(server.client);
+      await server.fail();
+      expect(page.root.textContent).toBe('failed');
+
+      if (order === 'reset, then refetch') page.reset();
+      const refetched = page.query.refetch();
+      if (order === 'refetch, then reset') page.reset();
+      await tick();
+      while (server.waiting.length > 0) await server.respond();
+      await refetched;
+
+      expect(page.root.textContent).toBe('Name of 1 likes: 1');
+    },
+  );
+
+  it('does not raise an unhandled rejection when the promise is ignored', async () => {
+    const rejections: unknown[] = [];
+    const record = (reason: unknown) => void rejections.push(reason);
+    process.on('unhandledRejection', record);
+    const { server, page } = await openLoadedUser('cache-first');
+
+    void page.query.refetch();
+    await server.fail();
+    await tick();
+    process.off('unhandledRejection', record);
+
+    expect(rejections).toEqual([]);
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+  });
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+  ])('requests and shows the result while skipped: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    const [id, setId] = createSignal('1');
+    const page = openUser(server.client, () => ({ skip: true }), id);
+    expect(page.root.textContent).toBe('skipped');
+
+    const refetched = page.query.refetch();
+    await server.respond();
+    await refetched;
+    expect(page.root.textContent).toBe('Name of 1 likes: 1');
+    expect(server.requests).toEqual(['GetUser:{"id":"1"}']);
+
+    if (exchanges === withCache) {
+      await server.like('1');
+      expect(page.root.textContent).toBe('Name of 1 likes: 2');
+    }
+
+    setId('2');
+    flush();
+    expect(page.root.textContent).toBe('skipped');
+  });
+
+  it('drops a refetch result when variables changed meanwhile', async () => {
+    for (const exchanges of [withCache, withoutCache]) {
+      const server = createServer(exchanges);
+      const [id, setId] = createSignal('1');
+      const page = openUser(server.client, undefined, id);
+      await server.respond();
+
+      const refetched = page.query.refetch();
+      const refetch = await server.next();
+      setId('2');
+      const load = await server.next();
+      expect(server.requests.slice(1)).toEqual(['GetUser:{"id":"1"}', 'GetUser:{"id":"2"}']);
+
+      server.waiting.push(refetch);
+      await server.respond({ user: { ...createUser(99).user, balance: 100 } });
+      expect(await settledState(refetched)).toBe('resolved');
+      expect(page.root.textContent).toBe('Name of 1 likes: 1');
+
+      server.waiting.push(load);
+      await server.respond();
+      expect(page.root.textContent).toBe('Name of 2 likes: 1');
+      expect(server.requests).toHaveLength(3);
+    }
+  });
+
+  it('never pairs a refetch result with other variables, whenever they change', async () => {
+    for (let delay = 0; delay < 12; delay += 1) {
+      const server = createServer(withoutCache);
+      const [id, setId] = createSignal('1');
+      const page = openPage(
+        server.client,
+        () => createQuery(GetUser, () => ({ id: id() })),
+        (data) => `${id()}:${data.user?.id}`,
+      );
+      await server.respond();
+
+      const refetched = page.query.refetch();
+      const { operation, answer } = await server.next();
+      answer.resolve(answerUser(operation));
+      for (let i = 0; i < delay; i += 1) await Promise.resolve();
+      setId('2');
+      await tick();
+      expect(page.root.textContent).toBe('1:1');
+
+      await server.respond();
+      expect(page.root.textContent).toBe('2:2');
+      expect(await settledState(refetched)).toBe('resolved');
+    }
+  });
+
+  it('settles both promises when refetch is called twice', async () => {
+    for (const exchanges of [withCache, withoutCache]) {
+      const server = createServer(exchanges);
+      const page = openUser(server.client);
+      await server.respond();
+
+      const first = page.query.refetch();
+      const second = page.query.refetch();
+      server.user.likes = 8;
+      await server.respond();
+      server.user.likes = 9;
+      await server.respond();
+
+      expect(await settledState(Promise.all([first, second]))).toBe('resolved');
+      expect(page.root.textContent).toBe('Name of 1 likes: 9');
+    }
+  });
+
+  it('uses the variables that were set right before it', async () => {
+    const server = createServer(withoutCache);
+    const [id, setId] = createSignal('1');
+    const page = openUser(server.client, () => ({ skip: true }), id);
+
+    setId('2');
+    const refetched = page.query.refetch();
+    await tick();
+    expect(server.requests).toEqual(['GetUser:{"id":"2"}']);
+
+    await server.respond();
+    await refetched;
+    expect(page.root.textContent).toBe('Name of 2 likes: 1');
+  });
+
+  it('waits for variables that are still loading', async () => {
+    const server = createServer(withoutCache);
+    const loaded = Promise.withResolvers<string>();
+    const id = createRoot(() => createMemo(() => loaded.promise));
+    const page = openUser(server.client, undefined, id);
+
+    const refetched = page.query.refetch();
+    await tick();
+    expect(server.requests).toEqual([]);
+
+    loaded.resolve('5');
+    await tick();
+    while (server.waiting.length > 0) await server.respond();
+    await refetched;
+    expect(page.root.textContent).toBe('Name of 5 likes: 1');
+    expect(server.requests).toEqual(['GetUser:{"id":"5"}', 'GetUser:{"id":"5"}']);
+  });
+
+  it('works in an effect that runs again meanwhile', async () => {
+    const server = createServer();
+    const [version, setVersion] = createSignal(0);
+    const refetches: Promise<void>[] = [];
+    const page = openPage(
+      server.client,
+      () => {
+        const query = createQuery(GetUser, () => ({ id: '1' }));
+        createEffect(version, (current) => {
+          if (current > 0) refetches.push(query.refetch());
+        });
+        return query;
+      },
+      showUser,
+    );
+    await server.respond();
+
+    setVersion(1);
+    flush();
+    setVersion(2);
+    flush();
+    await tick();
+    expect(server.requests).toHaveLength(3);
+
+    server.user.likes = 9;
+    await server.respond();
+    await server.respond();
+    expect(await settledState(Promise.all(refetches))).toBe('resolved');
+    expect(page.root.textContent).toBe('Name of 1 likes: 9');
+  });
+
+  it('settles when the component is gone before the new data is readable', async () => {
+    // `dedupExchange` answers later even from the cache, so the component is still waiting for the data by then.
+    const { server, page } = await openLoadedUser('dedupExchange in front of the cache');
+
+    const refetched = page.query.refetch();
+    const { operation, answer } = await server.next();
+    answer.resolve(answerUser(operation));
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    page.dispose();
+
+    expect(await settledState(refetched)).toBe('resolved');
+  });
+
+  it('never lets cache-only request again by itself', async () => {
+    const { server, page } = await openLoadedUser('cache-only');
+    const refetched = page.query.refetch();
+    await server.respond();
+    await refetched;
+    expect(server.requests).toHaveLength(1);
+
+    server.client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+    await tick();
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ['cacheExchange', withCache],
+    ['no cacheExchange', withoutCache],
+  ])('sends a @required violation to the error boundary: %s', async (_name, exchanges) => {
+    const server = createServer(exchanges);
+    const page = openPage(
+      server.client,
+      () => createQuery(GetRequiredUser, () => ({ id: '1' })),
+      (data) => data.user?.name,
+    );
+    await server.respond({ user: { __typename: 'User', id: '1', name: 'Alice' } });
+
+    const refetched = page.query.refetch();
+    await server.respond({ user: { __typename: 'User', id: '1', name: null } });
+
+    await expect(refetched).rejects.toBeInstanceOf(AggregatedError);
+    expect(page.root.textContent).toBe('failed');
+  });
+
+  it('passes the options of the query on, except for the policy', async () => {
+    const { client, subjects } = createMockClient();
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const send = vi.mocked(client.query).mockResolvedValue({ id: 'a' } as never);
+    const metadata = { dedup: { skip: true } };
+    const { signal } = new AbortController();
+    const { result, dispose } = renderPrimitive(
+      () => createQuery(mockQuery, undefined, () => ({ metadata, signal, fetchPolicy: 'cache-first' })),
+      client,
+    );
+    subjects.query.next(makeResult({ id: 'a' }));
+    await tick();
+
+    await result.current.refetch();
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      mockQuery,
+      undefined,
+      expect.objectContaining({ metadata, signal, fetchPolicy: 'network-only' }),
+    );
     dispose();
   });
 });

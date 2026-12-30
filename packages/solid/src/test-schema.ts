@@ -21,14 +21,20 @@ type User = {
 
 type UserVariables = { id: string };
 
+type Credit = { __typename: 'Cast' | 'Crew'; id: string; name: string };
+
 type TestSchemaMeta = SchemaMeta<{
   scalars: { Money: Money };
-  entities: { User: { keyFields: { id: string }; fields: 'id' | 'name' | 'likes' | 'balance' } };
-  queryFields: 'user';
+  entities: {
+    User: { keyFields: { id: string }; fields: 'id' | 'name' | 'likes' | 'balance' };
+    Cast: { keyFields: { id: string }; fields: 'id' | 'name' };
+    Crew: { keyFields: { id: string }; fields: 'id' | 'name' };
+  };
+  queryFields: 'user' | 'credits';
 }>;
 
 export const schema: TestSchemaMeta = {
-  entities: { User: { keyFields: ['id'] } },
+  entities: { User: { keyFields: ['id'] }, Cast: { keyFields: ['id'] }, Crew: { keyFields: ['id'] } },
   inputs: {},
   // Only the types of the scalars are read from the schema.
   scalars: {} as TestSchemaMeta['scalars'],
@@ -76,6 +82,43 @@ export const GetUserLikes: Artifact<
   name: 'GetUserLikes',
   body: 'query GetUserLikes($id: ID!) { user(id: $id) { __typename id likes } }',
   selections: [userField('user', [typename, id, likes], { nullable: true })],
+  variableDefs: idVariableDefs,
+};
+
+export const GetRequiredUser: Artifact<
+  'query',
+  'GetRequiredUser',
+  { user: Pick<User, '__typename' | 'id' | 'name'> | null },
+  UserVariables
+> = {
+  kind: 'query',
+  name: 'GetRequiredUser',
+  body: 'query GetRequiredUser($id: ID!) { user(id: $id) { __typename id name @required(action: THROW) } }',
+  selections: [
+    userField(
+      'user',
+      [typename, id, { ...name, nullable: true, directives: [{ name: 'required', args: { action: 'THROW' } }] }],
+      { nullable: true },
+    ),
+  ],
+  variableDefs: idVariableDefs,
+};
+
+/** A list whose items are of different types, which may share an `id`. */
+export const GetCredits: Artifact<'query', 'GetCredits', { credits: Credit[] }, UserVariables> = {
+  kind: 'query',
+  name: 'GetCredits',
+  body: 'query GetCredits($id: ID!) { credits(id: $id) { __typename id name } }',
+  selections: [
+    {
+      kind: 'Field',
+      name: 'credits',
+      type: 'Credit',
+      array: true,
+      args: { id: { kind: 'variable', name: 'id' } },
+      selections: [typename, id, name],
+    },
+  ],
   variableDefs: idVariableDefs,
 };
 

@@ -1,6 +1,6 @@
-import { Errored, Loading } from 'solid-js';
+import { Errored, Loading, createSignal } from 'solid-js';
 import { generateHydrationScript, renderToStream, renderToString, type JSX } from '@solidjs/web';
-import type { Client, Exchange, FetchPolicy, Operation, OperationResult } from '@mearie/core';
+import type { Client, DataOf, Exchange, FetchPolicy, Operation, OperationResult } from '@mearie/core';
 import {
   AggregatedError,
   ExchangeError,
@@ -12,7 +12,7 @@ import {
 import { pipe, tap } from '@mearie/core/stream';
 import { ClientProvider } from './client-provider.ts';
 import { createQuery } from './create-query.ts';
-import { GetUser, GetUserLikes } from './test-schema.ts';
+import { GetUser, GetUserLikes, Money } from './test-schema.ts';
 import { createTestClient } from './test-utils.tsx';
 
 type Resolve = Parameters<typeof createTestClient>[0]['resolve'];
@@ -34,6 +34,12 @@ export const caught: { error: unknown } = { error: undefined };
 
 /** Every balance `Profile` has read, in order. The markup cannot tell which of them the server had formatted. */
 export const balances: unknown[] = [];
+
+/** What the component of the page that was created last can do. */
+export const controls: { refetch: () => Promise<void>; setSkip: (skip: boolean) => void } = {
+  refetch: () => Promise.reject(new Error('No component was created')),
+  setSkip: () => {},
+};
 
 const Profile = (props: { id: string } & Policy) => {
   const query = createQuery(
@@ -60,8 +66,37 @@ const Name = (props: { id: string } & Policy) => {
     () => ({ id: props.id }),
     () => ({ fetchPolicy: props.fetchPolicy }),
   );
+  controls.refetch = query.refetch;
 
   return <p>{query.data.user?.name}</p>;
+};
+
+const seed: DataOf<typeof GetUser> = {
+  user: { __typename: 'User', id: 'x', name: 'Seed', likes: 0, balance: new Money(1) },
+};
+
+const SeededName = (props: { id: string } & Policy) => {
+  const query = createQuery(
+    GetUser,
+    () => ({ id: props.id }),
+    () => ({ initialData: seed, fetchPolicy: props.fetchPolicy }),
+  );
+  controls.refetch = query.refetch;
+
+  return <p>{query.data.user?.name}</p>;
+};
+
+const SkippedName = (props: { id: string; initialData?: DataOf<typeof GetUser> }) => {
+  const [skip, setSkip] = createSignal(true);
+  const query = createQuery(
+    GetUser,
+    () => ({ id: props.id }),
+    () => ({ skip: skip(), initialData: props.initialData }),
+  );
+  controls.refetch = query.refetch;
+  controls.setSkip = setSkip;
+
+  return <p>{query.data === undefined ? 'skipped' : query.data.user?.name}</p>;
 };
 
 const Likes = (props: { id: string }) => {
@@ -264,6 +299,64 @@ export const fixtures = {
       </ClientProvider>
     ),
     steps: [['GetUser:x']],
+  },
+  initialData: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <SeededName id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [],
+  },
+  // The cache gets the user from the other query.
+  'initialData cached': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <SeededName id="x" />
+        </Boundary>
+        <Boundary name="b">
+          <Name id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x']],
+  },
+  skip: {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <SkippedName id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [],
+  },
+  'skip with initialData': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="a">
+          <SkippedName id="x" initialData={seed} />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [],
+  },
+  // The first query is hydrated while the stream still waits for the second one.
+  'two users': {
+    App: (props) => (
+      <ClientProvider client={props.clients[0]!}>
+        <Boundary name="b">
+          <Likes id="slow" />
+        </Boundary>
+        <Boundary name="a">
+          <Name id="x" />
+        </Boundary>
+      </ClientProvider>
+    ),
+    steps: [['GetUser:x'], ['GetUserLikes:slow']],
   },
   error: failing({}),
   'error cache-first': failing({ fetchPolicy: 'cache-first' }),

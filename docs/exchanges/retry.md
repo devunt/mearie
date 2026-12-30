@@ -104,9 +104,9 @@ export const client = createClient({
 });
 ```
 
-Default: Retries on 5xx server errors only. Network errors are not retried, and neither are the GraphQL errors of a [response with an error status](/exchanges/http#error-responses).
+An `http` error also has no status code when the `headers` function fails or the response is not valid JSON, so this example retries those errors too.
 
-An `http` error also has no status code when the `headers` function fails or the response is not valid JSON.
+Default: Retries on 5xx server errors only. Network errors are not retried, and neither are the GraphQL errors of a [response with an error status](/exchanges/http#error-responses).
 
 ## How It Works
 
@@ -132,6 +132,8 @@ export const client = createClient({
   ],
 });
 ```
+
+This also retries when the `headers` function fails or the response is not valid JSON, as these errors have no status code either.
 
 ### Retry with Linear Backoff
 

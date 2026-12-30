@@ -4,6 +4,7 @@ import type { Artifact, FieldSelection, FragmentRefs, SchemaMeta, Selection } fr
 import { FragmentRefKey, FragmentVarsKey } from './constants.ts';
 import type { CacheNotification, Patch } from './types.ts';
 import { applyPatchesImmutable, applyPatchesMutable } from './patch.ts';
+import { isEqual } from './utils.ts';
 
 const schema: SchemaMeta = {
   entities: {
@@ -7138,6 +7139,287 @@ describe('Cache', () => {
       const value = { __typename: 'Theme', size: 2, meta: { source: 'blue' }, color: 'blue' };
       expect(patches).toEqual([{ type: 'set', path: ['theme'], value }]);
       expect(applyPatchesImmutable(data, patches)).toEqual(cache.readFragment(fragment, ref).data);
+    });
+  });
+
+  describe('several changes to an object without a key', () => {
+    const field = (name: string, selections?: Selection[], type = 'String'): Selection => ({
+      kind: 'Field',
+      name,
+      type,
+      ...(selections && { selections }),
+    });
+    const spread = (name: string, selections: Selection[]): Selection => ({ kind: 'FragmentSpread', name, selections });
+    const inline = (selections: Selection[], on?: string): Selection => ({
+      kind: 'InlineFragment',
+      selections,
+      ...(on && { on }),
+    });
+    const user = (name: string, ...selections: Selection[]) =>
+      field(name, [field('__typename'), field('id'), ...selections], 'User');
+    const userData = (id: string, data: Record<string, unknown> = {}) => ({ __typename: 'User', id, ...data });
+
+    const places: Record<string, (theme: Selection[]) => Selection[]> = {
+      'the root': (theme) => [field('theme', theme)],
+      'an entity': (theme) => [user('user', field('theme', theme))],
+      'a fragment on an entity': (theme) => [user('user', spread('UserTheme', [field('theme', theme)]))],
+      'a list': (theme) => [field('themes', theme)],
+      'two selections': (theme) => [user('user', field('theme', [field('size')]), inline([field('theme', theme)]))],
+    };
+
+    const themes: Record<string, Selection[]> = {
+      scalars: [field('color'), field('size')],
+      'an entity': [field('color'), user('owner', field('name'))],
+      'an entity with a fragment': [user('owner', spread('Owner', [field('name')]))],
+      'an entity with an object': [user('owner', field('name'), field('theme', [field('color')]))],
+      'a list of entities': [user('members', field('name'))],
+      'an entity in a nested object': [field('details', [field('color'), user('owner', field('name'))])],
+      'an entity in several types': [
+        field('__typename'),
+        inline([field('color'), user('owner', field('name'))], 'Light'),
+        inline([field('size'), user('owner', field('name'))], 'Dark'),
+      ],
+    };
+
+    const everything = [
+      field('__typename'),
+      field('color'),
+      field('size'),
+      user('owner', field('name'), field('theme', [field('color')])),
+      user('members', field('name')),
+      field('details', [field('color'), user('owner', field('name'))]),
+    ];
+    const theme = (__typename: string, n: number, id: string) => ({
+      __typename,
+      color: `color ${n}`,
+      size: n,
+      owner: userData(id, { name: `Name ${n}`, theme: { color: `owner color ${n}` } }),
+      members: [userData(id, { name: `Name ${n}` }), userData('7', { name: 'Member' })],
+      details: { color: `details ${n}`, owner: userData(id, { name: `Name ${n}` }) },
+    });
+
+    const setTheme =
+      (selections: Selection[], data: unknown) =>
+      (cache: Cache): void => {
+        const artifact = createArtifact('mutation', 'SetTheme', [
+          user('user', field('theme', selections)),
+          field('theme', selections),
+          field('themes', selections),
+        ]);
+        cache.writeQuery(
+          artifact,
+          {},
+          { user: userData('1', { theme: data }), theme: data, themes: data === null ? null : [data, data] },
+        );
+      };
+    const setUser =
+      (id: string, name: string) =>
+      (cache: Cache): void => {
+        const artifact = createArtifact('mutation', 'SetUser', [
+          user('setUser', field('name'), field('theme', [field('color')])),
+        ]);
+        cache.writeQuery(artifact, {}, { setUser: userData(id, { name, theme: { color: name } }) });
+      };
+
+    const setLight = setTheme(everything, theme('Light', 1, '8'));
+    const steps: Record<string, (cache: Cache) => void> = {
+      light: setLight,
+      dark: setTheme(everything, theme('Dark', 2, '9')),
+      none: setTheme(everything, null),
+      'only a color': setTheme([field('color')], { color: 'only' }),
+      'a type and an owner without a name': setTheme([field('__typename'), field('size'), user('owner')], {
+        __typename: 'Dark',
+        size: 3,
+        owner: userData('6'),
+      }),
+      'no owner': setTheme([user('owner'), user('members')], { owner: null, members: [] }),
+      'user 8': setUser('8', 'New 8'),
+      'user 9': setUser('9', 'New 9'),
+      'user 6': setUser('6', 'New 6'),
+    };
+
+    // Applies the patches like the packages for the frameworks do: some copy the data, others change it in place.
+    const observe = (cache: Cache, artifact: Artifact<'query'>) => {
+      const { data } = cache.subscribeQuery(artifact, {}, (notification) => {
+        if (notification.type !== 'patch') return;
+        const patches = structuredClone(notification.patches);
+        observed.copied = applyPatchesImmutable(observed.copied, notification.patches);
+        const root = applyPatchesMutable(observed.changed, patches);
+        if (root !== undefined) observed.changed = root;
+      });
+      const observed: { copied: unknown; changed: unknown } = { copied: data, changed: structuredClone(data) };
+      return observed;
+    };
+
+    const cases = Object.entries(places).flatMap(([place, select]) =>
+      Object.entries(themes).map(([name, selections]) => ({ name, place, selections: select(selections) })),
+    );
+
+    it.each(cases)('keeps $name in $place equal to reading the query again', ({ selections }) => {
+      const query = createArtifact('query', 'GetTheme', selections);
+      const names = Object.keys(steps);
+      const failures: string[] = [];
+
+      for (const sequence of names.flatMap((a) => names.flatMap((b) => names.map((c) => [a, b, c])))) {
+        const cache = new Cache(schema);
+        setUser('1', 'Alice')(cache);
+        setLight(cache);
+        const observed = observe(cache, query);
+
+        for (const [n, name] of sequence.entries()) {
+          steps[name]!(cache);
+          const { data } = cache.readQuery(query, {});
+          // A query that is incomplete keeps its previous data.
+          if (
+            !isEqual(observed.changed, observed.copied) ||
+            observed.copied === null ||
+            (data !== null && !isEqual(observed.copied, data))
+          ) {
+            failures.push(sequence.slice(0, n + 1).join(', '));
+            break;
+          }
+        }
+      }
+
+      expect([...new Set(failures)]).toEqual([]);
+    });
+
+    const colorSpread = spread('Color', [field('color')]);
+    const colorAndSize = createArtifact('query', 'GetTheme', [field('theme', themes.scalars)]);
+    const themeWithOwner = createArtifact('query', 'GetTheme', [field('theme', themes['an entity'])]);
+
+    it('waits for the missing fields of an object that was null', () => {
+      const cache = new Cache(schema);
+      cache.writeQuery(colorAndSize, {}, { theme: null });
+      const listener = vi.fn();
+      cache.subscribeQuery(colorAndSize, {}, listener);
+
+      setTheme([field('color')], { color: 'blue' })(cache);
+      expect(listener).not.toHaveBeenCalled();
+
+      setTheme([field('size')], { size: 2 })(cache);
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [{ type: 'set', path: ['theme'], value: { color: 'blue', size: 2 } }] }],
+      ]);
+    });
+
+    it('sends the first data when the missing fields of an object arrive', () => {
+      const cache = new Cache(schema);
+      setTheme([field('color')], { color: 'blue' })(cache);
+      const listener = vi.fn();
+      expect(cache.subscribeQuery(colorAndSize, {}, listener).data).toBeNull();
+
+      setTheme([field('size')], { size: 2 })(cache);
+
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [{ type: 'set', path: [], value: { theme: { color: 'blue', size: 2 } } }] }],
+      ]);
+    });
+
+    it('does not send changes of an entity that the query does not show yet', () => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetOwner', [user('owner', field('name'), field('email'))]);
+      const owner = createArtifact('mutation', 'SetOwner', [user('owner', field('name'))]);
+      cache.writeQuery(query, {}, { owner: null });
+      const listener = vi.fn();
+      cache.subscribeQuery(query, {}, listener);
+
+      cache.writeQuery(owner, {}, { owner: userData('8', { name: 'Alice' }) });
+      cache.writeQuery(owner, {}, { owner: userData('8', { name: 'Bob' }) });
+
+      expect(listener).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a field', field('theme', [colorSpread])],
+      ['a list', field('themes', [colorSpread])],
+      ['a fragment', spread('UserTheme', [field('theme', [colorSpread])])],
+      ['an inline fragment', field('theme', [inline([field('color')])])],
+    ])('waits for a missing field in an object of a new entity, in %s', (_, selection) => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetViewer', [user('viewer', selection)]);
+      const viewer = (id: string, name: string) => {
+        const selections = [field(name)];
+        const artifact = createArtifact('mutation', 'SetViewer', [
+          user('viewer', field('theme', selections), field('themes', selections)),
+        ]);
+        cache.writeQuery(artifact, {}, { viewer: userData(id, { theme: { [name]: id }, themes: [{ [name]: id }] }) });
+      };
+      viewer('8', 'color');
+      const observed = observe(cache, query);
+      const before = observed.copied;
+
+      viewer('9', 'size');
+      expect(observed.copied).toEqual(before);
+
+      viewer('9', 'color');
+      expect(observed.copied).not.toEqual(before);
+      expect(observed.copied).toEqual(cache.readQuery(query, {}).data);
+      expect(observed.changed).toEqual(observed.copied);
+    });
+
+    it('keeps sending changes of what a query shows while it waits', () => {
+      const cache = new Cache(schema);
+      const name = createArtifact('query', 'GetName', [user('owner', field('name'))]);
+      const query = createArtifact('query', 'GetUsers', [
+        user('viewer', field('name')),
+        user('owner', field('name'), field('email')),
+      ]);
+      cache.writeQuery(query, {}, { viewer: userData('8', { name: 'Alice' }), owner: null });
+      cache.subscribeQuery(name, {}, vi.fn());
+      const listener = vi.fn();
+      cache.subscribeQuery(query, {}, listener);
+
+      cache.writeQuery(name, {}, { owner: userData('8', { name: 'Alice' }) });
+      expect(listener).not.toHaveBeenCalled();
+
+      cache.writeQuery(name, {}, { owner: userData('8', { name: 'Bob' }) });
+      expect(listener.mock.calls).toEqual([
+        [{ type: 'patch', patches: [{ type: 'set', path: ['viewer', 'name'], value: 'Bob' }] }],
+      ]);
+    });
+
+    it.each([
+      ['the query', field('theme', themes['an entity'])],
+      ['a fragment of the query', spread('UserTheme', [field('theme', themes['an entity'])])],
+    ])('marks a query stale when an entity that came into an object in %s is invalidated', (_, selection) => {
+      const cache = new Cache(schema);
+      setLight(cache);
+      const query = createArtifact('query', 'GetUser', [user('user', selection)]);
+      const { subId } = cache.subscribeQuery(query, {}, vi.fn());
+
+      setTheme(everything, theme('Light', 2, '9'))(cache);
+      cache.invalidate({ __typename: 'User', id: '9' });
+
+      expect(cache.isStale(subId)).toBe(true);
+    });
+
+    it('sends one patch for a change that does not concern the entities inside', () => {
+      const cache = new Cache(schema);
+      setLight(cache);
+      const listener = vi.fn();
+      cache.subscribeQuery(themeWithOwner, {}, listener);
+
+      cache.writeQuery(
+        createArtifact('mutation', 'SetColor', [field('theme', [field('color')])]),
+        {},
+        { theme: { color: 'blue' } },
+      );
+
+      const value = { color: 'blue', owner: userData('8', { name: 'Name 1' }) };
+      expect(listener.mock.calls).toEqual([[{ type: 'patch', patches: [{ type: 'set', path: ['theme'], value }] }]]);
+    });
+
+    it('tracks an entity that came into a list of lists', () => {
+      const cache = new Cache(schema);
+      const query = createArtifact('query', 'GetGrid', [user('grid', field('name'))]);
+      cache.writeQuery(query, {}, { grid: [[]] });
+      const observed = observe(cache, query);
+
+      cache.writeQuery(query, {}, { grid: [[], [userData('8', { name: 'Alice' })]] });
+      setUser('8', 'Bob')(cache);
+
+      expect(observed.copied).toEqual({ grid: [[], [userData('8', { name: 'Bob' })]] });
     });
   });
 });

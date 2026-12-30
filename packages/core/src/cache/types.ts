@@ -84,6 +84,7 @@ export type Patch =
 
 /**
  * A cursor entry tracking a single field dependency for a subscription.
+ * `hasEntities` tells that the value of the field had entities inside, which have cursors of their own.
  * @internal
  */
 export type CursorEntry = {
@@ -91,6 +92,7 @@ export type CursorEntry = {
   path: PropertyPath;
   selections?: readonly Selection[];
   dependency: 'direct' | 'transitive';
+  hasEntities?: boolean;
 };
 
 /**

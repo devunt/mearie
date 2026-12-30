@@ -2,7 +2,7 @@ import type { CursorEntry, DependencyKey, FieldChange, Patch, Storage, Subscript
 import { isEntityLink, isEntityLinkArray, isEntityLinkArrayEqual } from './utils.ts';
 import { EntityLinkKey } from './constants.ts';
 import type { CursorRegistry } from './cursor.ts';
-import { traceSelections } from './cursor.ts';
+import { replaceCursors, traceSelections } from './cursor.ts';
 import { denormalize } from './denormalize.ts';
 import { diffSnapshots, extractEntityKey, pathToKeyFn, type EntityArrayChange } from './diff.ts';
 
@@ -62,7 +62,11 @@ const joinEntries = (entries: Set<CursorEntry>): Iterable<CursorEntry> => {
     joined.set(
       key,
       existing?.selections && entry.selections
-        ? { ...existing, selections: [...existing.selections, ...entry.selections] }
+        ? {
+            ...existing,
+            selections: [...existing.selections, ...entry.selections],
+            hasEntities: existing.hasEntities ?? entry.hasEntities,
+          }
         : entry,
     );
   }
@@ -70,6 +74,10 @@ const joinEntries = (entries: Set<CursorEntry>): Iterable<CursorEntry> => {
 };
 
 /**
+ * Creates the patches for changed scalars and objects without a key, which are replaced as a whole.
+ * An incomplete object has no patch, so a subscription keeps its previous data until the missing fields arrive.
+ * The change of an object that has or had entities inside also changes what a subscription depends on, and is returned
+ * in `structural`.
  * @internal
  */
 export const processScalarChanges = (
@@ -77,15 +85,16 @@ export const processScalarChanges = (
   registry: CursorRegistry,
   subscriptions: Map<number, Subscription>,
   storage: Storage,
-): Map<number, Patch[]> => {
+): { patches: Map<number, Patch[]>; structural: FieldChange[] } => {
   const result = new Map<number, Patch[]>();
+  const structural = new Set<FieldChange>();
 
   for (const change of changes) {
     const entries = registry.get(change.depKey);
     if (!entries) continue;
 
     for (const entry of joinEntries(entries)) {
-      if (entry.dependency === 'transitive') continue;
+      if (entry.dependency === 'transitive' && !entry.selections) continue;
 
       const sub = subscriptions.get(entry.subscriptionId);
       if (!sub) continue;
@@ -93,9 +102,15 @@ export const processScalarChanges = (
       let patchValue: unknown = change.newValue;
       if (entry.selections) {
         const mergedValue = storage[change.storageKey]?.[change.fieldKey] ?? change.newValue;
-        const { data } = denormalize(entry.selections, storage, mergedValue, sub.variables, undefined, {
+        let { hasEntities } = entry;
+        const onEntity = () => {
+          hasEntities = true;
+        };
+        const { data, partial } = denormalize(entry.selections, storage, mergedValue, sub.variables, onEntity, {
           storageKey: null,
         });
+        if (hasEntities) structural.add(change);
+        if (partial || entry.dependency === 'transitive') continue;
         patchValue = data;
       }
 
@@ -105,7 +120,7 @@ export const processScalarChanges = (
     }
   }
 
-  return result;
+  return { patches: result, structural: [...structural] };
 };
 
 /**
@@ -163,11 +178,12 @@ export const processStructuralChanges = (
 
       processedSubs.add(subId);
 
-      registry.removeAll(sub.cursors);
-
       const rootStorageKey = sub.entityKey ?? ('__root' as typeof import('./constants.ts').RootFieldKey);
       const rootValue = storage[rootStorageKey];
-      if (!rootValue) continue;
+      if (!rootValue) {
+        registry.removeAll(sub.cursors);
+        continue;
+      }
 
       const traceResult = traceSelections(
         sub.artifact.selections,
@@ -179,10 +195,7 @@ export const processStructuralChanges = (
         sub.id,
       );
 
-      sub.cursors = new Set(traceResult.cursors.map((c) => c.entry));
-      for (const { depKey, entry: cursorEntry } of traceResult.cursors) {
-        registry.add(depKey, cursorEntry);
-      }
+      replaceCursors(registry, sub, traceResult);
 
       if (traceResult.complete) {
         stalled.delete(subId);

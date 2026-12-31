@@ -68,6 +68,20 @@ describe('useQuery', () => {
     unmount();
   });
 
+  it('should go back to loading, or to initialData, when the cache is cleared', () => {
+    for (const initialData of [undefined, { id: '1', name: 'Prefetched' }]) {
+      const { client, subjects } = createMockClient();
+      const { result, unmount } = withSetup(() => useQuery(mockQuery, undefined, { initialData }), client);
+      subjects.query.next(makeResult({ id: '1', name: 'Alice' }));
+
+      subjects.query.next(makeResult(undefined, { metadata: { cache: { cleared: true } } }));
+
+      expect(result.data.value).toEqual(initialData);
+      expect(result.loading.value).toBe(!initialData);
+      unmount();
+    }
+  });
+
   it('should update data after initialData when fetch completes', async () => {
     const { client, subjects } = createMockClient();
     const initialData = { id: '1', name: 'Prefetched' };

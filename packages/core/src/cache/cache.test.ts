@@ -2660,7 +2660,7 @@ describe('Cache', () => {
       expect(cache.readQuery(artifact, {}).data).toBeNull();
     });
 
-    it('should clear all subscriptions', () => {
+    it('should keep subscriptions and tell them that the data is gone', () => {
       const cache = new Cache(schema);
       const artifact = createArtifact('query', 'GetName', [{ kind: 'Field', name: 'name', type: 'String' }]);
 
@@ -2671,8 +2671,14 @@ describe('Cache', () => {
       expect(listener).toHaveBeenCalledTimes(1);
 
       cache.clear();
+      expect(listener).toHaveBeenLastCalledWith({ type: 'cleared' });
+
       cache.writeQuery(artifact, {}, { name: 'Charlie' });
-      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenLastCalledWith({
+        type: 'patch',
+        patches: [{ type: 'set', path: [], value: { name: 'Charlie' } }],
+      });
+      expect(listener).toHaveBeenCalledTimes(3);
     });
 
     it('should clear stale state', () => {
@@ -5764,6 +5770,7 @@ describe('Cache', () => {
       const { unsubscribe } = cache.subscribeQuery(artifact, {}, listener);
 
       cache.clear();
+      listener.mockClear();
 
       expect(() => unsubscribe()).not.toThrow();
 

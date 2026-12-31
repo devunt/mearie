@@ -82,6 +82,30 @@ describe('readRefIdentity', () => {
   });
 });
 
+describe('reduceObserverResult after the cache was cleared', () => {
+  const cleared = result(undefined, { metadata: { cache: { cleared: true } } });
+
+  it('goes back to loading and forgets all data', () => {
+    let state = reduceObserverResult(initObserverState(), keyA, result({ id: 'a' }));
+    state = reduceObserverResult(state, keyB, result({ id: 'b' }));
+
+    state = reduceObserverResult(state, keyB, cleared);
+
+    expect(deriveObserverView(state, keyB, false)).toEqual({ loading: true });
+  });
+
+  it('shows the initial data if there is some', () => {
+    const state = reduceObserverResult(
+      reduceObserverResult(initObserverState<unknown>(), keyA, result({ id: 'a' })),
+      keyA,
+      cleared,
+      { initialData: () => ({ id: 'initial' }) },
+    );
+
+    expect(deriveObserverView(state, keyA, false)).toEqual({ data: { id: 'initial' }, loading: false });
+  });
+});
+
 describe('deriveObserverView', () => {
   it('starts empty and loading when not skipped', () => {
     const view = deriveObserverView(initObserverState(), keyA, false);

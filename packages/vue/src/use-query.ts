@@ -173,7 +173,14 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
         next: (result) => {
           if (run !== latestRun) return;
           const before = raw;
-          const next = reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap });
+          const next = reduceObserverResult<DataOf<T>>(raw, key, result, {
+            applyPatches,
+            mapData: wrap,
+            initialData: () => {
+              const initialData = toValue(options)?.initialData;
+              return initialData === undefined ? undefined : wrap(initialData);
+            },
+          });
           // A sync watcher can cause a newer commit while the patches are applied. It has these patches already.
           if (raw === before) commit(next);
         },

@@ -98,6 +98,22 @@ describe('createQuery', () => {
     destroy();
   });
 
+  it('should go back to loading, or to initialData, when the cache is cleared', () => {
+    for (const initialData of [undefined, { id: '1', name: 'Prefetched' }]) {
+      const { client, subjects } = createMockClient();
+      const { result, destroy } = renderQuery(client, () =>
+        createQuery(mockQuery as Artifact<'query'>, undefined, () => ({ initialData })),
+      );
+      subjects.query.next(makeResult({ id: '1', name: 'Alice' }));
+
+      subjects.query.next(makeResult(undefined, { metadata: { cache: { cleared: true } } }));
+
+      expect(result.current.data).toEqual(initialData);
+      expect(result.current.loading).toBe(!initialData);
+      destroy();
+    }
+  });
+
   it('should update data after initialData when fetch completes', () => {
     const { client, subjects } = createMockClient();
     const initialData = { id: '1', name: 'Prefetched' };

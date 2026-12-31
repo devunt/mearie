@@ -168,7 +168,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
             untrack(() => state),
             key,
             result,
-            { applyPatches: applyPatchesMutable },
+            { applyPatches: applyPatchesMutable, initialData: () => untrack(() => options?.())?.initialData },
           );
         },
       }),

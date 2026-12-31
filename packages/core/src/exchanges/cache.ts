@@ -28,7 +28,12 @@ declare module '@mearie/core' {
     };
   }
   interface OperationResultMetadataMap {
-    cache?: { stale?: boolean; patches?: Patch[] };
+    cache?: {
+      stale?: boolean;
+      patches?: Patch[];
+      /** The cache was cleared. The query has no data until the result of a new request, which is on its way. */
+      cleared?: boolean;
+    };
   }
 }
 
@@ -41,6 +46,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
 
   return ({ forward, client }) => {
     const cache = new Cache(client.schema);
+    // The requests to send once all queries know that the cache is cleared.
+    const refetches: (() => void)[] = [];
 
     const getOperationFetchPolicy = (op: RequestOperation): FetchPolicy => {
       if (op.artifact.kind !== 'query') return 'network-only';
@@ -56,7 +63,10 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         extract: () => cache.extract(),
         hydrate: (snapshot: CacheSnapshot) => cache.hydrate(snapshot),
         invalidate: (...targets: InvalidateTarget[]) => cache.invalidate(...targets),
-        clear: () => cache.clear(),
+        clear: () => {
+          cache.clear();
+          for (const refetch of refetches.splice(0)) refetch();
+        },
       },
       io: (ops$) => {
         const subscriptionHasData = new Map<string, boolean>();
@@ -286,6 +296,23 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 results.next({ operation: op, metadata: { cache: { patches: [], stale: true } }, errors: [] });
                 // The query can have stopped in its callback.
                 if (subscriptionHasData.has(op.key) && !requested.has(op.key)) refetch$.next(op);
+              } else if (notification.type === 'cleared') {
+                const hadData = subscriptionHasData.get(op.key);
+                subscriptionHasData.set(op.key, false);
+                lost.delete(op.key);
+
+                if (operationFetchPolicy === 'cache-only') {
+                  if (hadData) results.next({ operation: op, data: null, errors: [] });
+                  return;
+                }
+
+                // A request that is under way is sent again, too, as its answer can be from before the clear.
+                refetches.push(() => {
+                  if (subscriptionHasData.has(op.key)) {
+                    refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
+                  }
+                });
+                if (hadData) results.next({ operation: op, metadata: { cache: { cleared: true } }, errors: [] });
               } else {
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);

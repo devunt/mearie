@@ -106,6 +106,8 @@ export const trackInitialData = (last: InitialDataRef | undefined, key: string, 
 type ReduceOptions<D> = {
   applyPatches?: (data: D, patches: Patch[]) => D | null | undefined;
   mapData?: (data: unknown) => D;
+  /** What a query shows while it has no data of its own. */
+  initialData?: () => D | undefined;
 };
 
 export const reduceObserverResult = <D>(
@@ -121,6 +123,14 @@ export const reduceObserverResult = <D>(
       error: new AggregatedError(result.errors),
       metadata: result.metadata,
     });
+  }
+
+  // As on a first load. The previous data goes, too, as it is from the cleared cache.
+  if (result.metadata?.cache?.cleared) {
+    const initialData = opts?.initialData?.();
+    return initialData === undefined
+      ? beginFetch(initObserverState())
+      : acceptInitialData(initObserverState(), key, initialData);
   }
 
   const patches = result.metadata?.cache?.patches;

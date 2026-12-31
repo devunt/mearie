@@ -314,7 +314,17 @@ To show the fallback for new variables instead, pass them to `on`:
 </Loading>
 ```
 
-The page also keeps the old data after you [clear the cache](/exchanges/cache#clearing-the-cache), until the new result arrives. To hide the data of the previous user at once, render the components only while the user is logged in, for example with `<Show when={token()}>`.
+### After Clearing the Cache
+
+[Clearing the cache](/exchanges/cache#clearing-the-cache) sends the active queries again at once. A signal changes only at the next flush, so call `flush` in between if your `headers` read the token from one:
+
+```ts
+setToken(null);
+flush(); // From 'solid-js'. Not possible in an action, so clear the cache after it
+client.extension('cache').clear();
+```
+
+The page keeps the old data until the new result arrives, and shows the nearest `<Errored>` if the request fails. To hide the data of the previous user at once, render the components only while the user is logged in, for example with `<Show when={token()}>`.
 
 ### Skipping a Query
 
@@ -399,7 +409,7 @@ Put at least one `<Errored>` around your app. Solid stops updating the page afte
 
 What else to expect:
 
-- **A request fails for variables that have data:** the page stays as it is. `refetch()` rejects, but nothing tells you about a request that Mearie sent by itself, for example with `cache-and-network`. Use a [custom exchange](/exchanges/custom) to handle these errors.
+- **A request fails for variables that have data:** the page stays as it is, except [after the cache was cleared](#after-clearing-the-cache). `refetch()` rejects, but nothing tells you about a request that Mearie sent by itself, for example with `cache-and-network`. Use a [custom exchange](/exchanges/custom) to handle these errors.
 - **A request for new variables fails:** `<Errored>` replaces the previous data. The error stays until `refetch()` succeeds or the result for other variables arrives. Objects you kept from `query.data` throw the same error, see [Pagination](#pagination).
 - **A field with [`@required(action: THROW)`](/directives/required) is null:** the error goes to `<Errored>`, for queries, fragments and subscriptions, also if there was data before. If the server sends an error of its own for the field of a query, you get that one instead. It counts as a failed request, so data from before stays.
 - **A query with `fetchPolicy: 'cache-only'` does not find its data in the cache:** the error goes to `<Errored>` until all of the data is in the cache. A query with `initialData` shows that instead. If the data came from an [optimistic response](/guides/mutations#optimistic-updates) and the mutation fails, the error comes back. With server-side rendering, a query does not notice data that the server sends after the query was hydrated, so call `refetch()` there, which sends a request. If `cache-only` is the default of your `cacheExchange` instead, the same applies, but `data` is `null` and there is no error.

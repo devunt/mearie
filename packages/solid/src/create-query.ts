@@ -140,6 +140,9 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     return data === undefined ? undefined : { key, data, error: undefined, metadata: undefined };
   };
 
+  /** A copy, as Solid goes on showing the newer data if a store gets an object that it had before. */
+  const copyInitialData = (): Data | undefined => copyPlain(untrack(() => options?.()?.initialData));
+
   /**
    * Finds the emission behind a value of the `result` memo, or `undefined` if the browser did not get its data, or if the
    * cache was cleared.
@@ -256,8 +259,7 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
         state = reduceObserverResult(state, key, operationResult, {
           applyPatches: applyPatchesImmutable,
-          // A copy, as Solid goes on showing the newer data if a store gets an object that it had before.
-          initialData: () => copyPlain(currentOptions?.initialData),
+          initialData: copyInitialData,
         });
         const emission: Emission<Data> = state.emission ?? {
           key,
@@ -305,9 +307,8 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
 
               // What the cache gave before is wrong by now, such as an optimistic response whose mutation has failed.
               state = initObserverState();
-              const initialData = currentOptions?.initialData;
-              // A copy, as Solid goes on showing the newer data if a store gets an object that it had before.
-              if (initialData !== undefined) state = acceptInitialData(state, key, copyPlain(initialData));
+              const initialData = copyInitialData();
+              if (initialData !== undefined) state = acceptInitialData(state, key, initialData);
               const error = new ExchangeError('Query data not found in cache', { exchangeName: 'cache' });
               accept({ ...operationResult, errors: [error] });
             },

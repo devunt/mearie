@@ -125,7 +125,7 @@ Some data stays, so take these components off the screen if it must not be seen:
 
 - Queries with `skip` and `network-only` queries don't follow the cache, and keep their data.
 - A fragment keeps its data until its parent removes it or there is new data for it.
-- In Solid, the page [keeps the old data](/frameworks/solid#loading-states) until the new result arrives.
+- In Solid, the page [keeps the old data](/frameworks/solid#after-clearing-the-cache) until the new result arrives. There, a token in a signal also needs a `flush()` before the clear.
 
 The answer to a mutation, a subscription or a `network-only` query that started before the clear is still written to the cache.
 

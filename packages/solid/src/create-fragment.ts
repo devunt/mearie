@@ -71,6 +71,8 @@ const reduceResult = (state: ObserverState<unknown>, key: string, result: Operat
   return { ...next, emission: { ...next.emission!, error } };
 };
 
+type Followed = { result: Accessor<Emission<unknown> | undefined>; check: Accessor<void> };
+
 export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>>(
   fragment: T,
   fragmentRef: Accessor<FragmentRefs<T['name']> | FragmentRefs<T['name']>[] | null | undefined>,
@@ -168,19 +170,26 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   // Once something that a failed memo depends on has loaded again and turns out the same, Solid drops the error without
   // running the memo again (solidjs/solid#5833). So what can fail is created anew for each key, and depends on nothing
   // that loads.
-  const current = createMemo(() => {
-    const key = currentKey();
+  //
+  // If the page is hydrated while new data is loading, Solid gives `undefined` for a memo that is created then, until that
+  // data is there. So `current` can be missing, and its key, too.
+  const current: Accessor<Followed | undefined> = createMemo(() => {
+    const key = currentKey() as string | null | undefined;
+    if (key === undefined) return;
+
     const result = createMemo(() => follow(key));
     const check = createMemo(() => {
-      const emission = result();
-      if (shouldThrow(emission)) throw emission.error!;
+      const emission = result() as Emission<unknown> | undefined;
+      if (emission && shouldThrow(emission)) throw emission.error!;
     });
     return { result, check };
   });
 
   const store = createProjection<{ data: unknown }>(
     () => {
-      const emission = current().result();
+      const emission = current()?.result();
+      if (!emission) return new Promise<never>(() => {});
+
       // `check` alone is not enough. What reads the data depends on the ref, too, through this store, and so loses the
       // error in the same way. If the store has failed as well, it runs again after that, and finds `check`.
       if (shouldThrow(emission)) throw emission.error!;
@@ -199,9 +208,9 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
   const data = createMemo(() => {
     // Before `check`, so that this depends on the store even if `check` throws. Not from the store on the server, as in
     // `createQuery`.
-    const value = isServer ? current().result().data : store.data;
+    const value = isServer ? current()!.result()!.data : store.data;
     // The store alone is not enough, as it loses its error (solidjs/solid#5833).
-    current().check();
+    current()?.check();
     return value;
   });
 
@@ -210,7 +219,7 @@ export const createFragment: CreateFragmentFn = (<T extends Artifact<'fragment'>
       return data();
     },
     get metadata() {
-      return current().result().metadata;
+      return current()?.result()?.metadata;
     },
   };
 }) as unknown as CreateFragmentFn;

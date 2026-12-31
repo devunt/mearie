@@ -3071,10 +3071,12 @@ describe('createQuery when the cache is cleared', () => {
     expect(root.textContent).toBe('Name of 1 likes: 1');
 
     setToken(null);
-    clear(server.client);
     flush();
+    clear(server.client);
 
     expect(root.textContent).toBe('login');
+    await tick();
+    expect(server.requests).toHaveLength(1);
   });
 
   it('drops the old data when the new request fails', async () => {
@@ -3086,9 +3088,13 @@ describe('createQuery when the cache is cleared', () => {
     expect(page.root.textContent).toBe('failed');
   });
 
-  it('shows initialData until there is a result', async () => {
-    const initialData = { user: { __typename: 'User', id: '1', name: 'Nobody', likes: 0 } } as DataOf<typeof GetUser>;
-    const { server, page } = await openAlice(() => ({ initialData }));
+  it('shows the current initialData until there is a result', async () => {
+    const withName = (name: string) =>
+      ({ user: { __typename: 'User', id: '1', name, likes: 0 } }) as DataOf<typeof GetUser>;
+    const [initialData, setInitialData] = createSignal(withName('Somebody'));
+    const { server, page } = await openAlice(() => ({ initialData: initialData() }));
+    setInitialData(withName('Nobody'));
+    flush();
 
     clear(server.client);
     await tick();

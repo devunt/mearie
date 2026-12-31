@@ -456,6 +456,43 @@ describe('after hydration', () => {
     expect(root.querySelector('h2 ~ p')!.textContent).toBe(text);
   });
 
+  it.each([
+    ['new variables', 'late card'],
+    ['new variables', 'late cards'],
+    ['a clear', 'late card'],
+    ['a clear', 'late cards'],
+  ] as const)('waits for data that is loading while the fragment is hydrated: %s, %s', async (change, fixture) => {
+    const page = await open(fixture);
+    const answers: (() => void)[] = [];
+    const { client } = createBrowserClient({
+      resolve: (operation) =>
+        new Promise((resolve) => {
+          answers.push(() => resolve(answerUser(operation, { likes: 9 })));
+        }),
+    });
+    const root = page.hydrate(client);
+    while (root.textContent.includes('[c]') && (await page.feedNext()));
+    expect(root.textContent).toContain('[b]');
+
+    if (change === 'a clear') client.extension('cache').clear();
+    else controls.setId('z');
+    await tick();
+    // Solid renders the card anew, as its markup is of no use.
+    await expectReports([/^Hydration key miss/], async () => {
+      await page.feedAll();
+      await tick();
+      expect(root.querySelector('h2 ~ p')!.textContent).toContain('Name of x likes: 7');
+
+      for (const answer of answers.splice(0)) answer();
+      await tick();
+      await tick();
+    });
+
+    const id = change === 'a clear' ? 'x' : 'z';
+    expect(root.querySelector('h2')!.textContent).toBe(id);
+    expect(root.querySelector('h2 ~ p')!.textContent).toContain(`Name of ${id} likes: 9`);
+  });
+
   it('shows what the browser holds in a fragment that was created before its data arrived', async () => {
     const page = await open('outer fragment');
     const { client, requests } = createBrowserClient({ resolve: (operation) => answerUser(operation, { likes: 8 }) });

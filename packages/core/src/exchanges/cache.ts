@@ -76,7 +76,8 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         const subscriptionHasData = new Map<string, boolean>();
         const subscriptionIds = new Map<string, number>();
         const refetch$ = makeSubject<RequestOperation<'query'>>();
-        // The queries with a request that has no result yet, and those that wait for one because a rollback took data away.
+        // The queries with a request that has no result yet, and those that show stale data until then because a rollback
+        // took data away or because the cache had all of it before their first result.
         const requested = new Set<string>();
         const lost = new Set<string>();
 
@@ -327,6 +328,10 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);
                 if (staleData !== null) {
+                  if (!subscriptionHasData.get(op.key)) {
+                    subscriptionHasData.set(op.key, true);
+                    lost.add(op.key);
+                  }
                   results.next({
                     operation: op,
                     data: staleData,

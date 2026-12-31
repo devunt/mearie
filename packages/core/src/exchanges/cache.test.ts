@@ -4836,6 +4836,69 @@ describe('cacheExchange', () => {
     });
   });
 
+  describe('data that an invalidation brings before the first result', () => {
+    const setup = () => {
+      const requests: ((result: Partial<OperationResult>) => void)[] = [];
+      const server: Exchange = () => ({
+        name: 'server',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            filter((operation) => operation.variant === 'request'),
+            mergeMap((operation) => {
+              const { source, next } = makeSubject<OperationResult>();
+              requests.push((result) => next({ operation, ...result }));
+              return source;
+            }),
+          ),
+      });
+      const client = new Client({ schema: { ...schema, scalars: {} }, exchanges: [cacheExchange(), server] });
+      const fields = ['__typename', 'id', 'name'].map((name) => ({ kind: 'Field' as const, name, type: 'String' }));
+      const selections: Selection[] = [{ kind: 'Field', name: 'user', type: 'User', selections: fields }];
+      const user = (name: string) => ({ data: { user: { __typename: 'User', id: '1', name } } });
+      const follow = (name: string) => {
+        const view: { data?: unknown; stale?: boolean } = {};
+        pipe(
+          client.executeQuery({ kind: 'query', name, body: '', selections }, {}),
+          subscribe({
+            next: ({ data, metadata, errors }) => {
+              if (errors?.length) return;
+              const patches = metadata?.cache?.patches;
+              view.data = patches ? applyPatchesImmutable(view.data, patches) : data;
+              view.stale = metadata?.cache?.stale ?? false;
+            },
+          }),
+        );
+        return view;
+      };
+
+      const waiting = follow('Waiting');
+      follow('Other');
+      requests[1]!(user('Alice'));
+      client.extension('cache').invalidate({ __typename: 'User', id: '1' });
+      expect(waiting).toEqual({ ...user('Alice'), stale: true });
+      // The invalidation has sent both queries again.
+      return { waiting, user, answerWaiting: requests[2]!, answerOther: requests[3]! };
+    };
+
+    it('should follow the cache when the request of the query fails', () => {
+      const { waiting, user, answerWaiting, answerOther } = setup();
+
+      answerWaiting({ errors: [new GraphQLError('failed')] });
+      answerOther(user('Bob'));
+
+      expect(waiting).toEqual({ ...user('Bob'), stale: false });
+    });
+
+    it('should end the stale state when the result has the same data', () => {
+      const { waiting, user, answerWaiting } = setup();
+
+      answerWaiting(user('Alice'));
+
+      expect(waiting).toEqual({ ...user('Alice'), stale: false });
+    });
+  });
+
   describe('clear', () => {
     const query = (name: string): Artifact<'query'> => ({
       kind: 'query',

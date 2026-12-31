@@ -11,7 +11,6 @@ import type {
   InitialDataRef,
 } from '@mearie/core';
 import {
-  applyPatchesMutable,
   acceptInitialData,
   beginFetch,
   computeObserverKey,
@@ -22,7 +21,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { useClient } from './client-plugin.ts';
-import { createTaskQueue } from './task-queue.ts';
+import { createPatcher } from './patcher.ts';
 
 export type UseQueryOptions<T extends Artifact<'query'> = Artifact<'query'>> = QueryOptions<T> & {
   skip?: boolean;
@@ -102,8 +101,9 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
   const client = useClient();
 
   const wrap = (data: unknown) => reactive(data as object) as DataOf<T>;
+  const patch = createPatcher();
   const applyPatches = (current: DataOf<T>, patches: Patch[]): DataOf<T> | null | undefined => {
-    const next = applyPatchesMutable(current, patches);
+    const next = patch(current, patches);
     if (next === undefined) return undefined;
     if (next === null) return null;
     return wrap(next);
@@ -136,7 +136,6 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
   const skip = computed(() => toValue(options)?.skip ?? false);
   const view = computed(() => deriveObserverView(state.value, currentKey.value, skip.value));
 
-  const enqueue = createTaskQueue();
   let unsubscribe: (() => void) | null = null;
 
   const execute = (key: string, skipped: boolean, force: boolean) => {
@@ -167,7 +166,10 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
       client.executeQuery(query, currentVariables, currentOptions),
       subscribe({
         next: (result) => {
-          enqueue(() => commit(reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap })));
+          const before = raw;
+          const next = reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap });
+          // A sync watcher can cause a newer commit while the patches are applied. It has these patches already.
+          if (raw === before) commit(next);
         },
       }),
     );

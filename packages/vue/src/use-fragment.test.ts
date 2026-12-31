@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { nextTick, ref, watchEffect } from 'vue';
+import { nextTick, ref, watch, watchEffect } from 'vue';
 import type { Exchange, FragmentRefs, OperationResult } from '@mearie/core';
 import { cacheExchange, createClient } from '@mearie/core';
 import type { Sink, Source } from '@mearie/core/stream';
@@ -460,6 +460,32 @@ describe('useFragment fine-grained reactivity', () => {
       { __typename: 'User', id: '1', name: 'Anna' },
       { __typename: 'User', id: '2', name: 'Bob' },
     ]);
+    unmount();
+  });
+
+  it('should end on the latest data when a sync watcher causes another update', () => {
+    const { client, subject } = createSyncFragmentClient(makeResult({ unread: 0, seen: 'never' }));
+    const update = (...values: [string, unknown][]) =>
+      subject.next(
+        makeResult(undefined, {
+          metadata: { cache: { patches: values.map(([field, value]) => ({ type: 'set', path: [field], value })) } },
+        }),
+      );
+    const { result, unmount } = withSetup(() => {
+      const fragment = useFragment(mockFragment, createFragmentRef());
+      watch(
+        () => (fragment.data as { unread?: number }).unread,
+        (unread) => {
+          if (unread) update(['seen', 'by the watcher'], ['unread', 0]);
+        },
+        { flush: 'sync' },
+      );
+      return fragment;
+    }, client);
+
+    update(['unread', 5], ['seen', 'long ago']);
+
+    expect(result.data).toEqual({ unread: 0, seen: 'by the watcher' });
     unmount();
   });
 });

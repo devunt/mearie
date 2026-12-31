@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
-import { nextTick, ref, watchEffect } from 'vue';
+import { nextTick, ref, watch, watchEffect } from 'vue';
 import type { Artifact, Client, FetchPolicy, OperationResult } from '@mearie/core';
 import { AggregatedError, stringify } from '@mearie/core';
-import { fromValue } from '@mearie/core/stream';
+import { fromValue, make } from '@mearie/core/stream';
 import { useQuery } from './use-query.ts';
 import { createMockClient, withSetup, mockQuery, makeResult } from './test-utils.ts';
 
@@ -537,5 +537,81 @@ describe('useQuery fine-grained reactivity', () => {
     expect(nameRuns).toBe(baseNameRuns + 1);
     expect(otherRuns).toBe(baseOtherRuns + 1);
     unmount();
+  });
+});
+
+describe('useQuery with a sync watcher', () => {
+  it('should end on the latest data when the watcher causes another update', () => {
+    const { client, subjects } = createMockClient();
+    const update = (...values: [string, unknown][]) =>
+      subjects.query.next(
+        makeResult(undefined, {
+          metadata: { cache: { patches: values.map(([field, value]) => ({ type: 'set', path: [field], value })) } },
+        }),
+      );
+    const { result, unmount } = withSetup(() => {
+      const query = useQuery(mockQuery);
+      watch(
+        () => (query.data.value as { unread: number } | undefined)?.unread,
+        (unread) => {
+          if (unread) update(['seen', 'by the watcher'], ['unread', 0]);
+        },
+        { flush: 'sync' },
+      );
+      return query;
+    }, client);
+    subjects.query.next(makeResult({ unread: 0, seen: 'never' }));
+
+    update(['unread', 5], ['seen', 'long ago']);
+
+    expect(result.data.value).toEqual({ unread: 0, seen: 'by the watcher' });
+    unmount();
+  });
+
+  const createCountingClient = () => {
+    let count = 0;
+    const executeQuery = () =>
+      make<OperationResult>((observer) => {
+        count++;
+        observer.next(makeResult({ id: '1' }));
+        return () => {
+          count--;
+        };
+      });
+    return { client: { executeQuery } as unknown as Client, active: () => count };
+  };
+
+  it.each([true, false])('should keep one subscription when it refetches as loading becomes %s', (when) => {
+    const { client, active } = createCountingClient();
+    const { result, unmount } = withSetup(() => useQuery(mockQuery), client);
+    expect(active()).toBe(1);
+
+    let refetched = false;
+    const stop = watch(
+      result.loading,
+      (loading) => {
+        if (refetched || loading !== when) return;
+        refetched = true;
+        result.refetch();
+      },
+      { flush: 'sync' },
+    );
+    result.refetch();
+    stop();
+
+    expect(refetched).toBe(true);
+    expect(active()).toBe(1);
+    unmount();
+    expect(active()).toBe(0);
+  });
+
+  it('should leave no subscription when the watcher unmounts during a refetch', () => {
+    const { client, active } = createCountingClient();
+    const { result, unmount } = withSetup(() => useQuery(mockQuery), client);
+    watch(result.loading, () => unmount(), { flush: 'sync', once: true });
+
+    result.refetch();
+
+    expect(active()).toBe(0);
   });
 });

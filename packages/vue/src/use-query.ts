@@ -11,7 +11,6 @@ import type {
   InitialDataRef,
 } from '@mearie/core';
 import {
-  applyPatchesMutable,
   acceptInitialData,
   beginFetch,
   computeObserverKey,
@@ -22,6 +21,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { useClient } from './client-plugin.ts';
+import { createPatcher } from './patcher.ts';
 
 export type UseQueryOptions<T extends Artifact<'query'> = Artifact<'query'>> = QueryOptions<T> & {
   skip?: boolean;
@@ -101,8 +101,9 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
   const client = useClient();
 
   const wrap = (data: unknown) => reactive(data as object) as DataOf<T>;
+  const patch = createPatcher();
   const applyPatches = (current: DataOf<T>, patches: Patch[]): DataOf<T> | null | undefined => {
-    const next = applyPatchesMutable(current, patches);
+    const next = patch(current, patches);
     if (next === undefined) return undefined;
     if (next === null) return null;
     return wrap(next);
@@ -136,8 +137,11 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
   const view = computed(() => deriveObserverView(state.value, currentKey.value, skip.value));
 
   let unsubscribe: (() => void) | null = null;
+  let latestRun = 0;
 
   const execute = (key: string, skipped: boolean, force: boolean) => {
+    // A sync watcher can refetch while this runs. The older run must then stop, or both would apply each update.
+    const run = ++latestRun;
     unsubscribe?.();
     unsubscribe = null;
 
@@ -157,18 +161,26 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
       commit(beginFetch(raw));
     }
 
+    if (run !== latestRun) return;
+
     const currentVariables = toValue(variables);
     const currentOptions = toValue(options);
 
-    unsubscribe = pipe(
+    const stop = pipe(
       // @ts-expect-error - conditional signature makes this hard to type correctly
       client.executeQuery(query, currentVariables, currentOptions),
       subscribe({
         next: (result) => {
-          commit(reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap }));
+          if (run !== latestRun) return;
+          const before = raw;
+          const next = reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap });
+          // A sync watcher can cause a newer commit while the patches are applied. It has these patches already.
+          if (raw === before) commit(next);
         },
       }),
     );
+    if (run === latestRun) unsubscribe = stop;
+    else stop();
   };
 
   const refetch = () => execute(currentKey.value, skip.value, true);
@@ -183,6 +195,7 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
       execute(key, skipped, false);
 
       onCleanup(() => {
+        latestRun++;
         unsubscribe?.();
         unsubscribe = null;
       });

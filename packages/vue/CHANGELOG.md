@@ -1,5 +1,38 @@
 # @mearie/vue
 
+## 0.5.7
+
+### Patch Changes
+
+- 817d381: Request active queries again after `client.extension('cache').clear()`. The method dropped the queries together with the data, so a component that stayed on screen kept the old data, for example that of the previous user after a logout, and got no update from the cache any more. Active queries now go back to loading without data, or to their `initialData`, and get their data from a new request. A `cache-only` query sends no request and its data becomes `null`. `network-only` queries and those with `skip` don't follow the cache and keep their data.
+- d6056d6: Show the latest data when a `watch` with `flush: 'sync'` changes the cache. Such a watcher can run after the first part of an update that has several parts. When it changed the cache there, for example with an optimistic mutation, the rest of the older update was applied after the newer one, and the query or fragment ended on old values or a wrong list. The rest of the older update is now applied before the newer one. A sync watcher that calls `refetch` when `loading` changes or a result arrives no longer leaves the older subscription open, which applied each update twice.
+- Updated dependencies [a69eb37]
+- Updated dependencies [124695c]
+- Updated dependencies [62ade22]
+- Updated dependencies [817d381]
+- Updated dependencies [2cf57e2]
+- Updated dependencies [7ba48eb]
+- Updated dependencies [a306121]
+- Updated dependencies [9592a52]
+- Updated dependencies [0ab15fd]
+- Updated dependencies [49f4e35]
+- Updated dependencies [b629efa]
+- Updated dependencies [0ab15fd]
+- Updated dependencies [0ab15fd]
+- Updated dependencies [0ab15fd]
+- Updated dependencies [ccd6131]
+- Updated dependencies [9592a52]
+- Updated dependencies [c0676ec]
+- Updated dependencies [0ab15fd]
+- Updated dependencies [0ab15fd]
+- Updated dependencies [e9e11bf]
+- Updated dependencies [c5dec69]
+- Updated dependencies [5d4351f]
+- Updated dependencies [c9b89d8]
+- Updated dependencies [8063a39]
+- Updated dependencies [b2e072f]
+  - @mearie/core@0.10.0
+
 ## 0.5.6
 
 ### Patch Changes

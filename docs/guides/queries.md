@@ -134,6 +134,8 @@ const user = data ?? previousData;
 
 With `initialData` the swap is atomic instead: the new variables are seeded with the data you supply, so `data` goes straight from the old value to the new one with no intermediate `undefined`, and `loading` stays `false` while the result is confirmed in the background. `initialData` must correspond to the current variables, so re-derive it whenever they change — in development, reusing one `initialData` object across two different sets of variables logs a console warning.
 
+In Solid, a query has no `previousData`, `loading` or `error`, but follows the same principle: the previous variables and their data stay on the page together until the new result arrives, and then both change together. If the request for the new variables fails, `<Errored>` replaces them. See [Loading States](/frameworks/solid#loading-states).
+
 ### Narrowing on `loading`
 
 `loading` makes no claim about the other fields:

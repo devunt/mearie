@@ -48,7 +48,7 @@ Available policies:
 - **cache-first** (default) - Use cache if available, otherwise fetch
 - **cache-and-network** - Return cached data immediately, then fetch and update
 - **network-only** - Always fetch from network, update cache
-- **cache-only** - Only use cache, never send a request. `data` is `null` if the cache lacks the data when the query starts
+- **cache-only** - Only use cache, never send a request. `data` is `null` if the cache lacks the data when the query starts. In Solid, a query that sets this policy itself goes to [`<Errored>`](/frameworks/solid#error-handling) instead
 
 ::: info
 Mutations and subscriptions always use `network-only` fetch policy, regardless of the configured default.
@@ -119,12 +119,13 @@ setToken(null); // First, so that the new requests don't use the old token
 client.extension('cache').clear();
 ```
 
-Active queries go back to `loading` without `data` and `previousData`, or to their `initialData`, and are requested again. A `cache-only` query sends no request, and its `data` becomes `null`.
+Active queries go back to `loading` without `data` and `previousData`, or to their `initialData`, and are requested again. A `cache-only` query sends no request, and its `data` becomes `null`, or it fails in Solid, as [without cached data](#fetch-policy).
 
 Some data stays, so take these components off the screen if it must not be seen:
 
 - Queries with `skip` and `network-only` queries don't follow the cache, and keep their data.
 - A fragment keeps its data until its parent removes it or there is new data for it.
+- In Solid, the page [keeps the old data](/frameworks/solid#after-clearing-the-cache) until the new result arrives. There, a token in a signal also needs a `flush()` before the clear.
 
 The answer to a mutation, a subscription or a `network-only` query that started before the clear is still written to the cache.
 

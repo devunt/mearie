@@ -1,9 +1,8 @@
-import { A } from '@solidjs/router';
 import { createFragment } from '@mearie/solid';
 import { graphql } from '$mearie';
 import type { MovieCard$key } from '$mearie';
-import { Star } from 'lucide-solid';
 import { Show } from 'solid-js';
+import { Star } from './icons.tsx';
 
 interface MovieCardProps {
   $movie: MovieCard$key;
@@ -53,12 +52,12 @@ export function MovieCard(props: MovieCardProps) {
     () => props.$movie,
   );
 
-  const year = () => movie.data.releaseDate?.getFullYear() ?? '';
+  const year = () => movie.data.releaseDate?.getUTCFullYear() ?? '';
   const genres = () => movie.data.genres.map((g) => g.name).join(', ');
   const castMembers = () => movie.data.credits.filter((c) => c.__typename === 'Cast');
 
   return (
-    <A href={`/movies/${movie.data.id}`} class="block border border-neutral-200 bg-white overflow-hidden">
+    <a href={`/movies/${movie.data.id}`} class="block border border-neutral-200 bg-white overflow-hidden">
       <Show when={movie.data.posterUrl}>
         <img src={movie.data.posterUrl!} alt={movie.data.title} class="w-full aspect-[2/3] object-cover" />
       </Show>
@@ -95,6 +94,6 @@ export function MovieCard(props: MovieCardProps) {
           </Show>
         </p>
       </div>
-    </A>
+    </a>
   );
 }

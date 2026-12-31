@@ -1,237 +1,463 @@
-import { createComputed, createMemo, onCleanup, untrack, type Accessor } from 'solid-js';
-import { createStore, reconcile } from 'solid-js/store';
+import {
+  createMemo,
+  createProjection,
+  createRoot,
+  createSignal,
+  from,
+  getOwner,
+  isHydrating,
+  latest,
+  onCleanup,
+  onHydrationEnd,
+  refresh,
+  runWithOwner,
+  untrack,
+  until,
+  type Accessor,
+} from 'solid-js';
+import { isServer, takeHydrationValue } from '@solidjs/web';
 import type {
   Artifact,
-  VariablesOf,
   DataOf,
-  QueryOptions,
-  OperationResult,
-  ObserverState,
-  AggregatedError,
+  FetchPolicy,
   InitialDataRef,
+  OperationResult,
+  QueryOptions,
+  VariablesOf,
 } from '@mearie/core';
 import {
+  AggregatedError,
+  ExchangeError,
   acceptInitialData,
+  acceptResult,
   applyPatchesImmutable,
-  beginFetch,
   computeObserverKey,
-  deriveObserverView,
   initObserverState,
+  isExchangeError,
   reduceObserverResult,
   trackInitialData,
 } from '@mearie/core';
-import { pipe, subscribe } from '@mearie/core/stream';
-import { useClient } from './client-provider.tsx';
-import { snapshotData } from './utils.ts';
+import { pipe, subscribe, type Source } from '@mearie/core/stream';
+import { drainTransfer, openTransfer, readTransfer } from './cache-transfer.ts';
+import { useClient } from './client-provider.ts';
+import { takeFirst, type Run } from './server-source.ts';
+import {
+  copyPlain,
+  createTag,
+  isTag,
+  itemKey,
+  keepScalars,
+  readTag,
+  shouldThrow,
+  type Emission,
+  type Tag,
+} from './emission.ts';
 
 export type CreateQueryOptions<T extends Artifact<'query'> = Artifact<'query'>> = QueryOptions<T> & {
   skip?: boolean;
 };
 
-export type Query<T extends Artifact<'query'>> =
-  | {
-      data: DataOf<T> | undefined;
-      previousData: DataOf<T> | undefined;
-      loading: true;
-      error: AggregatedError | undefined;
-      metadata: OperationResult['metadata'];
-      refetch: () => void;
-    }
-  | {
-      data: DataOf<T>;
-      previousData: DataOf<T> | undefined;
-      loading: false;
-      error: undefined;
-      metadata: OperationResult['metadata'];
-      refetch: () => void;
-    }
-  | {
-      data: DataOf<T> | undefined;
-      previousData: DataOf<T> | undefined;
-      loading: false;
-      error: AggregatedError;
-      metadata: OperationResult['metadata'];
-      refetch: () => void;
-    };
+export type Query<T extends Artifact<'query'>, TData = DataOf<T>> = {
+  readonly data: TData;
+  readonly metadata: OperationResult['metadata'];
+  /**
+   * Requests the query again, whatever is in the cache. For the browser only: on the server it always rejects.
+   * @returns A promise that resolves once the new result can be read from `data`, and rejects with an `AggregatedError`
+   * if there was none. If the `signal` of the options is aborted, it rejects with the reason of that, which is an
+   * `AbortError` by default. It may be ignored. It also resolves when the component is gone.
+   */
+  refetch: () => Promise<void>;
+};
 
-export type DefinedQuery<T extends Artifact<'query'>> =
-  | {
-      data: DataOf<T>;
-      previousData: DataOf<T> | undefined;
-      loading: true;
-      error: AggregatedError | undefined;
-      metadata: OperationResult['metadata'];
-      refetch: () => void;
-    }
-  | {
-      data: DataOf<T>;
-      previousData: DataOf<T> | undefined;
-      loading: false;
-      error: undefined;
-      metadata: OperationResult['metadata'];
-      refetch: () => void;
-    }
-  | {
-      data: DataOf<T>;
-      previousData: DataOf<T> | undefined;
-      loading: false;
-      error: AggregatedError;
-      metadata: OperationResult['metadata'];
-      refetch: () => void;
-    };
+type QueryArguments<T extends Artifact<'query'>, TOptions> =
+  VariablesOf<T> extends Record<string, never>
+    ? [variables?: undefined, options?: Accessor<TOptions>]
+    : [variables: Accessor<VariablesOf<T>>, options?: Accessor<TOptions>];
 
 type CreateQueryFn = {
   <T extends Artifact<'query'>>(
     query: T,
     variables: Accessor<VariablesOf<T>> | undefined,
     options: Accessor<CreateQueryOptions<T> & { initialData: DataOf<T> }>,
-  ): DefinedQuery<T>;
+  ): Query<T>;
+  // `skip?: undefined` turns down every type that may hold a `skip`, so that those get to the last overload.
   <T extends Artifact<'query'>>(
     query: T,
-    ...[variables, options]: VariablesOf<T> extends Record<string, never>
-      ? [undefined?, Accessor<CreateQueryOptions<T>>?]
-      : [Accessor<VariablesOf<T>>, Accessor<CreateQueryOptions<T>>?]
+    ...[variables, options]: QueryArguments<T, QueryOptions<T> & { skip?: undefined }>
   ): Query<T>;
+  <T extends Artifact<'query'>>(
+    query: T,
+    ...[variables, options]: QueryArguments<T, CreateQueryOptions<T>>
+  ): Query<T, DataOf<T> | undefined>;
 };
+
+const getFetchPolicy = (options: QueryOptions | undefined): FetchPolicy | undefined =>
+  options?.fetchPolicy ?? options?.metadata?.cache?.fetchPolicy;
+
+/** With `cache-only`, the cache answers `null` while it does not have the data, which is not a valid result. */
+const isCacheMiss = (result: OperationResult): boolean => result.data === null && !result.errors?.length;
+
+/** The options for an operation of a refetch, which may not share the request of another component. */
+const toOwnOptions = <T extends Artifact<'query'>>(
+  options: QueryOptions<T> | undefined,
+  fetchPolicy: FetchPolicy,
+): QueryOptions<T> => ({
+  ...options,
+  metadata: { ...options?.metadata, dedup: { skip: true } } as QueryOptions<T>['metadata'],
+  fetchPolicy,
+});
 
 export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
   query: T,
   variables?: Accessor<VariablesOf<T>>,
   options?: Accessor<CreateQueryOptions<T>>,
 ): Query<T> => {
-  const client = useClient();
+  type Data = DataOf<T>;
 
-  const getVariables = () => (typeof variables === 'function' ? variables() : undefined);
+  const client = useClient();
+  drainTransfer(client);
+
+  // These are gated by equality, so that neither a new object with the same variables nor anything else the options
+  // read executes the query again.
+  const request = createMemo(
+    () => {
+      const current = copyPlain(variables?.());
+      return { key: computeObserverKey(query, current), variables: current };
+    },
+    { equals: (a, b) => a.key === b.key },
+  );
+  const skip = createMemo(() => options?.()?.skip ?? false);
+  const fetchPolicy = createMemo(() => options?.()?.fetchPolicy);
+
+  const readOptions = () =>
+    untrack(() => {
+      const current = options?.();
+      return current && { ...current, metadata: copyPlain(current.metadata) };
+    });
+
+  const readInitialData = (key: string): Emission<Data> | undefined => {
+    const data = untrack(() => options?.()?.initialData);
+    return data === undefined ? undefined : { key, data, error: undefined, metadata: undefined };
+  };
+
+  /** A copy, as Solid goes on showing the newer data if a store gets an object that it had before. */
+  const copyInitialData = (): Data | undefined => copyPlain(untrack(() => options?.()?.initialData));
+
+  /**
+   * Finds the emission behind a value of the `result` memo, or `undefined` if the browser did not get its data, or if the
+   * cache was cleared.
+   */
+  const toEmission = (value: Emission<Data> | Tag): Emission<Data> | undefined => {
+    if (isTag(value)) {
+      return readTag(value, (tag) => (tag.from === 'initial' ? readInitialData(tag.key) : readCached(tag)));
+    }
+    return value.isCleared ? undefined : value;
+  };
+
+  const readCached = (tag: Tag): Emission<Data> | undefined => {
+    drainTransfer(client);
+
+    const { key, variables: current } = untrack(request);
+    const received = tag.key === key ? readTransfer(client, query, current) : undefined;
+    return received && reduceObserverResult<Data>(initObserverState(), key, received).emission;
+  };
+
+  const isSubscribedToCache = (current: CreateQueryOptions<T> | undefined): boolean =>
+    client.maybeExtension('cache') !== undefined && getFetchPolicy(current) !== 'network-only';
+
+  /**
+   * Tells whether the error the server rendered is the final answer, as the policy asks for no request after it. With
+   * `cache-only`, there is none either, but the cache of the browser may have the data, or get it later.
+   */
+  const keepsError = (value: Emission<Data> | Tag, current: CreateQueryOptions<T> | undefined): value is Tag =>
+    isTag(value) &&
+    value.from === 'error' &&
+    isSubscribedToCache(current) &&
+    getFetchPolicy(current) !== 'cache-and-network' &&
+    getFetchPolicy(current) !== 'cache-only';
 
   let lastInitialData: InitialDataRef | undefined;
 
-  // The seed must not create dependencies by design, so the whole body is untracked rather than just the two
-  // accessor calls: reading `.initialData` off the options object and walking `variables` through
-  // `computeObserverKey` are themselves reads, and would enrol a caller that evaluates this body in a
-  // tracking scope whenever either is a live reactive node.
-  const buildInitialState = (): ObserverState<DataOf<T>> =>
-    untrack(() => {
-      const initialData = options?.()?.initialData;
-      if (initialData === undefined) {
-        return initObserverState<DataOf<T>>();
-      }
+  const execute = (
+    current: VariablesOf<T> | undefined,
+    executeOptions: QueryOptions<T> | undefined,
+  ): Source<OperationResult> =>
+    // @ts-expect-error - conditional signature makes this hard to type correctly
+    client.executeQuery(query, current, executeOptions);
 
-      const initialKey = computeObserverKey(query, getVariables());
-      lastInitialData = trackInitialData(lastInitialData, initialKey, initialData);
-      return acceptInitialData(initObserverState<DataOf<T>>(), initialKey, initialData);
+  /** The answer of a refetch that `result` has yet to show, and the source that it came from. */
+  let refetched: { key: string; answer: OperationResult; source: Source<OperationResult> } | undefined;
+
+  /** The key of the first run, which is the one that the server has rendered. */
+  let servedKey: string | undefined;
+
+  let isHydrated = false;
+  if (isHydrating()) {
+    onHydrationEnd(() => {
+      isHydrated = true;
     });
+  }
 
-  // `raw` mirrors the store so `execute` and the reducer read the last committed value as a plain immutable
-  // object. The store node is not that object: `reconcile` diffs into the previously committed nodes, so
-  // reading state back out of the store would feed proxies (and reconcile's in-place edits) into the reducer.
-  let raw = buildInitialState();
-  const [state, setState] = createStore<{ current: ObserverState<DataOf<T>> }>({ current: raw });
-  const commit = (next: ObserverState<DataOf<T>>) => {
-    // A fresh succession hands `previous.data` the very node the store is about to rewrite in place:
-    // `reconcile` diffs the incoming emission into the previously committed data node, so without a copy
-    // `previousData` would report the new payload whenever the root is diffable (an id-less root always is).
-    // Snapshot at the transition only — steady-state commits carry `previous` forward by identity.
-    // `untrack` because `initialData` may itself be reactive, and this walk must not enroll the caller's
-    // graph in a commit that runs inside the driving computation.
-    const outgoing = next.previous;
-    let settled = next;
-    if (outgoing !== undefined && outgoing !== raw.previous) {
-      const data = untrack(() => snapshotData(outgoing.data)) as DataOf<T>;
-      settled = { ...next, previous: { ...outgoing, data } };
-    }
-
-    raw = settled;
-    setState('current', reconcile(settled));
+  /**
+   * Takes the tag that the server has yet to send. Solid ends hydration once no `<Loading>` waits, and then runs
+   * `result` for real, even if the server is still loading a query that nothing on the page reads.
+   */
+  const takeServed = (): Promise<Tag | null> | undefined => {
+    // Solid keeps the value of a memo under the id of that memo.
+    const served = takeHydrationValue<Tag | null>(getOwner()!.id!);
+    if (served?.status === 'pending') return served.promise;
+    return served?.status === 'resolved' ? Promise.resolve(served.value) : undefined;
   };
 
-  const currentKey = createMemo(() => computeObserverKey(query, getVariables()));
-  const skip = createMemo(() => options?.()?.skip ?? false);
-  // Hoisted out of the driver so the thunk runs in an equality-gated scope: a memo re-evaluates whenever anything
-  // it read changes, but only notifies its readers when the value it produced differs. Calling the thunk inside
-  // the driver instead would make every reactive value the caller happens to read in it a dependency of the
-  // driver, re-executing the query on churn that left the key and the policy alone.
-  const fetchPolicy = createMemo(() => options?.()?.fetchPolicy);
-  const view = createMemo(() => deriveObserverView(state.current, currentKey(), skip()));
-  // Per-field memos keep the store grain: `view` rebuilds on every commit, but each field only notifies its
-  // readers when that field's value actually changes, so a patched leaf never invalidates a `data` reader.
-  const data = createMemo(() => view().data);
-  const previousData = createMemo(() => view().previousData);
-  const loading = createMemo(() => view().loading);
-  const error = createMemo(() => view().error);
-  const metadata = createMemo(() => view().metadata);
-
-  let unsubscribe: (() => void) | null = null;
-
-  const execute = (key: string, skipped: boolean, force: boolean) => {
-    unsubscribe?.();
-    unsubscribe = null;
-
-    // Must precede the skip early-return: otherwise a variables change under `skip` leaves the emission
-    // keyed to the old variables forever, and `DefinedQuery<T>` promises `data` in every arm.
-    if (!force && raw.emission?.key !== key) {
-      const initialData = untrack(() => options?.())?.initialData;
-      if (initialData !== undefined) {
-        lastInitialData = trackInitialData(lastInitialData, key, initialData);
-        commit(acceptInitialData(raw, key, initialData));
-      }
-    }
-
-    if (!force && skipped) return;
-
-    if (force || raw.emission?.key !== key) {
-      commit(beginFetch(raw));
-    }
-
-    const currentVariables = untrack(getVariables);
-    const currentOptions = untrack(() => options?.());
-
-    unsubscribe = pipe(
-      // @ts-expect-error - conditional signature makes this hard to type correctly
-      client.executeQuery(query, currentVariables, currentOptions),
-      subscribe({
-        next: (result) => {
-          commit(reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches: applyPatchesImmutable }));
-        },
-      }),
-    );
-  };
-
-  // The tracked reads are the whole dependency set, and each is equality-gated: everything `execute` touches is
-  // untracked, so a `variables` or options thunk whose source was replaced without changing the key or the policy
-  // must not re-execute the query. fetchPolicy stays tracked because changing its value is meant to re-execute.
-  createComputed(() => {
-    const key = currentKey();
-    const skipped = skip();
+  // While hydrating, Solid runs this once to find what it depends on, drops what it returns and uses the tag from the
+  // server instead. So nothing may be requested before the source is subscribed to. Solid runs it again once the page
+  // is hydrated, with the tag as `previous`, and that run subscribes.
+  const result = createMemo<Emission<Data> | Tag>((previous) => {
+    const { key, variables: current } = request();
+    const isSkipped = skip();
     void fetchPolicy();
+    const currentOptions = readOptions();
+    const isSameKey = previous?.key === key;
+    servedKey ??= key;
 
-    untrack(() => execute(key, skipped, false));
+    if (refetched?.key !== key) refetched = undefined;
+    const refetch = refetched;
+
+    // A request that fails must not take away the data that is already shown for the same variables.
+    const shown = isSameKey ? toEmission(previous) : readInitialData(key);
+    if (!isSameKey && shown) lastInitialData = trackInitialData(lastInitialData, key, shown.data);
+
+    // Waiting for data that nothing asks for would hold back every update made together with this one.
+    if (isSkipped && !refetch) {
+      return shown?.data === undefined ? { key, data: undefined, error: undefined, metadata: undefined } : shown;
+    }
+
+    if (!refetch && isSameKey && keepsError(previous, currentOptions)) return previous;
+
+    const policy = getFetchPolicy(currentOptions);
+    const owner = getOwner();
+    const served = isHydrated && !previous && !refetch && key === servedKey ? takeServed() : undefined;
+
+    const run: Run<Emission<Data> | Tag> = (next, fail) => {
+      let state = initObserverState<Data>();
+      if (shown) state = acceptResult(state, shown);
+
+      if (shown && !isSameKey) {
+        // The browser asks for the result once it is hydrated.
+        if (isServer) {
+          next(createTag(shown, 'initial'));
+          return () => {};
+        }
+        next(shown);
+      }
+
+      const send = isServer ? runWithOwner(owner, () => openTransfer(client)) : undefined;
+
+      const accept = (operationResult: OperationResult): void => {
+        // Not earlier, as another change may run this memo again before there is a result.
+        if (refetched === refetch) refetched = undefined;
+
+        state = reduceObserverResult(state, key, operationResult, {
+          applyPatches: applyPatchesImmutable,
+          initialData: copyInitialData,
+        });
+        const emission: Emission<Data> = state.emission ?? {
+          key,
+          data: undefined,
+          error: undefined,
+          metadata: undefined,
+          isCleared: true,
+        };
+
+        if (!isServer) {
+          next(emission);
+          return;
+        }
+
+        // The browser reads the cache as soon as it gets the tag, so the cache has to be on its way first.
+        send?.();
+        next(createTag(emission, emission.error ? 'error' : client.maybeExtension('cache') ? 'cache' : 'data'));
+      };
+
+      let unsubscribe: (() => void) | undefined;
+      let isClosed = false;
+
+      const start = (): void => {
+        if (isClosed) return;
+
+        let source = refetch?.source ?? execute(current, currentOptions);
+        if (refetch && isSubscribedToCache(currentOptions)) {
+          // The cache has the answer, too, and tells about its updates.
+          source = execute(
+            current,
+            toOwnOptions(currentOptions, policy === 'cache-only' ? 'cache-only' : 'cache-first'),
+          );
+        } else if (refetch) {
+          accept(refetch.answer);
+        }
+
+        unsubscribe = pipe(
+          source,
+          subscribe({
+            next: (operationResult) => {
+              if (policy !== 'cache-only' || !isCacheMiss(operationResult)) {
+                accept(operationResult);
+                return;
+              }
+
+              // What the cache gave before is wrong by now, such as an optimistic response whose mutation has failed.
+              state = initObserverState();
+              const initialData = copyInitialData();
+              if (initialData !== undefined) state = acceptInitialData(state, key, initialData);
+              const error = new ExchangeError('Query data not found in cache', { exchangeName: 'cache' });
+              accept({ ...operationResult, errors: [error] });
+            },
+          }),
+        );
+      };
+
+      if (served) {
+        // It is rejected when the response is cut off.
+        served
+          .then((tag) => {
+            if (tag?.key === key) {
+              const emission = toEmission(tag);
+              if (emission) state = acceptResult(state, emission);
+              next(tag);
+              if (keepsError(tag, currentOptions)) return;
+            }
+            start();
+          }, start)
+          .catch(fail);
+      } else {
+        // Solid tracks what is read in here, and an exchange may read signals, such as a token for the headers.
+        untrack(start);
+      }
+
+      return () => {
+        isClosed = true;
+        unsubscribe?.();
+        send?.();
+      };
+    };
+
+    return isServer ? takeFirst(run) : from(run);
   });
 
-  onCleanup(() => {
-    unsubscribe?.();
-    unsubscribe = null;
+  const store = createProjection<{ data: Data; failure?: () => never }>(
+    (draft) => {
+      const emission = toEmission(result());
+
+      // The browser did not get what the server rendered, and the run of `result` after hydration asks for it. Or the
+      // cache was cleared, and has sent a new request.
+      if (!emission) return new Promise<never>(() => {});
+
+      if (shouldThrow(emission)) {
+        // Solid drops an error once something its computation depends on has loaded again and turns out the same, and does
+        // not run the computation again then (solidjs/solid#5833). This memo depends on nothing, so it keeps the error.
+        draft.failure = createMemo((): never => {
+          throw emission.error!;
+        });
+        // The memo alone is not enough. What reads the data depends on the variables, too, through this store, and so
+        // loses the error in the same way. If the store has failed as well, it runs again after that, and finds the memo.
+        throw emission.error!;
+      }
+
+      keepScalars(emission.data);
+      return { data: emission.data! };
+    },
+    {} as { data: Data },
+    { key: itemKey },
+  );
+
+  // If the store fails while a computation reads it for the first time, Solid does not subscribe that computation to it,
+  // and it keeps the error forever, as a condition directly in `<Errored>` would (solidjs/solid#5836). This memo is
+  // there before the store fails, so it hears of the recovery, and whatever reads the data depends on it instead.
+  const data = createMemo(() => {
+    if (isServer) {
+      // Not from the store. If Solid drops a component whose store waits, and creates it again, the new one gets the
+      // same store, which then waits forever.
+      const emission = toEmission(result())!;
+      if (shouldThrow(emission)) throw emission.error!;
+      return emission.data!;
+    }
+
+    // The store alone is not enough, as it loses its error (solidjs/solid#5833).
+    store.failure?.();
+    return store.data;
   });
 
-  const refetch = () => {
-    untrack(() => execute(currentKey(), skip(), true));
+  const disposal = new AbortController();
+  onCleanup(() => disposal.abort());
+
+  // What `refetch` creates may not shift the hydration ids of what the component creates after it.
+  const refetchOwner = createRoot(() => getOwner());
+
+  const sendRefetch = async (): Promise<void> => {
+    const signal = readOptions()?.signal;
+    const abort = signal ? AbortSignal.any([disposal.signal, signal]) : disposal.signal;
+    const waitFor = <V>(read: () => V) => {
+      const value = runWithOwner(refetchOwner, () => until(read, { signal: abort }));
+      value.catch(() => {});
+      return value;
+    };
+    let unsubscribe: (() => void) | undefined;
+
+    // Within an action, only a reader that was created in it sees the data before the action ends, and the action may
+    // wait for this very promise. So both are created here, before anything is awaited.
+    const [step, setStep] = createSignal<'request' | 'result' | 'end'>('request');
+    const isReadable = waitFor(() => step() === 'end' || (step() === 'result' && (result(), true)));
+    const hasVariables = waitFor(() => latest(request));
+
+    try {
+      // Variables that were set right before take effect in a microtask, even if their data is still loading. If the
+      // variables themselves are loading, this waits for the first ones, but later on it goes on with the previous ones.
+      await hasVariables;
+
+      const { key, variables: current } = latest(request);
+      const source = execute(current, toOwnOptions(latest(readOptions), 'network-only'));
+      const answer = await Promise.race([
+        new Promise<OperationResult>((resolve) => {
+          unsubscribe = pipe(source, subscribe({ next: resolve }));
+        }),
+        // Ends the wait when the component is gone or the signal is aborted. It does not resolve before the next step.
+        isReadable as Promise<never>,
+      ]);
+
+      const errors = answer.errors ?? [];
+      // The response to a violation of `@required` is fine, so `result` has to show that.
+      const isAnswer = errors.every((error) => isExchangeError(error, 'required'));
+
+      if (isAnswer && latest(request).key === key) {
+        refetched = { key, answer, source };
+        setStep('result');
+        void refresh(result);
+        await isReadable;
+      }
+
+      if (errors.length > 0) throw new AggregatedError(errors);
+    } finally {
+      setStep('end');
+      unsubscribe?.();
+    }
   };
 
   return {
     get data() {
       return data();
     },
-    get previousData() {
-      return previousData();
-    },
-    get loading() {
-      return loading();
-    },
-    get error() {
-      return error();
-    },
     get metadata() {
-      return metadata();
+      return toEmission(result())?.metadata;
     },
-    refetch,
-  } as Query<T>;
+    refetch: () => {
+      if (disposal.signal.aborted) return Promise.resolve();
+
+      const promise = sendRefetch().catch((error: unknown) => {
+        if (disposal.signal.aborted) return;
+        throw error;
+      });
+      promise.catch(() => {});
+      return promise;
+    },
+  };
 }) as unknown as CreateQueryFn;

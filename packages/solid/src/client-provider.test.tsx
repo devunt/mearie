@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { render } from 'solid-js/web';
+import { render } from '@solidjs/web';
 import type { Client } from '@mearie/core';
-import { ClientProvider, useClient } from './client-provider.tsx';
+import { ClientProvider, getClientId, useClient } from './client-provider.ts';
 import { createMockClient } from './test-utils.tsx';
 
 describe('ClientProvider', () => {
@@ -57,5 +57,35 @@ describe('ClientProvider', () => {
 
     expect(caughtError).toBeInstanceOf(Error);
     expect((caughtError as Error).message).toBe('useClient must be used within ClientProvider');
+  });
+
+  it('assigns one id per client, and the first provider wins', () => {
+    const { client: shared } = createMockClient();
+    const { client: other } = createMockClient();
+    let idSeenInOuterProvider: string | undefined;
+
+    const Inner = () => {
+      idSeenInOuterProvider = getClientId(shared);
+      return <ClientProvider client={shared}>{null}</ClientProvider>;
+    };
+
+    const container = document.createElement('div');
+    const dispose = render(
+      () => (
+        <>
+          <ClientProvider client={shared}>
+            <Inner />
+          </ClientProvider>
+          <ClientProvider client={other}>{null}</ClientProvider>
+        </>
+      ),
+      container,
+    );
+
+    expect(idSeenInOuterProvider).toBeDefined();
+    expect(getClientId(shared)).toBe(idSeenInOuterProvider);
+    expect(getClientId(other)).toBeDefined();
+    expect(getClientId(other)).not.toBe(getClientId(shared));
+    dispose();
   });
 });

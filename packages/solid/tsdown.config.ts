@@ -5,5 +5,5 @@ export default defineConfig({
   format: ['esm', 'cjs'],
   clean: true,
   dts: true,
-  external: ['solid-js', 'solid-js/web'],
+  external: ['solid-js', '@solidjs/web'],
 });

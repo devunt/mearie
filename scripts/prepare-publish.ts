@@ -5,6 +5,7 @@ import { glob } from 'tinyglobby';
 
 type Pkg = Record<string, unknown> & {
   repository?: { type: string; url: string; directory?: string };
+  engines?: Record<string, string>;
 };
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -15,7 +16,7 @@ const patterns = yaml
   .filter((line) => line.trim().startsWith('- '))
   .map((line) => `${line.replace(/^\s*-\s*/, '').trim()}/package.json`);
 
-const fields = ['description', 'keywords', 'homepage', 'bugs', 'funding', 'license', 'author', 'engines'];
+const fields = ['description', 'keywords', 'homepage', 'bugs', 'funding', 'license', 'author'];
 
 const sync = async (pkgPath: string) => {
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8')) as Pkg;
@@ -28,6 +29,9 @@ const sync = async (pkgPath: string) => {
       pkg[field] = rootPkg[field];
     }
   }
+
+  // A package can need a newer runtime than the others.
+  pkg.engines = { ...rootPkg.engines, ...pkg.engines };
 
   if (rootPkg.repository) {
     pkg.repository = { ...rootPkg.repository, directory: dir };

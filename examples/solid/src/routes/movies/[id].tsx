@@ -2,8 +2,8 @@ import { useParams } from '@solidjs/router';
 import { createQuery, createMutation } from '@mearie/solid';
 import { graphql } from '$mearie';
 import { Card } from '../../components/card.tsx';
-import { Star, Calendar, Users, MessageSquare, ThumbsUp, ThumbsDown } from 'lucide-solid';
-import { Show, For } from 'solid-js';
+import { Star, Calendar, Users, MessageSquare, ThumbsUp, ThumbsDown } from '../../components/icons.tsx';
+import { Errored, For, Loading, Show } from 'solid-js';
 
 export default function MovieDetailPage() {
   const params = useParams();
@@ -93,27 +93,31 @@ export default function MovieDetailPage() {
     `),
   );
 
-  const movie = () => result.data?.movie;
+  const handleLikeError = (error: unknown) => {
+    console.error('Like mutation error:', error);
+  };
+
+  const handleDislikeError = (error: unknown) => {
+    console.error('Dislike mutation error:', error);
+  };
+
+  const movie = () => result.data.movie;
   const cast = () => movie()?.credits.filter((c) => c.__typename === 'Cast') || [];
   const crew = () => movie()?.credits.filter((c) => c.__typename === 'Crew') || [];
   const directors = () => crew().filter((c) => c.__typename === 'Crew' && c.job === 'Director');
 
   return (
-    <Show
-      when={!result.loading || result.data}
-      fallback={<p class="text-sm text-neutral-500">Loading movie details...</p>}
+    <Errored
+      fallback={(error) => (
+        <Card class="bg-red-50 border-red-200">
+          <div class="space-y-3">
+            <h3 class="text-sm font-semibold text-neutral-950">Error</h3>
+            <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(error(), null, 2)}</pre>
+          </div>
+        </Card>
+      )}
     >
-      <Show
-        when={!result.error}
-        fallback={
-          <Card class="bg-red-50 border-red-200">
-            <div class="space-y-3">
-              <h3 class="text-sm font-semibold text-neutral-950">Error</h3>
-              <pre class="text-xs text-neutral-700 overflow-x-auto">{JSON.stringify(result.error, null, 2)}</pre>
-            </div>
-          </Card>
-        }
-      >
+      <Loading fallback={<p class="text-sm text-neutral-500">Loading movie details...</p>}>
         <Show
           when={movie()}
           fallback={
@@ -152,6 +156,7 @@ export default function MovieDetailPage() {
                                   year: 'numeric',
                                   month: 'long',
                                   day: 'numeric',
+                                  timeZone: 'UTC',
                                 })}
                               </span>
                             </div>
@@ -169,7 +174,7 @@ export default function MovieDetailPage() {
 
                         <div class="flex items-center gap-0.5 border border-neutral-200 bg-white overflow-hidden">
                           <button
-                            onClick={() => likeMovie({ movieId: movieId() })}
+                            onClick={() => likeMovie({ movieId: movieId() }).catch(handleLikeError)}
                             class="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
                             aria-label="Like movie"
                           >
@@ -178,7 +183,7 @@ export default function MovieDetailPage() {
                           </button>
                           <div class="w-px h-6 bg-neutral-200" />
                           <button
-                            onClick={() => dislikeMovie({ movieId: movieId() })}
+                            onClick={() => dislikeMovie({ movieId: movieId() }).catch(handleDislikeError)}
                             class="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-neutral-700 hover:bg-neutral-50 transition-colors cursor-pointer"
                             aria-label="Dislike movie"
                           >
@@ -217,24 +222,21 @@ export default function MovieDetailPage() {
                         </div>
                         <div class="grid grid-cols-2 gap-3">
                           <For each={cast().slice(0, 12)}>
-                            {(member) => {
-                              if (member.__typename !== 'Cast') return null;
-                              return (
-                                <div class="flex gap-3 items-center">
-                                  <Show when={member.person.imageUrl}>
-                                    <img
-                                      src={member.person.imageUrl!}
-                                      alt={member.person.name}
-                                      class="w-12 h-12 rounded-full object-cover"
-                                    />
-                                  </Show>
-                                  <div class="flex-1 min-w-0">
-                                    <p class="text-sm font-medium text-neutral-950 truncate">{member.person.name}</p>
-                                    <p class="text-xs text-neutral-500 truncate">{member.character}</p>
-                                  </div>
+                            {(member) => (
+                              <div class="flex gap-3 items-center">
+                                <Show when={member.person.imageUrl}>
+                                  <img
+                                    src={member.person.imageUrl!}
+                                    alt={member.person.name}
+                                    class="w-12 h-12 rounded-full object-cover"
+                                  />
+                                </Show>
+                                <div class="flex-1 min-w-0">
+                                  <p class="text-sm font-medium text-neutral-950 truncate">{member.person.name}</p>
+                                  <p class="text-xs text-neutral-500 truncate">{member.character}</p>
                                 </div>
-                              );
-                            }}
+                              </div>
+                            )}
                           </For>
                         </div>
                       </div>
@@ -257,7 +259,9 @@ export default function MovieDetailPage() {
                                     <Star class="w-3.5 h-3.5 fill-yellow-400 text-yellow-400" />
                                     <span class="text-sm font-medium text-neutral-950">{review.rating}</span>
                                   </div>
-                                  <span class="text-xs text-neutral-400">{review.createdAt.toLocaleDateString()}</span>
+                                  <span class="text-xs text-neutral-400">
+                                    {review.createdAt.toLocaleDateString('en-US', { timeZone: 'UTC' })}
+                                  </span>
                                 </div>
                                 <Show when={review.text}>
                                   <p class="text-sm text-neutral-600 line-clamp-3">{review.text}</p>
@@ -274,7 +278,7 @@ export default function MovieDetailPage() {
             </div>
           )}
         </Show>
-      </Show>
-    </Show>
+      </Loading>
+    </Errored>
   );
 }

@@ -5,6 +5,7 @@ import type { CacheNotification, CacheOperations, CacheSnapshot, InvalidateTarge
 import { Cache } from '../cache/cache.ts';
 import { applyPatchesImmutable } from '../cache/patch.ts';
 import { pipe } from '../stream/pipe.ts';
+import { map } from '../stream/operators/map.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromValue } from '../stream/sources/from-value.ts';
 import { merge } from '../stream/operators/merge.ts';
@@ -16,6 +17,7 @@ import { takeUntil } from '../stream/operators/take-until.ts';
 import { makeSubject } from '../stream/sources/make-subject.ts';
 import { empty } from '../stream/sources/empty.ts';
 import { isFragmentRef, isFragmentRefArray } from '../cache/utils.ts';
+import { copyPlain } from '../utils.ts';
 
 declare module '@mearie/core' {
   interface ExchangeExtensionMap<TMeta extends SchemaMeta> {
@@ -28,7 +30,12 @@ declare module '@mearie/core' {
     };
   }
   interface OperationResultMetadataMap {
-    cache?: { stale?: boolean; patches?: Patch[] };
+    cache?: {
+      stale?: boolean;
+      patches?: Patch[];
+      /** The cache was cleared. The query has no data until the result of a new request, which is on its way. */
+      cleared?: boolean;
+    };
   }
 }
 
@@ -41,6 +48,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
 
   return ({ forward, client }) => {
     const cache = new Cache(client.schema);
+    // The requests to send once all queries know that the cache is cleared.
+    const refetches: (() => void)[] = [];
+    let clearCount = 0;
 
     const getOperationFetchPolicy = (op: RequestOperation): FetchPolicy => {
       if (op.artifact.kind !== 'query') return 'network-only';
@@ -56,7 +66,11 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         extract: () => cache.extract(),
         hydrate: (snapshot: CacheSnapshot) => cache.hydrate(snapshot),
         invalidate: (...targets: InvalidateTarget[]) => cache.invalidate(...targets),
-        clear: () => cache.clear(),
+        clear: () => {
+          clearCount++;
+          cache.clear();
+          for (const refetch of refetches.splice(0)) refetch();
+        },
       },
       io: (ops$) => {
         const subscriptionHasData = new Map<string, boolean>();
@@ -237,6 +251,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               op.artifact.kind === 'query' &&
               getOperationFetchPolicy(op) !== 'network-only',
           ),
+          map((op) => ({ ...op, variables: copyPlain(op.variables) })),
           share(),
         );
 
@@ -286,6 +301,28 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 results.next({ operation: op, metadata: { cache: { patches: [], stale: true } }, errors: [] });
                 // The query can have stopped in its callback.
                 if (subscriptionHasData.has(op.key) && !requested.has(op.key)) refetch$.next(op);
+              } else if (notification.type === 'cleared') {
+                subscriptionHasData.set(op.key, false);
+                lost.delete(op.key);
+
+                // A request that is under way is sent again, too, as its answer can be from before the clear.
+                if (operationFetchPolicy !== 'cache-only') {
+                  refetches.push(() => {
+                    if (subscriptionHasData.has(op.key)) {
+                      refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
+                    }
+                  });
+                }
+
+                // Also without data, as the receiver can still show an error, or the data of its previous variables.
+                results.next({ operation: op, metadata: { cache: { cleared: true } }, errors: [] });
+
+                if (operationFetchPolicy === 'cache-only' && subscriptionHasData.has(op.key)) {
+                  // A callback can have written to the cache already.
+                  const { data } = cache.readQuery(op.artifact, op.variables);
+                  subscriptionHasData.set(op.key, data !== null);
+                  results.next({ operation: op, data, errors: [] });
+                }
               } else {
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);
@@ -385,6 +422,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 : undefined;
 
             const hasErrors = !!result.errors && result.errors.length > 0;
+            const clearCountBefore = clearCount;
 
             // A field that failed is null in the data, which the cache could not tell from a field that is null.
             if (result.operation.variant === 'request' && result.data && !hasErrors) {
@@ -401,6 +439,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             ) {
               return fromValue(result);
             }
+
+            // A callback cleared the cache during the write, which has sent a new request for this query.
+            if (clearCount !== clearCountBefore) return empty();
 
             const hadData = subscriptionHasData.get(result.operation.key);
             if (hadData) {

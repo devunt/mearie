@@ -110,6 +110,24 @@ export const UserProfile = ({ userId }: { userId: string }) => {
 Mutations and subscriptions always use `network-only` and cannot be overridden.
 :::
 
+## Clearing the Cache
+
+Clear the cache when its data must not be shown any more, for example when the user logs out:
+
+```typescript
+setToken(null); // First, so that the new requests don't use the old token
+client.extension('cache').clear();
+```
+
+Active queries go back to `loading` without `data` and `previousData`, or to their `initialData`, and are requested again. A `cache-only` query sends no request, and its `data` becomes `null`.
+
+Some data stays, so take these components off the screen if it must not be seen:
+
+- Queries with `skip` and `network-only` queries don't follow the cache, and keep their data.
+- A fragment keeps its data until its parent removes it or there is new data for it.
+
+The answer to a mutation, a subscription or a `network-only` query that started before the clear is still written to the cache.
+
 ## Progressive Enhancement
 
 Cache is completely optional. Start without it:

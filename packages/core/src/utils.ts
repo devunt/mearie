@@ -37,6 +37,23 @@ export const stringify = (input: unknown): string => {
 };
 
 /**
+ * Copies plain objects and lists, for variables that are kept. They can be reactive, and an effect that makes the cache
+ * read them again later, for example with `clear`, would then depend on them.
+ * @internal
+ * @param value - The value to copy.
+ * @returns The copy. Class instances, such as files and custom scalars, are not copied.
+ */
+export const copyPlain = <T>(value: T): T => {
+  if (Array.isArray(value)) return value.map((item: unknown) => copyPlain(item)) as T;
+  if (typeof value !== 'object' || value === null) return value;
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copyPlain<unknown>(item)])) as T;
+};
+
+/**
  * Type guard to check if a value is nullish.
  * @internal
  * @param value - Value to check.

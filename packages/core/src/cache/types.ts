@@ -115,9 +115,13 @@ export type Subscription = {
 
 /**
  * Notification sent to subscription listeners. `lost` means that a rollback took fields away that the subscription shows,
- * and that the cache has no other value for them.
+ * and that the cache has no other value for them. `cleared` means that all data is gone.
  */
-export type CacheNotification = { type: 'patch'; patches: Patch[] } | { type: 'stale' } | { type: 'lost' };
+export type CacheNotification =
+  | { type: 'patch'; patches: Patch[] }
+  | { type: 'stale' }
+  | { type: 'lost' }
+  | { type: 'cleared' };
 
 /**
  * Information about a stalled subscription waiting for missing dependencies.

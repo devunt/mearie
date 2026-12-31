@@ -195,6 +195,7 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
       execute(key, skipped, false);
 
       onCleanup(() => {
+        latestRun++;
         unsubscribe?.();
         unsubscribe = null;
       });

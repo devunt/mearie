@@ -568,19 +568,23 @@ describe('useQuery with a sync watcher', () => {
     unmount();
   });
 
-  it.each([true, false])('should keep one subscription when it refetches as loading becomes %s', (when) => {
-    let active = 0;
-    const executeQuery = vi.fn(() =>
+  const createCountingClient = () => {
+    let count = 0;
+    const executeQuery = () =>
       make<OperationResult>((observer) => {
-        active++;
+        count++;
         observer.next(makeResult({ id: '1' }));
         return () => {
-          active--;
+          count--;
         };
-      }),
-    );
-    const { result, unmount } = withSetup(() => useQuery(mockQuery), { executeQuery } as unknown as Client);
-    expect(active).toBe(1);
+      });
+    return { client: { executeQuery } as unknown as Client, active: () => count };
+  };
+
+  it.each([true, false])('should keep one subscription when it refetches as loading becomes %s', (when) => {
+    const { client, active } = createCountingClient();
+    const { result, unmount } = withSetup(() => useQuery(mockQuery), client);
+    expect(active()).toBe(1);
 
     let refetched = false;
     const stop = watch(
@@ -596,8 +600,18 @@ describe('useQuery with a sync watcher', () => {
     stop();
 
     expect(refetched).toBe(true);
-    expect(active).toBe(1);
+    expect(active()).toBe(1);
     unmount();
-    expect(active).toBe(0);
+    expect(active()).toBe(0);
+  });
+
+  it('should leave no subscription when the watcher unmounts during a refetch', () => {
+    const { client, active } = createCountingClient();
+    const { result, unmount } = withSetup(() => useQuery(mockQuery), client);
+    watch(result.loading, () => unmount(), { flush: 'sync', once: true });
+
+    result.refetch();
+
+    expect(active()).toBe(0);
   });
 });

@@ -140,11 +140,16 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     return data === undefined ? undefined : { key, data, error: undefined, metadata: undefined };
   };
 
-  /** Finds the emission behind a value of the `result` memo, or `undefined` if the browser did not get its data. */
-  const toEmission = (value: Emission<Data> | Tag): Emission<Data> | undefined =>
-    isTag(value)
-      ? readTag(value, (tag) => (tag.from === 'initial' ? readInitialData(tag.key) : readCached(tag)))
-      : value;
+  /**
+   * Finds the emission behind a value of the `result` memo, or `undefined` if the browser did not get its data, or if the
+   * cache was cleared.
+   */
+  const toEmission = (value: Emission<Data> | Tag): Emission<Data> | undefined => {
+    if (isTag(value)) {
+      return readTag(value, (tag) => (tag.from === 'initial' ? readInitialData(tag.key) : readCached(tag)));
+    }
+    return value.isCleared ? undefined : value;
+  };
 
   const readCached = (tag: Tag): Emission<Data> | undefined => {
     drainTransfer(client);
@@ -249,8 +254,18 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
         // Not earlier, as another change may run this memo again before there is a result.
         if (refetched === refetch) refetched = undefined;
 
-        state = reduceObserverResult(state, key, operationResult, { applyPatches: applyPatchesImmutable });
-        const emission = state.emission!;
+        state = reduceObserverResult(state, key, operationResult, {
+          applyPatches: applyPatchesImmutable,
+          // A copy, as Solid goes on showing the newer data if a store gets an object that it had before.
+          initialData: () => copyPlain(currentOptions?.initialData),
+        });
+        const emission: Emission<Data> = state.emission ?? {
+          key,
+          data: undefined,
+          error: undefined,
+          metadata: undefined,
+          isCleared: true,
+        };
 
         if (!isServer) {
           next(emission);
@@ -332,7 +347,8 @@ export const createQuery: CreateQueryFn = (<T extends Artifact<'query'>>(
     (draft) => {
       const emission = toEmission(result());
 
-      // The browser did not get what the server rendered. The run of `result` after hydration asks for it.
+      // The browser did not get what the server rendered, and the run of `result` after hydration asks for it. Or the
+      // cache was cleared, and has sent a new request.
       if (!emission) return new Promise<never>(() => {});
 
       if (shouldThrow(emission)) {

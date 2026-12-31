@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import {
   Errored,
   Loading,
+  Show,
   action,
   createEffect,
   createMemo,
@@ -2981,5 +2982,132 @@ describe('refetch behind dedupExchange', () => {
     await server.respond();
     await refetched;
     expect(page.root.textContent).toBe('Name of 1 likes: 2');
+  });
+});
+
+describe('createQuery when the cache is cleared', () => {
+  const clear = (client: Client) => client.extension('cache').clear();
+
+  const openAlice = async (options?: Accessor<CreateQueryOptions<typeof GetUser>>) => {
+    const server = createServer(withDedup);
+    server.user.name = 'Alice';
+    const page = openUser(server.client, options);
+    await (options?.().fetchPolicy === 'cache-only' ? server.query(GetUser, { id: '1' }) : server.respond());
+    await tick();
+    expect(page.root.textContent).toBe('Alice likes: 1');
+    server.user.name = 'Bob';
+    return { server, page };
+  };
+
+  it('waits for the result of a new request, without holding back other updates', async () => {
+    const { server, page } = await openAlice();
+    const [token, setToken] = createSignal<string | null>('token');
+    const other = document.createElement('div');
+    cleanups.push(render(() => <p>{token() ?? 'logged out'}</p>, other));
+    const pending: boolean[] = [];
+    cleanups.push(
+      createRoot((dispose) => {
+        createEffect(
+          () => isPending(() => page.query.data),
+          (value) => void pending.push(value),
+        );
+        return dispose;
+      }),
+    );
+    flush();
+
+    setToken(null);
+    clear(server.client);
+    flush();
+    await tick();
+    expect(other.textContent).toBe('logged out');
+    expect(pending.at(-1)).toBe(true);
+    // As with new variables, the page stays as it is until there is a result.
+    expect(page.root.textContent).toBe('Alice likes: 1');
+
+    await server.respond();
+    expect(page.root.textContent).toBe('Bob likes: 1');
+    expect(pending.at(-1)).toBe(false);
+    expect(server.requests).toHaveLength(2);
+
+    await server.like('1');
+    expect(page.root.textContent).toBe('Bob likes: 2');
+  });
+
+  it('shows the fallback of a component that is created meanwhile', async () => {
+    const { server } = await openAlice();
+    clear(server.client);
+
+    const page = openUser(server.client);
+    expect(page.root.textContent).toBe('loading');
+
+    await server.respond();
+    expect(page.root.textContent).toBe('Bob likes: 1');
+  });
+
+  it('hides the old data at once when the component goes away with the login', async () => {
+    const server = createServer(withDedup);
+    const [token, setToken] = createSignal<string | null>('token');
+    const View = () => {
+      const query = createQuery(GetUser, () => ({ id: '1' }));
+      return <p>{showUser(query.data)}</p>;
+    };
+    const root = document.createElement('div');
+    cleanups.push(
+      render(
+        () => (
+          <ClientProvider client={server.client}>
+            <Loading fallback={<p>loading</p>}>
+              <Show when={token()} fallback={<p>login</p>}>
+                <View />
+              </Show>
+            </Loading>
+          </ClientProvider>
+        ),
+        root,
+      ),
+    );
+    await server.respond();
+    expect(root.textContent).toBe('Name of 1 likes: 1');
+
+    setToken(null);
+    clear(server.client);
+    flush();
+
+    expect(root.textContent).toBe('login');
+  });
+
+  it('drops the old data when the new request fails', async () => {
+    const { server, page } = await openAlice();
+    clear(server.client);
+
+    await server.fail();
+
+    expect(page.root.textContent).toBe('failed');
+  });
+
+  it('shows initialData until there is a result', async () => {
+    const initialData = { user: { __typename: 'User', id: '1', name: 'Nobody', likes: 0 } } as DataOf<typeof GetUser>;
+    const { server, page } = await openAlice(() => ({ initialData }));
+
+    clear(server.client);
+    await tick();
+    expect(page.root.textContent).toBe('Nobody likes: 0');
+
+    await server.respond();
+    expect(page.root.textContent).toBe('Bob likes: 1');
+  });
+
+  it('fails with cache-only, until the data is cached again', async () => {
+    const { server, page } = await openAlice(() => ({ fetchPolicy: 'cache-only' }));
+
+    clear(server.client);
+    await tick();
+    expect(page.root.textContent).toBe('failed');
+
+    await server.query(GetUser, { id: '1' });
+    page.reset();
+    flush();
+    expect(page.root.textContent).toBe('Bob likes: 1');
   });
 });

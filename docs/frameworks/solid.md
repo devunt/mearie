@@ -314,6 +314,8 @@ To show the fallback for new variables instead, pass them to `on`:
 </Loading>
 ```
 
+The page also keeps the old data after you [clear the cache](/exchanges/cache#clearing-the-cache), until the new result arrives. To hide the data of the previous user at once, render the components only while the user is logged in, for example with `<Show when={token()}>`.
+
 ### Skipping a Query
 
 With `skip`, the query does not run and `query.data` can be `undefined`:

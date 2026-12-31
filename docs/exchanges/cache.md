@@ -119,12 +119,13 @@ setToken(null); // First, so that the new requests don't use the old token
 client.extension('cache').clear();
 ```
 
-Active queries go back to `loading` without `data` and `previousData`, or to their `initialData`, and are requested again. A `cache-only` query sends no request, and its `data` becomes `null`.
+Active queries go back to `loading` without `data` and `previousData`, or to their `initialData`, and are requested again. A `cache-only` query sends no request, and its `data` becomes `null`, or it fails in Solid, as [without cached data](#fetch-policy).
 
 Some data stays, so take these components off the screen if it must not be seen:
 
 - Queries with `skip` and `network-only` queries don't follow the cache, and keep their data.
 - A fragment keeps its data until its parent removes it or there is new data for it.
+- In Solid, the page [keeps the old data](/frameworks/solid#loading-states) until the new result arrives.
 
 The answer to a mutation, a subscription or a `network-only` query that started before the clear is still written to the cache.
 

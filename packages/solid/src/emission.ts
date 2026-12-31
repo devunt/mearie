@@ -4,7 +4,10 @@ import type { ObserverEmission, OperationError } from '@mearie/core';
 import { AggregatedError, ExchangeError, GraphQLError, isExchangeError, isGraphQLError } from '@mearie/core';
 
 /** The state of a query for one set of variables, which the memo of the query passes on. */
-export type Emission<D> = ObserverEmission<D>;
+export type Emission<D> = ObserverEmission<D> & {
+  /** The cache was cleared, so there is nothing to show until the result of the new request. */
+  isCleared?: true;
+};
 
 export type SerializedError = {
   message: string;

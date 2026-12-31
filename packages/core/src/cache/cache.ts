@@ -31,6 +31,7 @@ import { classifyChanges, processScalarChanges, processStructuralChanges } from 
 import { diffSnapshots } from './diff.ts';
 import { OptimisticStack } from './optimistic.ts';
 import { applyPatchesImmutable } from './patch.ts';
+import { copyPlain } from '../utils.ts';
 
 /**
  * A normalized cache that stores and manages GraphQL query results and entities.
@@ -262,7 +263,7 @@ export class Cache {
     listener: (notification: CacheNotification) => void,
   ): { data: DataOf<T> | null; stale: boolean; subId: number; unsubscribe: () => void } {
     const storageKey = (fragmentRef as unknown as { [FragmentRefKey]: StorageKey })[FragmentRefKey];
-    const fragmentVars = getFragmentVars(fragmentRef, artifact.name);
+    const fragmentVars = copyPlain(getFragmentVars(fragmentRef, artifact.name));
     const id = this.#nextId++;
 
     const value = this.#storage[storageKey] as Record<string, unknown> | undefined;

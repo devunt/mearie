@@ -2681,6 +2681,24 @@ describe('Cache', () => {
       expect(listener).toHaveBeenCalledTimes(3);
     });
 
+    it('should tell a subscription that starts while waiting patches are sent', () => {
+      const cache = new Cache(schema);
+      const artifact = createArtifact('query', 'GetName', [{ kind: 'Field', name: 'name', type: 'String' }]);
+      cache.writeQuery(artifact, {}, { name: 'Alice' });
+      const late = vi.fn();
+      cache.subscribeQuery(artifact, {}, ({ type }) => {
+        if (type === 'patch') cache.clear();
+      });
+      // Its patch still waits when the first subscription clears the cache.
+      cache.subscribeQuery(artifact, {}, ({ type }) => {
+        if (type === 'patch') cache.subscribeQuery(artifact, {}, late);
+      });
+
+      cache.writeQuery(artifact, {}, { name: 'Bob' });
+
+      expect(late.mock.calls).toEqual([[{ type: 'cleared' }]]);
+    });
+
     it('should clear stale state', () => {
       const cache = new Cache(schema);
       const artifact = createArtifact('query', 'GetUser', [

@@ -10,6 +10,7 @@ import { GraphQLError } from '../errors.ts';
 import { pipe } from '../stream/pipe.ts';
 import { subscribe } from '../stream/sinks/subscribe.ts';
 import { peek } from '../stream/sinks/peek.ts';
+import { publish } from '../stream/sinks/publish.ts';
 import { makeSubject } from '../stream/sources/make-subject.ts';
 import { map } from '../stream/operators/map.ts';
 import { filter } from '../stream/operators/filter.ts';
@@ -4981,6 +4982,51 @@ describe('cacheExchange', () => {
 
       sent.at(-1)!.answer();
       expect(log).toEqual(['Alice', 'Bob', 'cleared', 'Bob']);
+    });
+
+    it('should show a cache-only query what a callback wrote during the clear', () => {
+      const { client, cache, follow } = setup({ sync: true });
+      const stop = pipe(
+        client.executeQuery(query('GetUser'), {}),
+        subscribe({
+          next: ({ metadata }) => {
+            if (!metadata?.cache?.cleared) return;
+            stop();
+            const mutation: Artifact<'mutation'> = { ...query('Rename'), kind: 'mutation' };
+            const optimisticResponse = userData('Bob');
+            pipe(
+              client.executeMutation(mutation, {}, { metadata: { cache: { optimisticResponse } } } as never),
+              publish,
+            );
+          },
+        }),
+      );
+      const { log } = follow(query('GetUser'), 'cache-only');
+
+      cache.clear();
+
+      expect(log.at(-1)).not.toBeUndefined();
+    });
+
+    it('should not read the variables of a query again', () => {
+      const { client, cache } = setup({ sync: true });
+      const read = vi.fn(() => '1');
+      const variables = {
+        filter: {
+          get id() {
+            return read();
+          },
+        },
+      };
+      const artifact = query('GetUser');
+      const user = artifact.selections[0] as Extract<Selection, { kind: 'Field' }>;
+      const selections = [{ ...user, args: { filter: { kind: 'variable' as const, name: 'filter' } } }];
+      pipe(client.executeQuery({ ...artifact, selections }, variables as never), publish);
+      read.mockClear();
+
+      cache.clear();
+
+      expect(read).not.toHaveBeenCalled();
     });
 
     it('should let a query promise wait for the result of the new request', async () => {

@@ -5,6 +5,7 @@ import type { CacheNotification, CacheOperations, CacheSnapshot, InvalidateTarge
 import { Cache } from '../cache/cache.ts';
 import { applyPatchesImmutable } from '../cache/patch.ts';
 import { pipe } from '../stream/pipe.ts';
+import { map } from '../stream/operators/map.ts';
 import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromValue } from '../stream/sources/from-value.ts';
 import { merge } from '../stream/operators/merge.ts';
@@ -16,6 +17,7 @@ import { takeUntil } from '../stream/operators/take-until.ts';
 import { makeSubject } from '../stream/sources/make-subject.ts';
 import { empty } from '../stream/sources/empty.ts';
 import { isFragmentRef, isFragmentRefArray } from '../cache/utils.ts';
+import { copyPlain } from '../utils.ts';
 
 declare module '@mearie/core' {
   interface ExchangeExtensionMap<TMeta extends SchemaMeta> {
@@ -249,6 +251,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
               op.artifact.kind === 'query' &&
               getOperationFetchPolicy(op) !== 'network-only',
           ),
+          map((op) => ({ ...op, variables: copyPlain(op.variables) })),
           share(),
         );
 

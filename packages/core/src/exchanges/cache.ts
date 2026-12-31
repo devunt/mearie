@@ -48,6 +48,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
     const cache = new Cache(client.schema);
     // The requests to send once all queries know that the cache is cleared.
     const refetches: (() => void)[] = [];
+    let clearCount = 0;
 
     const getOperationFetchPolicy = (op: RequestOperation): FetchPolicy => {
       if (op.artifact.kind !== 'query') return 'network-only';
@@ -64,6 +65,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
         hydrate: (snapshot: CacheSnapshot) => cache.hydrate(snapshot),
         invalidate: (...targets: InvalidateTarget[]) => cache.invalidate(...targets),
         clear: () => {
+          clearCount++;
           cache.clear();
           for (const refetch of refetches.splice(0)) refetch();
         },
@@ -297,22 +299,27 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 // The query can have stopped in its callback.
                 if (subscriptionHasData.has(op.key) && !requested.has(op.key)) refetch$.next(op);
               } else if (notification.type === 'cleared') {
-                const hadData = subscriptionHasData.get(op.key);
                 subscriptionHasData.set(op.key, false);
                 lost.delete(op.key);
 
-                if (operationFetchPolicy === 'cache-only') {
-                  if (hadData) results.next({ operation: op, data: null, errors: [] });
-                  return;
+                // A request that is under way is sent again, too, as its answer can be from before the clear.
+                if (operationFetchPolicy !== 'cache-only') {
+                  refetches.push(() => {
+                    if (subscriptionHasData.has(op.key)) {
+                      refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
+                    }
+                  });
                 }
 
-                // A request that is under way is sent again, too, as its answer can be from before the clear.
-                refetches.push(() => {
-                  if (subscriptionHasData.has(op.key)) {
-                    refetch$.next({ ...op, metadata: { ...op.metadata, retry: undefined } });
-                  }
-                });
-                if (hadData) results.next({ operation: op, metadata: { cache: { cleared: true } }, errors: [] });
+                // Also without data, as the receiver can still show an error, or the data of its previous variables.
+                results.next({ operation: op, metadata: { cache: { cleared: true } }, errors: [] });
+
+                if (operationFetchPolicy === 'cache-only' && subscriptionHasData.has(op.key)) {
+                  // A callback can have written to the cache already.
+                  const { data } = cache.readQuery(op.artifact, op.variables);
+                  subscriptionHasData.set(op.key, data !== null);
+                  results.next({ operation: op, data, errors: [] });
+                }
               } else {
                 if (!cache.isStale(subId)) return;
                 const { data: staleData } = cache.readQuery(op.artifact, op.variables);
@@ -412,6 +419,7 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
                 : undefined;
 
             const hasErrors = !!result.errors && result.errors.length > 0;
+            const clearCountBefore = clearCount;
 
             // A field that failed is null in the data, which the cache could not tell from a field that is null.
             if (result.operation.variant === 'request' && result.data && !hasErrors) {
@@ -428,6 +436,9 @@ export const cacheExchange = (options: CacheOptions = {}): Exchange<'cache'> => 
             ) {
               return fromValue(result);
             }
+
+            // A callback cleared the cache during the write, which has sent a new request for this query.
+            if (clearCount !== clearCountBefore) return empty();
 
             const hadData = subscriptionHasData.get(result.operation.key);
             if (hadData) {

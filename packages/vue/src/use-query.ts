@@ -165,6 +165,7 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
 
     const currentVariables = toValue(variables);
     const currentOptions = toValue(options);
+    const initialData = currentOptions?.initialData;
 
     const stop = pipe(
       // @ts-expect-error - conditional signature makes this hard to type correctly
@@ -176,10 +177,8 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
           const next = reduceObserverResult<DataOf<T>>(raw, key, result, {
             applyPatches,
             mapData: wrap,
-            initialData: () => {
-              const initialData = toValue(options)?.initialData;
-              return initialData === undefined ? undefined : wrap(initialData);
-            },
+            // Not from `options`, as an effect that clears the cache would then depend on them.
+            initialData: () => (initialData === undefined ? undefined : wrap(initialData)),
           });
           // A sync watcher can cause a newer commit while the patches are applied. It has these patches already.
           if (raw === before) commit(next);

@@ -577,14 +577,14 @@ export class Cache {
    * Clears all cache data. The subscriptions stay, and wait for new data.
    */
   clear(): void {
-    const subs = [...this.#subscriptions.values()];
-    for (const sub of subs) this.#flush(sub);
+    for (const sub of this.#subscriptions.values()) this.#flush(sub);
 
     this.#storage = { [RootFieldKey]: {} };
     this.#optimistic.clear();
     this.#stale.clear();
 
-    for (const sub of this.#subscriptions.values()) {
+    const subs = [...this.#subscriptions.values()];
+    for (const sub of subs) {
       sub.stale = false;
       // A fragment has no state without data, so it shows its old data until there is new data or its parent drops it.
       if (sub.kind === 'query') sub.data = null;

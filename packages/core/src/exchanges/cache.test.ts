@@ -4938,7 +4938,8 @@ describe('cacheExchange', () => {
 
       cache.clear();
 
-      expect(log).toEqual([]);
+      // The receiver can still show the data of its previous variables.
+      expect(log).toEqual(['cleared']);
       expect(sent).toHaveLength(2);
     });
 
@@ -4954,8 +4955,43 @@ describe('cacheExchange', () => {
 
       expect(sent).toHaveLength(0);
       expect(network.log).toEqual(['Alice']);
-      expect(cached.log).toEqual(['Alice', undefined]);
+      expect(cached.log).toEqual(['Alice', 'cleared', undefined]);
       expect(stopped.log).toEqual(['Alice']);
+    });
+
+    it('should wait for the new result when a callback clears the cache during the write of the old one', () => {
+      const { client, cache, sent, follow, rename } = setup();
+      follow(query('GetUser'));
+      sent[0]!.answer();
+      rename('Bob');
+      const { log } = follow(query('GetUser'), 'cache-and-network');
+      const stop = pipe(
+        client.executeQuery(query('GetUser'), {}, { fetchPolicy: 'cache-only' }),
+        subscribe({
+          next: ({ metadata }) => {
+            if (!metadata?.cache?.patches) return;
+            stop();
+            cache.clear();
+          },
+        }),
+      );
+
+      sent[1]!.answer();
+      expect(log).toEqual(['Alice', 'Bob', 'cleared']);
+
+      sent.at(-1)!.answer();
+      expect(log).toEqual(['Alice', 'Bob', 'cleared', 'Bob']);
+    });
+
+    it('should let a query promise wait for the result of the new request', async () => {
+      const { client, cache, sent, rename } = setup();
+      const promise = client.query(query('GetUser'), {});
+      rename('Bob');
+
+      cache.clear();
+      sent[1]!.answer();
+
+      await expect(promise).resolves.toEqual(userData('Bob'));
     });
 
     it('should let a fragment follow the cache again', () => {

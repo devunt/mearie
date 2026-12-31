@@ -82,6 +82,25 @@ describe('useQuery', () => {
     }
   });
 
+  it('should not make an effect that clears the cache depend on the options', async () => {
+    const { client, subjects } = createMockClient();
+    const isSkipped = ref(false);
+    let runs = 0;
+    const { unmount } = withSetup(() => {
+      useQuery(mockQuery, undefined, () => ({ skip: isSkipped.value }));
+      watchEffect(() => {
+        runs++;
+        subjects.query.next(makeResult(undefined, { metadata: { cache: { cleared: true } } }));
+      });
+    }, client);
+
+    isSkipped.value = true;
+    await nextTick();
+
+    expect(runs).toBe(1);
+    unmount();
+  });
+
   it('should update data after initialData when fetch completes', async () => {
     const { client, subjects } = createMockClient();
     const initialData = { id: '1', name: 'Prefetched' };

@@ -1,9 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { takeUntil } from './take-until.ts';
 import { fromArray } from '../sources/from-array.ts';
 import { fromValue } from '../sources/from-value.ts';
 import { collectAll } from '../sinks/collect-all.ts';
 import { pipe } from '../pipe.ts';
+import type { Source } from '../types.ts';
 import { makeSubject } from '../sources/make-subject.ts';
 
 describe('takeUntil', () => {
@@ -117,6 +118,20 @@ describe('takeUntil', () => {
       next();
 
       expect(sourceCancelled).toBe(true);
+    });
+
+    it('should not start the source, and cancel the notifier, when the notifier emits at once', () => {
+      const source = vi.fn(fromValue(1));
+      const unsubscribe = vi.fn();
+      const notifier: Source<void> = (sink) => {
+        sink.next();
+        return { unsubscribe };
+      };
+
+      pipe(source, takeUntil(notifier))({ next: () => {}, complete: () => {} });
+
+      expect(source).not.toHaveBeenCalled();
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
     });
 
     it('should cancel notifier when source completes', async () => {

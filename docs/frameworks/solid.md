@@ -391,7 +391,7 @@ export const UserList: Component = () => {
 };
 ```
 
-`<Errored>` also passes a `reset` function. You need it for errors that do not come from a query, such as those of a subscription or of your own components. For a query, it sends no request and shows the same error again.
+`<Errored>` also passes a `reset` function. You need it for errors that do not come from a query, such as those of a fragment, a subscription or your own components. For a query, it sends no request and shows the same error again.
 
 Put at least one `<Errored>` around your app. Solid stops updating the page after an error that nothing catches.
 
@@ -401,6 +401,7 @@ What else to expect:
 - **A request for new variables fails:** `<Errored>` replaces the previous data. The error stays until `refetch()` succeeds or the result for other variables arrives. Objects you kept from `query.data` throw the same error, see [Pagination](#pagination).
 - **A field with [`@required(action: THROW)`](/directives/required) is null:** the error goes to `<Errored>`, for queries, fragments and subscriptions, also if there was data before. If the server sends an error of its own for the field of a query, you get that one instead. It counts as a failed request, so data from before stays.
 - **A query with `fetchPolicy: 'cache-only'` does not find its data in the cache:** the error goes to `<Errored>` until all of the data is in the cache. A query with `initialData` shows that instead. If the data came from an [optimistic response](/guides/mutations#optimistic-updates) and the mutation fails, the error comes back. With server-side rendering, a query does not notice data that the server sends after the query was hydrated, so call `refetch()` there, which sends a request. If `cache-only` is the default of your `cacheExchange` instead, the same applies, but `data` is `null` and there is no error.
+- **An item in a list of fragments has no data in the cache:** the error goes to `<Errored>`. Once the data of the item is there, call `reset` to show the list.
 - **A subscription fails:** `onError` gets every error. `<Errored>` gets it only if there is no event for the current variables yet. `reset` clears the error, and `subscription.data` is `undefined` until the next event.
 
 ## Refetching
@@ -577,6 +578,8 @@ Re-execution depends on exactly three things: the observer key (the document and
   ```
 
 - **A retry in an open `action` shows its result late.** After an error of `@required`, the repaired data only shows when the action ends. Retry outside of the action to show it at once.
+- **The server sends an error late.** If several queries share a `<Loading>` and one of them fails, the page keeps the fallback until the others have an answer, and only then shows `<Errored>`. Give each query its own `<Loading>` to show the error at once.
+- **A page stays on its fallbacks if the connection breaks while the server still sends it.** Browsers based on Chromium and WebKit do not tell the page about this. Reload the page to load the data.
 - **A component that opens with cached data shows its `<Loading>` fallback for a moment.** This happens if `dedupExchange` comes before `cacheExchange`, as it passes queries on with a short delay.
 
 ## Migrating from 0.5

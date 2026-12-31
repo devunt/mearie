@@ -22,6 +22,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe } from '@mearie/core/stream';
 import { useClient } from './client-plugin.ts';
+import { createTaskQueue } from './task-queue.ts';
 
 export type UseQueryOptions<T extends Artifact<'query'> = Artifact<'query'>> = QueryOptions<T> & {
   skip?: boolean;
@@ -135,6 +136,7 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
   const skip = computed(() => toValue(options)?.skip ?? false);
   const view = computed(() => deriveObserverView(state.value, currentKey.value, skip.value));
 
+  const enqueue = createTaskQueue();
   let unsubscribe: (() => void) | null = null;
 
   const execute = (key: string, skipped: boolean, force: boolean) => {
@@ -165,7 +167,7 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
       client.executeQuery(query, currentVariables, currentOptions),
       subscribe({
         next: (result) => {
-          commit(reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap }));
+          enqueue(() => commit(reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap })));
         },
       }),
     );

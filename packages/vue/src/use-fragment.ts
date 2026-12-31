@@ -18,6 +18,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe, peek } from '@mearie/core/stream';
 import { useClient } from './client-plugin.ts';
+import { createTaskQueue } from './task-queue.ts';
 
 export type UseFragmentOptions = FragmentOptions;
 
@@ -143,6 +144,8 @@ export const useFragment: UseFragmentFn = (<T extends Artifact<'fragment'>>(
   const metadata = computed(() => view.value.metadata);
   const missing = computed(() => view.value.missing);
 
+  const enqueue = createTaskQueue();
+
   // The watched source is the whole dependency set: `watch` tracks its sources, not its callback, so the thunk
   // reads below cannot enroll the caller's reactive graph in effect re-execution — and neither can the reducer's
   // reads of the data it just committed. A re-projection that keeps the ref identity must not resubscribe.
@@ -155,7 +158,7 @@ export const useFragment: UseFragmentFn = (<T extends Artifact<'fragment'>>(
         client.executeFragment(fragment, toValue(fragmentRef) as never, toValue(options)),
         subscribe({
           next: (result: OperationResult) => {
-            commit(reduceFragmentResult(raw, key, result, { applyPatches, mapData: wrap }));
+            enqueue(() => commit(reduceFragmentResult(raw, key, result, { applyPatches, mapData: wrap })));
           },
         }),
       );

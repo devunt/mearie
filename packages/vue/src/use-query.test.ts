@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { nextTick, ref, watchEffect } from 'vue';
+import { nextTick, ref, watch, watchEffect } from 'vue';
 import type { Artifact, Client, FetchPolicy, OperationResult } from '@mearie/core';
 import { AggregatedError, stringify } from '@mearie/core';
 import { fromValue } from '@mearie/core/stream';
@@ -536,6 +536,35 @@ describe('useQuery fine-grained reactivity', () => {
     expect(result.loading.value).toBe(true);
     expect(nameRuns).toBe(baseNameRuns + 1);
     expect(otherRuns).toBe(baseOtherRuns + 1);
+    unmount();
+  });
+});
+
+describe('useQuery with a sync watcher', () => {
+  it('should end on the latest data when the watcher causes another update', () => {
+    const { client, subjects } = createMockClient();
+    const update = (...values: [string, unknown][]) =>
+      subjects.query.next(
+        makeResult(undefined, {
+          metadata: { cache: { patches: values.map(([field, value]) => ({ type: 'set', path: [field], value })) } },
+        }),
+      );
+    const { result, unmount } = withSetup(() => {
+      const query = useQuery(mockQuery);
+      watch(
+        () => (query.data.value as { unread: number } | undefined)?.unread,
+        (unread) => {
+          if (unread) update(['seen', 'by the watcher'], ['unread', 0]);
+        },
+        { flush: 'sync' },
+      );
+      return query;
+    }, client);
+    subjects.query.next(makeResult({ unread: 0, seen: 'never' }));
+
+    update(['unread', 5], ['seen', 'long ago']);
+
+    expect(result.data.value).toEqual({ unread: 0, seen: 'by the watcher' });
     unmount();
   });
 });

@@ -1,6 +1,6 @@
 {
   "name": "@mearie/react",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "sideEffects": false,
   "type": "module",
   "exports": {

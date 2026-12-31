@@ -23,8 +23,15 @@ describe('createPatcher', () => {
       { flush: 'sync' },
     );
 
-    const items = [{ read: false }, { read: false }, { read: false }];
-    patch(data, [set(['unread'], 3), { type: 'splice', path: ['items'], index: 0, deleteCount: 0, items }]);
+    // The cache sends one splice for each new item.
+    const add = (index: number): Patch => ({
+      type: 'splice',
+      path: ['items'],
+      index,
+      deleteCount: 0,
+      items: [{ read: false }],
+    });
+    patch(data, [set(['unread'], 3), add(0), add(1), add(2)]);
 
     expect(writes).toBe(3);
     expect(data.unread).toBe(0);

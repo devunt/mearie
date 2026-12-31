@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { nextTick, ref, watch, watchEffect } from 'vue';
 import type { Artifact, Client, FetchPolicy, OperationResult } from '@mearie/core';
 import { AggregatedError, stringify } from '@mearie/core';
-import { fromValue } from '@mearie/core/stream';
+import { fromValue, make } from '@mearie/core/stream';
 import { useQuery } from './use-query.ts';
 import { createMockClient, withSetup, mockQuery, makeResult } from './test-utils.ts';
 
@@ -566,5 +566,38 @@ describe('useQuery with a sync watcher', () => {
 
     expect(result.data.value).toEqual({ unread: 0, seen: 'by the watcher' });
     unmount();
+  });
+
+  it.each([true, false])('should keep one subscription when it refetches as loading becomes %s', (when) => {
+    let active = 0;
+    const executeQuery = vi.fn(() =>
+      make<OperationResult>((observer) => {
+        active++;
+        observer.next(makeResult({ id: '1' }));
+        return () => {
+          active--;
+        };
+      }),
+    );
+    const { result, unmount } = withSetup(() => useQuery(mockQuery), { executeQuery } as unknown as Client);
+    expect(active).toBe(1);
+
+    let refetched = false;
+    const stop = watch(
+      result.loading,
+      (loading) => {
+        if (refetched || loading !== when) return;
+        refetched = true;
+        result.refetch();
+      },
+      { flush: 'sync' },
+    );
+    result.refetch();
+    stop();
+
+    expect(refetched).toBe(true);
+    expect(active).toBe(1);
+    unmount();
+    expect(active).toBe(0);
   });
 });

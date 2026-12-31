@@ -137,8 +137,11 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
   const view = computed(() => deriveObserverView(state.value, currentKey.value, skip.value));
 
   let unsubscribe: (() => void) | null = null;
+  let latestRun = 0;
 
   const execute = (key: string, skipped: boolean, force: boolean) => {
+    // A sync watcher can refetch while this runs. The older run must then stop, or both would apply each update.
+    const run = ++latestRun;
     unsubscribe?.();
     unsubscribe = null;
 
@@ -158,14 +161,17 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
       commit(beginFetch(raw));
     }
 
+    if (run !== latestRun) return;
+
     const currentVariables = toValue(variables);
     const currentOptions = toValue(options);
 
-    unsubscribe = pipe(
+    const stop = pipe(
       // @ts-expect-error - conditional signature makes this hard to type correctly
       client.executeQuery(query, currentVariables, currentOptions),
       subscribe({
         next: (result) => {
+          if (run !== latestRun) return;
           const before = raw;
           const next = reduceObserverResult<DataOf<T>>(raw, key, result, { applyPatches, mapData: wrap });
           // A sync watcher can cause a newer commit while the patches are applied. It has these patches already.
@@ -173,6 +179,8 @@ export const useQuery: UseQueryFn = (<T extends Artifact<'query'>>(
         },
       }),
     );
+    if (run === latestRun) unsubscribe = stop;
+    else stop();
   };
 
   const refetch = () => execute(currentKey.value, skip.value, true);

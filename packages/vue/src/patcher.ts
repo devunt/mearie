@@ -1,13 +1,30 @@
+import { toRaw } from 'vue';
 import type { Patch } from '@mearie/core';
 import { applyPatchesMutable, getPath } from '@mearie/core';
 
-// A swap writes twice, and a sync watcher would run in between. Vue runs watchers only after a whole splice.
-const toSingleWrite = (data: unknown, patch: Patch): Patch => {
-  if (patch.type !== 'swap') return patch;
-  const start = Math.min(patch.i, patch.j);
-  const items = (getPath(data, patch.path) as unknown[]).slice(start, Math.max(patch.i, patch.j) + 1);
-  [items[0], items[items.length - 1]] = [items.at(-1), items[0]];
-  return { type: 'splice', path: patch.path, index: start, deleteCount: items.length, items };
+const isSameList = (a: Patch, b: Patch) =>
+  b.type !== 'set' && a.path.length === b.path.length && a.path.every((key, i) => key === b.path[i]);
+
+/**
+ * Applies patches of one list with a single splice. The cache sends a patch for each item that is added or moved, and
+ * a sync watcher must not see the list in between. Vue 3.4 and later runs watchers only after a whole splice.
+ */
+const patchList = (data: unknown, patches: Patch[]) => {
+  const list = getPath(data, patches[0]!.path) as unknown[];
+  const before = toRaw(list);
+  const after = [...before];
+  applyPatchesMutable(
+    after,
+    patches.map((patch) => ({ ...patch, path: [] })),
+  );
+
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let end = 0;
+  const rest = Math.min(before.length, after.length) - start;
+  while (end < rest && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+
+  list.splice(start, before.length - start - end, ...after.slice(start, after.length - end));
 };
 
 /**
@@ -32,8 +49,15 @@ export const createPatcher = () => {
     // A call from a watcher empties the queue, which also ends this loop.
     while ((patch = queue.shift())) {
       const current = root ?? data;
-      const next = applyPatchesMutable(current, [toSingleWrite(current, patch)]);
-      if (next !== undefined) root = next;
+      if (patch.type === 'set') {
+        const next = applyPatchesMutable(current, [patch]);
+        if (next !== undefined) root = next;
+        continue;
+      }
+
+      let count = 0;
+      while (count < queue.length && isSameList(patch, queue[count]!)) count++;
+      patchList(current, [patch, ...queue.splice(0, count)]);
     }
     return root as T | null | undefined;
   };

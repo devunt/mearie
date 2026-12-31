@@ -26,11 +26,12 @@ import type {
   Subscription,
   EntityKey,
 } from './types.ts';
-import { CursorRegistry, replaceCursors, traceSelections } from './cursor.ts';
+import { CursorRegistry, replaceCursors, traceSelections, type TraceResult } from './cursor.ts';
 import { classifyChanges, processScalarChanges, processStructuralChanges } from './change.ts';
 import { diffSnapshots } from './diff.ts';
 import { OptimisticStack } from './optimistic.ts';
 import { applyPatchesImmutable } from './patch.ts';
+import { copyPlain } from '../utils.ts';
 
 /**
  * A normalized cache that stores and manages GraphQL query results and entities.
@@ -262,7 +263,7 @@ export class Cache {
     listener: (notification: CacheNotification) => void,
   ): { data: DataOf<T> | null; stale: boolean; subId: number; unsubscribe: () => void } {
     const storageKey = (fragmentRef as unknown as { [FragmentRefKey]: StorageKey })[FragmentRefKey];
-    const fragmentVars = getFragmentVars(fragmentRef, artifact.name);
+    const fragmentVars = copyPlain(getFragmentVars(fragmentRef, artifact.name));
     const id = this.#nextId++;
 
     const value = this.#storage[storageKey] as Record<string, unknown> | undefined;
@@ -574,15 +575,42 @@ export class Cache {
   }
 
   /**
-   * Clears all cache data.
+   * Clears all cache data. The subscriptions stay, and wait for new data.
    */
   clear(): void {
+    for (const sub of this.#subscriptions.values()) this.#flush(sub);
+
     this.#storage = { [RootFieldKey]: {} };
-    this.#registry.clear();
-    this.#subscriptions.clear();
-    this.#stalled.clear();
     this.#optimistic.clear();
     this.#stale.clear();
+
+    const subs = [...this.#subscriptions.values()];
+    for (const sub of subs) {
+      sub.stale = false;
+      // A fragment has no state without data, so it shows its old data until there is new data or its parent drops it.
+      if (sub.kind === 'query') sub.data = null;
+      const trace = this.#retrace(sub);
+      if (!trace.complete) this.#stalled.set(sub.id, { subscription: sub, missingDeps: trace.missingDeps });
+    }
+
+    for (const sub of subs) {
+      if (this.#subscriptions.has(sub.id)) sub.listener({ type: 'cleared' });
+    }
+  }
+
+  #retrace(sub: Subscription): TraceResult {
+    const rootStorageKey = sub.entityKey ?? RootFieldKey;
+    const trace = traceSelections(
+      sub.artifact.selections,
+      this.#storage,
+      this.#storage[rootStorageKey] ?? {},
+      sub.variables,
+      rootStorageKey,
+      [],
+      sub.id,
+    );
+    replaceCursors(this.#registry, sub, trace);
+    return trace;
   }
 
   /**
@@ -670,21 +698,9 @@ export class Cache {
       if (!intersects) continue;
 
       const sub = info.subscription;
-      const rootStorageKey = sub.entityKey ?? RootFieldKey;
-      const rootValue = this.#storage[rootStorageKey];
-      if (!rootValue) continue;
+      if (!this.#storage[sub.entityKey ?? RootFieldKey]) continue;
 
-      const traceResult = traceSelections(
-        sub.artifact.selections,
-        this.#storage,
-        rootValue,
-        sub.variables,
-        rootStorageKey,
-        [],
-        sub.id,
-      );
-
-      replaceCursors(this.#registry, sub, traceResult);
+      const traceResult = this.#retrace(sub);
 
       if (traceResult.complete) {
         this.#stalled.delete(subId);

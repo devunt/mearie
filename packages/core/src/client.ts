@@ -211,7 +211,13 @@ export class Client<TMeta extends SchemaMeta = SchemaMeta> {
 
     let result: OperationResult;
     try {
-      result = await pipe(this.executeOperation(operation, { signal }), take(1), collect);
+      result = await pipe(
+        this.executeOperation(operation, { signal }),
+        // The result of the new request follows.
+        filter(({ metadata }) => !metadata?.cache?.cleared),
+        take(1),
+        collect,
+      );
     } catch (err) {
       if (signal?.aborted) {
         throw signal.reason;

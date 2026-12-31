@@ -11,6 +11,7 @@ import { tap } from './stream/operators/tap.ts';
 import { fromPromise } from './stream/sources/from-promise.ts';
 import { mergeMap } from './stream/operators/merge-map.ts';
 import { subscribe } from './stream/sinks/subscribe.ts';
+import { makeSubject } from './stream/sources/make-subject.ts';
 
 const testSchema = {
   entities: {},
@@ -432,6 +433,33 @@ describe('AbortSignal support', () => {
 
       expect(completed).toBe(true);
       expect(values).toHaveLength(0);
+    });
+
+    it.each(['query', 'mutation'] as const)('should not send a %s whose signal is already aborted', (kind) => {
+      const sent: string[] = [];
+      const client = createClient({
+        schema: testSchema,
+        exchanges: [
+          () => ({
+            name: 'server',
+            io: (ops$) => {
+              pipe(ops$, subscribe({ next: (operation) => void sent.push(operation.variant) }));
+              return makeSubject<OperationResult>().source;
+            },
+          }),
+        ],
+      });
+      const signal = AbortSignal.abort();
+      const complete = vi.fn();
+
+      const source =
+        kind === 'query'
+          ? client.executeQuery(makeArtifact('query', 'GetUser'), undefined, { signal })
+          : client.executeMutation(makeArtifact('mutation', 'SetUser'), undefined, { signal });
+      pipe(source, subscribe({ complete }));
+
+      expect(sent).not.toContain('request');
+      expect(complete).toHaveBeenCalledTimes(1);
     });
 
     it('should work normally without signal (regression)', async () => {

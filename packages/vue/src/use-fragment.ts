@@ -10,7 +10,6 @@ import type {
 } from '@mearie/core';
 import {
   acceptResult,
-  applyPatchesMutable,
   computeObserverKey,
   initObserverState,
   readRefIdentity,
@@ -18,6 +17,7 @@ import {
 } from '@mearie/core';
 import { pipe, subscribe, peek } from '@mearie/core/stream';
 import { useClient } from './client-plugin.ts';
+import { createPatcher } from './patcher.ts';
 
 export type UseFragmentOptions = FragmentOptions;
 
@@ -67,8 +67,9 @@ export const useFragment: UseFragmentFn = (<T extends Artifact<'fragment'>>(
   // patch can replace the payload with one — must never reach it.
   const wrap = (data: unknown): unknown => (typeof data === 'object' && data !== null ? reactive(data) : data);
 
+  const patch = createPatcher();
   const applyPatches = (current: unknown, patches: Patch[]): unknown => {
-    const next = applyPatchesMutable(current, patches);
+    const next = patch(current, patches);
     // undefined means no root replacement happened: the in-place mutation already landed on the reactive copy.
     if (next === undefined) return undefined;
     if (next === null) return null;
@@ -155,7 +156,10 @@ export const useFragment: UseFragmentFn = (<T extends Artifact<'fragment'>>(
         client.executeFragment(fragment, toValue(fragmentRef) as never, toValue(options)),
         subscribe({
           next: (result: OperationResult) => {
-            commit(reduceFragmentResult(raw, key, result, { applyPatches, mapData: wrap }));
+            const before = raw;
+            const next = reduceFragmentResult(raw, key, result, { applyPatches, mapData: wrap });
+            // A sync watcher can cause a newer commit while the patches are applied. It has these patches already.
+            if (raw === before) commit(next);
           },
         }),
       );

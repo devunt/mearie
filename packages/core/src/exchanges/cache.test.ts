@@ -10,6 +10,7 @@ import { GraphQLError } from '../errors.ts';
 import { pipe } from '../stream/pipe.ts';
 import { subscribe } from '../stream/sinks/subscribe.ts';
 import { peek } from '../stream/sinks/peek.ts';
+import { publish } from '../stream/sinks/publish.ts';
 import { makeSubject } from '../stream/sources/make-subject.ts';
 import { map } from '../stream/operators/map.ts';
 import { filter } from '../stream/operators/filter.ts';
@@ -20,6 +21,7 @@ import { mergeMap } from '../stream/operators/merge-map.ts';
 import { fromPromise } from '../stream/sources/from-promise.ts';
 import type { Source } from '../stream/types.ts';
 import { fromValue } from '../stream/index.ts';
+import { FragmentRefKey } from '../cache/constants.ts';
 import { applyPatchesImmutable, applyPatchesMutable } from '../cache/patch.ts';
 
 const schema: SchemaMeta = {
@@ -4831,6 +4833,239 @@ describe('cacheExchange', () => {
       fail('SetUser');
 
       expect(requestsOf('GetUser')).toBe(0);
+    });
+  });
+
+  describe('clear', () => {
+    const query = (name: string): Artifact<'query'> => ({
+      kind: 'query',
+      name,
+      body: '',
+      selections: [
+        {
+          kind: 'Field',
+          name: 'user',
+          type: 'User',
+          selections: [
+            { kind: 'Field', name: '__typename', type: 'String' },
+            { kind: 'Field', name: 'id', type: 'ID' },
+            { kind: 'Field', name: 'name', type: 'String' },
+          ],
+        },
+      ],
+    });
+    const userData = (name: string) => ({ user: { __typename: 'User', id: '1', name } });
+
+    /** A client whose server is answered by hand, or at once with `sync`. */
+    const setup = ({ sync = false } = {}) => {
+      let name = 'Alice';
+      const sent: { operation: RequestOperation; answer: () => void }[] = [];
+      const server: Exchange = () => ({
+        name: 'server',
+        io: (ops$) =>
+          pipe(
+            ops$,
+            filter((operation): operation is RequestOperation => operation.variant === 'request'),
+            mergeMap((operation) => {
+              const result: OperationResult = { operation, data: userData(name), errors: [] };
+              const answers = makeSubject<OperationResult>();
+              sent.push({ operation, answer: () => answers.next(result) });
+              return sync ? fromValue(result) : answers.source;
+            }),
+          ),
+      });
+      const client = new Client({ schema: { ...schema, scalars: {} }, exchanges: [cacheExchange(), server] });
+      const follow = (artifact: Artifact<'query'>, fetchPolicy?: FetchPolicy) => {
+        const log: unknown[] = [];
+        let data: unknown;
+        const stop = pipe(
+          client.executeQuery(artifact, {}, { fetchPolicy }),
+          subscribe({
+            next: ({ data: next, metadata }) => {
+              const patches = metadata?.cache?.patches;
+              data = patches ? applyPatchesImmutable(data, patches) : next;
+              log.push(metadata?.cache?.cleared ? 'cleared' : (data as ReturnType<typeof userData> | null)?.user.name);
+            },
+          }),
+        );
+        return { log, stop };
+      };
+      return { client, cache: client.extension('cache'), sent, follow, rename: (next: string) => (name = next) };
+    };
+
+    it.each(['cache-first', 'cache-and-network'] as const)('should request a %s query again', (fetchPolicy) => {
+      const { cache, sent, follow, rename } = setup();
+      const { log } = follow(query('GetUser'), fetchPolicy);
+      sent[0]!.answer();
+      rename('Bob');
+
+      cache.clear();
+      expect(log).toEqual(['Alice', 'cleared']);
+      expect(sent).toHaveLength(2);
+
+      sent[1]!.answer();
+      expect(log).toEqual(['Alice', 'cleared', 'Bob']);
+    });
+
+    it('should let the query follow the cache again', () => {
+      const { cache, sent, follow, rename } = setup({ sync: true });
+      const { log } = follow(query('GetUser'));
+      cache.clear();
+      rename('Bob');
+
+      cache.invalidate({ __typename: 'User', id: '1' });
+
+      expect(sent).toHaveLength(3);
+      expect(log.at(-1)).toBe('Bob');
+    });
+
+    it('should clear every query before it sends the first request', () => {
+      const { cache, sent, follow, rename } = setup({ sync: true });
+      const { log: first } = follow(query('GetUser'));
+      const { log: second } = follow(query('GetSameUser'));
+      sent.length = 0;
+      rename('Bob');
+
+      cache.clear();
+
+      expect(first).toEqual(['Alice', 'cleared', 'Bob']);
+      expect(second).toEqual(['Alice', 'cleared', 'Bob']);
+      expect(sent).toHaveLength(2);
+    });
+
+    it('should request a query again that still waits for its first result', () => {
+      const { cache, sent, follow } = setup();
+      const { log } = follow(query('GetUser'));
+
+      cache.clear();
+
+      // The receiver can still show the data of its previous variables.
+      expect(log).toEqual(['cleared']);
+      expect(sent).toHaveLength(2);
+    });
+
+    it('should send no request for a cache-only, a network-only or a stopped query', () => {
+      const { cache, sent, follow } = setup({ sync: true });
+      const network = follow(query('GetUser'), 'network-only');
+      const cached = follow(query('GetUser'), 'cache-only');
+      const stopped = follow(query('GetUser'));
+      stopped.stop();
+      sent.length = 0;
+
+      cache.clear();
+
+      expect(sent).toHaveLength(0);
+      expect(network.log).toEqual(['Alice']);
+      expect(cached.log).toEqual(['Alice', 'cleared', undefined]);
+      expect(stopped.log).toEqual(['Alice']);
+    });
+
+    it('should wait for the new result when a callback clears the cache during the write of the old one', () => {
+      const { client, cache, sent, follow, rename } = setup();
+      follow(query('GetUser'));
+      sent[0]!.answer();
+      rename('Bob');
+      const { log } = follow(query('GetUser'), 'cache-and-network');
+      const stop = pipe(
+        client.executeQuery(query('GetUser'), {}, { fetchPolicy: 'cache-only' }),
+        subscribe({
+          next: ({ metadata }) => {
+            if (!metadata?.cache?.patches) return;
+            stop();
+            cache.clear();
+          },
+        }),
+      );
+
+      sent[1]!.answer();
+      expect(log).toEqual(['Alice', 'Bob', 'cleared']);
+
+      sent.at(-1)!.answer();
+      expect(log).toEqual(['Alice', 'Bob', 'cleared', 'Bob']);
+    });
+
+    it('should show a cache-only query what a callback wrote during the clear', () => {
+      const { client, cache, follow } = setup({ sync: true });
+      const stop = pipe(
+        client.executeQuery(query('GetUser'), {}),
+        subscribe({
+          next: ({ metadata }) => {
+            if (!metadata?.cache?.cleared) return;
+            stop();
+            const mutation: Artifact<'mutation'> = { ...query('Rename'), kind: 'mutation' };
+            const optimisticResponse = userData('Bob');
+            pipe(
+              client.executeMutation(mutation, {}, { metadata: { cache: { optimisticResponse } } } as never),
+              publish,
+            );
+          },
+        }),
+      );
+      const { log } = follow(query('GetUser'), 'cache-only');
+
+      cache.clear();
+
+      expect(log.at(-1)).not.toBeUndefined();
+    });
+
+    it('should not read the variables of a query again', () => {
+      const { client, cache } = setup({ sync: true });
+      const read = vi.fn(() => '1');
+      const variables = {
+        filter: {
+          get id() {
+            return read();
+          },
+        },
+      };
+      const artifact = query('GetUser');
+      const user = artifact.selections[0] as Extract<Selection, { kind: 'Field' }>;
+      const selections = [{ ...user, args: { filter: { kind: 'variable' as const, name: 'filter' } } }];
+      pipe(client.executeQuery({ ...artifact, selections }, variables as never), publish);
+      read.mockClear();
+
+      cache.clear();
+
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('should let a query promise wait for the result of the new request', async () => {
+      const { client, cache, sent, rename } = setup();
+      const promise = client.query(query('GetUser'), {});
+      rename('Bob');
+
+      cache.clear();
+      sent[1]!.answer();
+
+      await expect(promise).resolves.toEqual(userData('Bob'));
+    });
+
+    it('should let a fragment follow the cache again', () => {
+      const { client, cache, follow, rename } = setup({ sync: true });
+      follow(query('GetUser'));
+      const fragment: Artifact<'fragment'> = {
+        kind: 'fragment',
+        name: 'UserName',
+        body: '',
+        selections: [{ kind: 'Field', name: 'name', type: 'String' }],
+      };
+      const ref = { [FragmentRefKey]: 'User:1' } as unknown as FragmentRefs<string>;
+      let data: unknown;
+      pipe(
+        client.executeFragment(fragment, ref),
+        subscribe({
+          next: (result) => {
+            const patches = result.metadata?.cache?.patches;
+            data = patches ? applyPatchesImmutable(data, patches) : result.data;
+          },
+        }),
+      );
+      expect(data).toEqual({ name: 'Alice' });
+      rename('Bob');
+
+      cache.clear();
+
+      expect(data).toEqual({ name: 'Bob' });
     });
   });
 });

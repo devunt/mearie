@@ -35,6 +35,12 @@ export const takeUntil = <T>(notifier: Source<unknown>): Operator<T> => {
         complete() {},
       });
 
+      // The notifier can emit while it is being subscribed to. Nothing could stop the source afterwards.
+      if (completed) {
+        notifierSubscription.unsubscribe();
+        return { unsubscribe() {} };
+      }
+
       sourceSubscription = source({
         next(value) {
           if (!completed) {

@@ -976,7 +976,7 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
                     result.push(node);
                 }
                 Selection::FragmentSpread(spread) => {
-                    let node = self.process_fragment_spread(spread)?;
+                    let node = self.process_fragment_spread(spread, parent_type)?;
                     result.push(node);
                 }
                 Selection::InlineFragment(inline) => {
@@ -1055,13 +1055,18 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
         })
     }
 
-    fn process_fragment_spread(&self, spread: &'b FragmentSpread<'b>) -> Result<SelectionNodeData<'b>> {
+    fn process_fragment_spread(
+        &self,
+        spread: &'b FragmentSpread<'b>,
+        parent_type: &str,
+    ) -> Result<SelectionNodeData<'b>> {
         let fragment = self
             .document
             .get_fragment(spread.fragment_name.as_str())
             .ok_or_else(|| MearieError::codegen(format!("Fragment '{}' not found", spread.fragment_name.as_str())))?;
 
-        let selections = self.flatten_selections(&fragment.selection_set, fragment.type_condition.as_str())?;
+        let type_condition = fragment.type_condition.as_str();
+        let selections = self.flatten_selections(&fragment.selection_set, type_condition)?;
 
         let args = if !spread.arguments.is_empty() || !fragment.variable_definitions.is_empty() {
             Some(spread.arguments.as_slice())
@@ -1069,7 +1074,7 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
             None
         };
 
-        Ok(SelectionNodeData::FragmentSpread {
+        let node = SelectionNodeData::FragmentSpread {
             name: spread.fragment_name.as_str(),
             args,
             directives: if spread.directives.is_empty() {
@@ -1078,7 +1083,19 @@ impl<'a, 'b> RuntimeGenerator<'a, 'b> {
                 Some(&spread.directives[..])
             },
             selections,
-        })
+        };
+
+        // The runtime checks the type of the data only for inline fragments, and only for object types. A spread on an
+        // abstract type stays as it is, which the runtime reads for every type.
+        if self.schema.is_abstract(parent_type) && self.schema.is_object(type_condition) {
+            return Ok(SelectionNodeData::InlineFragment {
+                on: Some(type_condition.to_string()),
+                directives: None,
+                selections: vec![node],
+            });
+        }
+
+        Ok(node)
     }
 
     fn process_inline_fragment(

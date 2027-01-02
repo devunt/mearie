@@ -1060,6 +1060,52 @@ mod tests {
     }
 
     #[test]
+    fn test_spread_on_member_of_abstract_type() {
+        let arena = Arena::new();
+
+        let schema = r#"
+            type Query { item(id: ID!): ItemResult! }
+            union ItemResult = ItemSuccess | ItemNotFound
+            interface Failure { code: String! }
+            type ItemSuccess { data: Item! }
+            type ItemNotFound implements Failure { code: String! }
+            type Item { id: ID! name: String! }
+        "#;
+
+        let documents = [
+            "query GetItem($id: ID!) { item(id: $id) { ...Success ...Result ...AnyFailure } }",
+            "fragment Success on ItemSuccess { data { ...Name } }",
+            "fragment Name on Item { name }",
+            "fragment Result on ItemResult { ...Success }",
+            "fragment AnyFailure on Failure { code }",
+        ];
+
+        let mut builder = Pipeline::builder(&arena).with_schema(Source::ephemeral(schema));
+        for document in documents {
+            builder = builder.with_document(Source::ephemeral(document));
+        }
+        let output = builder.build().process();
+
+        assert!(output.errors.is_empty(), "errors: {:?}", output.errors);
+
+        let runtime = output.sources.iter().find(|s| s.file_path == "graphql.js").unwrap();
+        let code = runtime.code.split_whitespace().collect::<String>();
+        let query = code.split("exportconst$").find(|s| s.starts_with("GetItem=")).unwrap();
+
+        // Only a spread on an object type within an abstract one depends on the type of the answer.
+        let wrapped = r#"{kind:"InlineFragment",on:"ItemSuccess",selections:[{kind:"FragmentSpread",name:"Success""#;
+        assert_eq!(query.matches(wrapped).count(), 2, "{}", runtime.code);
+        assert_eq!(query.matches(r#"kind:"InlineFragment""#).count(), 2, "{}", runtime.code);
+        for name in ["Name", "Result", "AnyFailure"] {
+            assert!(
+                query.contains(&format!(r#"{{kind:"FragmentSpread",name:"{}""#, name)),
+                "{}",
+                runtime.code
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_interface_inline_fragments() {
         let arena = Arena::new();
 
